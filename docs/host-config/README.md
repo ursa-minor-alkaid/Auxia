@@ -46,11 +46,11 @@
 - `env` 的键名不得使用 `PLUGIN_ROOT` / `PLUGIN_DATA`。
 - 依据：本机 401 个官方连接器 `mcp.json` 的字段统计 + 上述 schema 原文。
 
-## 与架构方案文档不一致的地方（以官方文档/schema 为准）
+## 与早期架构方案不一致之处（已回填 `docs/02` v0.2 / `docs/03` v0.2）
 
-1. 架构方案给 CodeBuddy 的示例含 `timeout`、给 WorkBuddy 的示例含 `timeout: 30000` 与 `runtime: { type: "node", version: ">=18.0.0" }`——**这两个键在对应宿主侧都查不到依据**：CodeBuddy 文档无 `timeout`；WorkBuddy 的 schema 明确 `additionalProperties: false`，写进去会非法。本示例一律不写。
-2. 架构方案称 WorkBuddy「只允许配置一个 MCP server（系统取第一个）」——schema 本身**没有数量限制**，该说法未证实。我们本来就只配一个 server，因此不受影响。
-3. 因为 WorkBuddy 不会自动准备 Node 运行时，产物必须是自包含单文件 exe，不能退化成「靠本机 node 跑 .js」。
+1. 早期架构方案给 CodeBuddy 的示例含 `timeout`、给 WorkBuddy 的示例含 `timeout: 30000` 与 `runtime: { type: "node", version: ">=18.0.0" }`——**这两个键在对应宿主侧都查不到依据**：CodeBuddy 文档无 `timeout`；WorkBuddy 的 schema 明确 `additionalProperties: false`，写进去会非法。本示例一律不写，`docs/02` / `docs/03` 已同步。
+2. 早期架构方案称 WorkBuddy「只允许配置一个 MCP server（系统取第一个）」——schema 本身**没有数量限制**，该说法未证实。我们本来就只配一个 server，因此不受影响；`docs/02` / `docs/03` / `docs/04` 已标注。
+3. 因为 WorkBuddy 不会自动准备 Node 运行时（schema 无 `runtime`），产物必须是自包含单文件 exe，不能退化成「靠本机 node 跑 .js」。
 
 ## 记忆加载（M1-D8）三家各自的落点
 

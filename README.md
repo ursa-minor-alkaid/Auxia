@@ -98,11 +98,11 @@ docs/host-config/         三家宿主接入配置示例与字段依据
 - **微信真实目录形态未实测**（本机无微信数据目录）：用仿真目录验证了只读复制、排除、去重与待重试；未完成标记目前只排除 `.tmp`，若实测出现 `*.part` 等形态需补充。
 - **WorkBuddy 桌面端接入未验证**；其 stdio 配置只写官方 schema 确认的键。
 - **zcode 与 CodeBuddy IDE 已实测连通**：CodeBuddy 侧日志 `fetched 16 tools`、代理工具数 52→68，但 `command` 必须多转义一层反斜杠（IDE worker 会把 `command` 当 shell 字符串解析，单反斜杠被吃掉）；`scope=user blocked by strict MCP config` 日志是设计如此，不是被禁用。旧会话可能缓存不刷新，新开会话确认。WorkBuddy 桌面端仍未配置验证。
-- **与文档冲突之处以实测为准（未改文档）**：
+- **实测结论（已同步回填 `docs/02`、`docs/03`、`docs/04`）**：
   - FTS5 必须用默认 `detail=full`——`detail=none` 会让 ≥4 字中文查询直接报 `phrase queries are not supported`；
   - `@azure/msal-node` 没有 `SerializableTokenCache`（那是 MSAL Python 的类名），实际用 `cachePlugin`；
   - CodeBuddy 的 `mcp.json` 没有 `timeout` / `enabled`，禁用键是 `disabled`；
-  - WorkBuddy 的 `timeout` / `runtime` / `minWorkbuddyVersion` 与"只允许一个 server"在官方文档与 schema 中查不到依据。
+  - WorkBuddy 的 `timeout` / `runtime` / `minWorkbuddyVersion` 与"只允许一个 server"在官方文档与 schema 中查不到依据（本项目仍只配一个 server）。
 - `status()` 只报"游标是否存在"与上次同步时间，不回传游标内容。
 - `wechat_note` 写入的片段未登记到派生层 `manifest.csv`（片段没有原样层 sha1 可追溯）。
 - 记忆超限时只**暂停写入并提示人工整理**；压缩合并与 `memory_compact` 属 M3。
@@ -112,7 +112,7 @@ docs/host-config/         三家宿主接入配置示例与字段依据
 ## 关键结论速览
 
 - **宿主三家必做**：zcode、CodeBuddy IDE（腾讯，官网已改名 WorkBuddy Code）、WorkBuddy 桌面端（腾讯 AI 办公工作台，**不是** CodeBuddy）。Kimi Code 暂缓，**不适配 Claude Code**，命令行（pi）留后续。
-- **一个 stdio MCP server 承载全部逻辑**，三家各加一条配置接入——适配层只有配置、没有代码（WorkBuddy 只允许配置一个 server，这反而强化了统一）。
+- **一个 stdio MCP server 承载全部逻辑**，三家各加一条配置接入——适配层只有配置、没有代码（WorkBuddy 官方 schema 未见 server 数量限制，本项目仍只配一个）。
 - **密码安全不依赖宿主 hook**：本地凭据工具自带审批窗口、域白名单与注入；模型只调用 `login_request(域名, 条目名)` 取得审批号，人工批准后调用 `login_confirm(审批号)`。
 - **审批异步两阶段**：`login_request` 立即返回审批号 → 人工批准 → `login_confirm` 完成注入（因为工具调用超时不可靠）。
 - **注入统一走外部 Playwright + 专用持久 profile**，不用宿主内置浏览器（CodeBuddy 只给 `Runtime.evaluate`，而直接 JS 赋值会绕过 React 受控字段）。
@@ -126,7 +126,7 @@ docs/host-config/         三家宿主接入配置示例与字段依据
 | 名字 | 是什么 |
 |---|---|
 | **CodeBuddy** | 腾讯 AI 编程智能体，有插件 / IDE / CLI 三形态；官网公告已改名 **WorkBuddy Code**（同一产品同一账号）。本项目用它的 **IDE 形态** |
-| **WorkBuddy 桌面端** | 腾讯 AI 办公桌面工作台，**完全不同的产品**。无 hooks、无自动上下文注入、只允许一个 MCP server、**禁用云端模式** |
+| **WorkBuddy 桌面端** | 腾讯 AI 办公桌面工作台，**完全不同的产品**。无 hooks、无自动上下文注入、**禁用云端模式**（schema 未见 server 数量限制，本项目只配一个） |
 | **zcode** | 本机已装的桌面 Agent，扩展机制最全 |
 
 ---
@@ -143,9 +143,9 @@ docs/host-config/         三家宿主接入配置示例与字段依据
 
 ## 文档与实现的分工
 
-- **需求与架构文档只读**：`docs/01-需求基线.md`、`docs/02-架构方案.md` 是唯一事实来源与架构基线，开发阶段不修改；`docs/03-开发任务书.md`、`docs/04-经验与避坑清单.md` 为同批交接文档，同样不随手改写。
+- **需求与交接文档**：`docs/01-需求基线.md` 是唯一事实来源，不被实现细节修改；`docs/02`–`docs/04` 在开发过程中不随手改写，阶段收尾经确认后按实测结论回填。
 - **实现说明随代码更新**：本 README 的“当前状态 / 实现说明 / 已知问题”与 `docs/host-config/` 说明由开发侧随实现同步。
-- **实测结论与文档冲突**：不改基线文档，记录在本 README 的「已知问题与未验证项」与 `docs/host-config/README.md`。
-- **需求缺口或文档矛盾**：由需求对话修订 `docs/01`、`docs/02`，并在 `docs/99-变更记录.md` 追加记录。
+- **实测结论与文档更新**：M0/M1 实测结论已回填 `docs/02`、`docs/03`、`docs/04`（记录在 `docs/99-变更记录.md`）；需求决策仍以 `docs/01-需求基线.md` 为唯一事实来源。
+- **需求缺口或需求级变化**：由需求对话修订 `docs/01`、`docs/02`，并在 `docs/99-变更记录.md` 追加记录。
 
 **唯一事实来源**：`docs/01-需求基线.md`。其他文档若与之冲突，以需求基线为准。
