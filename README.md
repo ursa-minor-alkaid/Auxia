@@ -4,7 +4,7 @@
 
 **当前状态**：M0（骨架与接入）+ M1（归档三件套）**已编码完成**。`npm run typecheck`、`npm test`（83 项通过，1 项真实账号集成测试按设计跳过）、`npm run build`（Node SEA 单文件 `dist/admin-assistant.exe`）、`npm run test:artifact`（产物 stdio 冒烟）全部通过。M2（凭据与登录）与 M3（打磨）**未开始**。
 
-> 真机验收仍有缺口：三邮箱需要真实账号与 OAuth 应用、微信需要真实数据目录、WorkBuddy 桌面端接入未验证、宿主侧"工具被列出"需重启客户端后确认。详见下文「已知问题与未验证项」。
+> 真机验收仍有缺口：三邮箱需要真实账号与 OAuth 应用、微信需要真实数据目录、WorkBuddy 桌面端接入未验证。zcode 与 CodeBuddy IDE 已实测连通（CodeBuddy 需对 `command` 多转义一层，见 docs/host-config/）。详见下文「已知问题与未验证项」。
 
 ---
 
@@ -88,7 +88,7 @@ docs/host-config/         三家宿主接入配置示例与字段依据
 - **三邮箱真机接入未验证**（本机无账号）：Gmail / Outlook / QQ 的授权、token 自动续期、限流与各服务商错误码均未实测；同步、游标回退、编码、检索等逻辑用假 provider 与 MIME 夹具覆盖。
 - **微信真实目录形态未实测**（本机无微信数据目录）：用仿真目录验证了只读复制、排除、去重与待重试；未完成标记目前只排除 `.tmp`，若实测出现 `*.part` 等形态需补充。
 - **WorkBuddy 桌面端接入未验证**；其 stdio 配置只写官方 schema 确认的键。
-- **宿主侧"工具被列出"需重启客户端后确认**（server 侧已验证：产物握手成功、暴露 16 个工具、`status()` 正常）。
+- **zcode 与 CodeBuddy IDE 已实测连通**：CodeBuddy 侧日志 `fetched 16 tools`、代理工具数 52→68，但 `command` 必须多转义一层反斜杠（IDE worker 会把 `command` 当 shell 字符串解析，单反斜杠被吃掉）；`scope=user blocked by strict MCP config` 日志是设计如此，不是被禁用。旧会话可能缓存不刷新，新开会话确认。WorkBuddy 桌面端仍未配置验证。
 - **与文档冲突之处以实测为准（未改文档）**：
   - FTS5 必须用默认 `detail=full`——`detail=none` 会让 ≥4 字中文查询直接报 `phrase queries are not supported`；
   - `@azure/msal-node` 没有 `SerializableTokenCache`（那是 MSAL Python 的类名），实际用 `cachePlugin`；

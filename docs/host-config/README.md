@@ -31,6 +31,9 @@
 
 - 单条目允许键：`type`（`stdio` / `streamableHttp` / `sse`）、`command`、`args`、`env`、`cwd`、`url`、`headers`、`disabled`。
 - **没有 `timeout`，也没有 `enabled`**——禁用用的是 `disabled: true`。
+- **`command` 里的反斜杠要多转义一层**：IDE worker 在 `args` 为空时会把 `command` 当 shell 字符串解析，单反斜杠会被当转义符吃掉（实测 `D:\临时\...` 被解析成 `D:临时...`，报"不是内部或外部命令"）。Windows 路径在 JSON 里要写成 `"D:\\\\临时\\\\...\\\\admin-assistant.exe"`（解析后是两层 `\\`，再被 shell 解析一次还原为 `\`）；示例文件已按此写。`cwd` 与 `env` 的值不走这层解析，单反斜杠即可。
+- 日志里 `scope=user blocked by strict MCP config` **是正常现象**，不是被禁用：IDE 的用户级 server 由 worker 连接，再经 `codebuddy-ide-host-mcp-proxy` 代理给会话（连上后能在代理工具数上看到 `+16`）。
+- 在 IDE 的 MCP 界面里编辑保存，可能把 `command` 写回单反斜杠导致再次连不上；改完以日志里的 `connect to admin-assistant compelte!` / `fetched 16 tools` 为准。
 - `cwd` 缺省为工作区根；本 server 不依赖 cwd，写不写都行。
 - 配置是**用户级**、对所有项目生效，不随仓库提交。
 - 依据：CodeBuddy IDE 官方文档 `codebuddy.cn/docs/ide/User-guide/MCP`。
@@ -122,9 +125,16 @@
 
 zcode 也可以用 `SessionStart` hook 注入 `additionalContext`，把全局与项目两处 `INDEX.md` 送进首轮上下文；不想开 hook 就写进仓库的 `AGENTS.md`。CodeBuddy 侧除 `.codebuddy/rules/` 外，同样支持 `SessionStart` 注入 `hookSpecificOutput.additionalContext`。
 
-## 尚未验证（需本机实测后再定稿）
+## 尚未验证 / 已实测记录
 
-- zcode 桌面端是否接受 `timeoutMs: 120000`（schema 允许，但未实测）；server 是否出现在设置页的 MCP 列表。
-- CodeBuddy 写入 `~/.codebuddy/mcp.json` 后的连接状态（`type: "stdio"` 与省略 `type` 两条路径）。
-- WorkBuddy 用户级 `~/.workbuddy/mcp.json` 是否用同一份 schema 校验（本机已确认客户端装有运行数据，但该文件尚未生成）。
+已实测（2026-12-25，本机）：
+
+- **CodeBuddy IDE**：`type: "stdio"` 路径已连通——日志 `connect to admin-assistant compelte!`、`fetched 16 tools`，经 `codebuddy-ide-host-mcp-proxy` 代理的工具数 52→68。前提是 `command` 按上文多转义一层。省略 `type` 的路径未测。
+- **zcode**：已用 `timeoutMs: 120000` 连通（进程列表可见 ZCode 拉起的 `admin-assistant.exe`）；设置页里的展示文案未逐项核对。
+- `codebuddy-ide-host-mcp-proxy` 的 16 个工具在旧会话里可能缓存不刷新，**新开一个会话**确认。
+
+尚未验证：
+
+- WorkBuddy 用户级 `~/.workbuddy/mcp.json` 是否用同一份 schema 校验（本机已确认客户端装有运行数据，但该文件尚未生成）；以及它是否也存在 `command` 被当 shell 字符串解析的问题。
 - WorkBuddy 工具 description 是否常驻注入、长度上限与注入时机。
+- 三家宿主加载后模型侧实际调用这 16 个工具的端到端行为（工具清单层面已确认）。

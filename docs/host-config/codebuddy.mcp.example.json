@@ -2,7 +2,7 @@
   "mcpServers": {
     "admin-assistant": {
       "type": "stdio",
-      "command": "D:\\tools\\admin-assistant\\admin-assistant.exe",
+      "command": "D:\\\\tools\\\\admin-assistant\\\\admin-assistant.exe",
       "args": [],
       "cwd": "D:\\tools\\admin-assistant",
       "env": {
