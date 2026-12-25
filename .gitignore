@@ -1,0 +1,39 @@
+# 依赖与构建产物
+node_modules/
+dist/
+build/
+out/
+*.exe
+*.tsbuildinfo
+.npm/
+
+# 凭据与本地配置（绝不入库）
+.env
+.env.*
+*.key
+*.pem
+tokens/
+credentials.json
+client_secret*.json
+audit.log
+
+# 归档数据（邮件正文、附件、微信副本、索引、记忆）
+# 归档按项目制存放在各项目的 resources/文档汇总 下，不属于本仓库
+resources/文档汇总/
+**/resources/文档汇总/
+*.db
+*.db-wal
+*.db-shm
+manifest.csv
+
+# 记忆与项目本机配置
+.admin-assistant/
+memory/INDEX.md
+memory/topics/
+
+# 临时文件
+*.tmp
+*.log
+.DS_Store
+Thumbs.db
+~$*
