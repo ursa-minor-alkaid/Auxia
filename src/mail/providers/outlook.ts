@@ -1,0 +1,255 @@
+// Outlook：@azure/msal-node PublicClientApplication（authority 默认 common）+ cachePlugin 持久化 token，
+// 同步逻辑基于 Graph deltaLink 增量 / 410（syncStateNotFound）回退全量。
+// 注意：msal-node 没有 SerializableTokenCache 类（那是 MSAL Python 的），这里用 TokenCache serializer + cachePlugin。
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { dirname } from 'node:path';
+import { PublicClientApplication, type AuthenticationResult, type ICachePlugin } from '@azure/msal-node';
+import type { MailAccountConfig } from '../../core/config.js';
+import type { ToolCtx } from '../../tools/types.js';
+import { CredentialError, ProviderError, ProviderHttpError, RefreshFailedError } from '../errors.js';
+import {
+  clearRefreshFailed,
+  markRefreshFailed,
+  resolveOAuthSettings,
+  type OAuthSettings,
+} from '../secret.js';
+import type { ProviderSyncResult } from '../types.js';
+import { dedupeStrings, ingestOne, newTally, type MailProvider } from './types.js';
+
+export const OUTLOOK_SCOPES = ['Mail.Read', 'User.Read', 'offline_access'];
+const GRAPH_BASE = 'https://graph.microsoft.com/v1.0';
+const GRAPH_HOST = 'graph.microsoft.com';
+
+export function createMsalApp(settings: OAuthSettings): PublicClientApplication {
+  const cachePlugin: ICachePlugin = {
+    beforeCacheAccess: async (cacheContext) => {
+      if (existsSync(settings.tokenPath)) {
+        try {
+          const data = readFileSync(settings.tokenPath, 'utf8');
+          cacheContext.tokenCache.deserialize(data);
+        } catch {
+          // 缓存损坏按空缓存处理，下一次静默获取会失败并触发显式重新授权
+        }
+      }
+    },
+    afterCacheAccess: async (cacheContext) => {
+      if (cacheContext.cacheHasChanged) {
+        mkdirSync(dirname(settings.tokenPath), { recursive: true });
+        writeFileSync(settings.tokenPath, cacheContext.tokenCache.serialize(), { encoding: 'utf8', mode: 0o600 });
+      }
+    },
+  };
+  return new PublicClientApplication({
+    auth: {
+      clientId: settings.clientId,
+      authority: settings.authority,
+    },
+    cache: { cachePlugin },
+  });
+}
+
+export interface OutlookDeltaRequest {
+  deltaLink?: string;
+  nextLink?: string;
+}
+
+export interface OutlookDeltaPage {
+  messageIds: string[];
+  nextLink?: string;
+  deltaLink?: string;
+}
+
+export interface OutlookApi {
+  getDelta(request: OutlookDeltaRequest): Promise<OutlookDeltaPage>;
+  getRaw(id: string): Promise<Buffer>;
+}
+
+function isAllowedGraphUrl(raw: string): boolean {
+  try {
+    const url = new URL(raw);
+    return url.protocol === 'https:' && url.hostname === GRAPH_HOST;
+  } catch {
+    return false;
+  }
+}
+
+export class HttpOutlookApi implements OutlookApi {
+  private readonly pca: PublicClientApplication;
+  private readonly tokenPath: string;
+  private readonly initialDeltaUrl: string;
+
+  constructor(ctx: ToolCtx, account: MailAccountConfig) {
+    const settings = resolveOAuthSettings(ctx, account);
+    this.tokenPath = settings.tokenPath;
+    if (!existsSync(settings.tokenPath)) {
+      throw new CredentialError('Outlook 凭据缺失：请先运行授权 CLI（src/cli/auth.ts）完成 OAuth 授权');
+    }
+    this.pca = createMsalApp(settings);
+    this.initialDeltaUrl = `${GRAPH_BASE}/me/messages/delta?$select=id,receivedDateTime,hasAttachments`;
+  }
+
+  private async getToken(forceRefresh = false): Promise<string> {
+    try {
+      const accounts = await this.pca.getAllAccounts();
+      if (!accounts || accounts.length === 0) throw new Error('no cached account');
+      const result: AuthenticationResult | null = await this.pca.acquireTokenSilent({
+        account: accounts[0]!,
+        scopes: OUTLOOK_SCOPES,
+        forceRefresh,
+      });
+      if (!result?.accessToken) throw new Error('empty access token');
+      clearRefreshFailed(this.tokenPath);
+      return result.accessToken;
+    } catch {
+      markRefreshFailed(this.tokenPath);
+      throw new RefreshFailedError();
+    }
+  }
+
+  private async fetchWithAuth(url: string, accept: string): Promise<Response> {
+    if (!isAllowedGraphUrl(url)) throw new ProviderError('Graph 返回了非预期的地址，已拒绝携带令牌访问');
+    let token = await this.getToken();
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      let res: Response;
+      try {
+        res = await fetch(url, {
+          method: 'GET',
+          headers: { Authorization: `Bearer ${token}`, Accept: accept },
+        });
+      } catch {
+        throw new ProviderError('Microsoft Graph 网络请求失败');
+      }
+      if (res.status === 401 && attempt === 0) {
+        token = await this.getToken(true);
+        continue;
+      }
+      if (!res.ok) {
+        let code: string | undefined;
+        try {
+          const body = (await res.json()) as { error?: { code?: unknown } };
+          if (typeof body?.error?.code === 'string') code = body.error.code;
+        } catch {
+          code = undefined;
+        }
+        if (res.status === 410 || code === 'syncStateNotFound') {
+          throw new ProviderHttpError(410, 'Graph delta 游标已失效（HTTP 410）', code ?? 'syncStateNotFound');
+        }
+        throw new ProviderHttpError(res.status, `Microsoft Graph 请求失败（HTTP ${res.status}）`, code);
+      }
+      return res;
+    }
+    throw new ProviderHttpError(401, 'Microsoft Graph 认证失败（HTTP 401）', 'UNAUTHENTICATED');
+  }
+
+  async getDelta(request: OutlookDeltaRequest): Promise<OutlookDeltaPage> {
+    let url = this.initialDeltaUrl;
+    if (request.deltaLink) url = request.deltaLink;
+    else if (request.nextLink) url = request.nextLink;
+    const res = await this.fetchWithAuth(url, 'application/json');
+    let data: {
+      value?: Array<{ id?: unknown; '@removed'?: unknown }>;
+      '@odata.nextLink'?: unknown;
+      '@odata.deltaLink'?: unknown;
+    };
+    try {
+      data = (await res.json()) as typeof data;
+    } catch {
+      throw new ProviderError('Microsoft Graph 返回内容无法解析');
+    }
+    const messageIds: string[] = [];
+    if (Array.isArray(data.value)) {
+      for (const item of data.value) {
+        if (!item || item['@removed']) continue;
+        if (typeof item.id === 'string' && item.id !== '') messageIds.push(item.id);
+      }
+    }
+    const page: OutlookDeltaPage = { messageIds };
+    if (typeof data['@odata.nextLink'] === 'string' && data['@odata.nextLink'] !== '') {
+      page.nextLink = data['@odata.nextLink'];
+    }
+    if (typeof data['@odata.deltaLink'] === 'string' && data['@odata.deltaLink'] !== '') {
+      page.deltaLink = data['@odata.deltaLink'];
+    }
+    return page;
+  }
+
+  async getRaw(id: string): Promise<Buffer> {
+    const url = `${GRAPH_BASE}/me/messages/${encodeURIComponent(id)}/$value`;
+    const res = await this.fetchWithAuth(url, 'message/rfc822');
+    try {
+      const buf = Buffer.from(await res.arrayBuffer());
+      if (buf.length === 0) throw new Error('empty');
+      return buf;
+    } catch {
+      throw new ProviderError('Microsoft Graph 返回的邮件内容无法读取');
+    }
+  }
+}
+
+export function isOutlookDeltaExpired(err: unknown): boolean {
+  return (
+    err instanceof ProviderHttpError &&
+    (err.status === 410 || err.code === 'syncStateNotFound' || err.code === 'SyncStateNotFound')
+  );
+}
+
+/** 纯逻辑 provider：可注入 fake OutlookApi 做 410 回退全量测试。 */
+export function createOutlookProvider(api: OutlookApi): MailProvider {
+  return {
+    provider: 'outlook',
+    async sync({ cursor, ingest }): Promise<ProviderSyncResult> {
+      const prevDelta = cursor && typeof cursor.deltaLink === 'string' ? cursor.deltaLink : '';
+      let mode: 'full' | 'incremental' = prevDelta !== '' ? 'incremental' : 'full';
+      let reset: string | undefined;
+      let ids: string[] = [];
+      let newDelta: string | null = prevDelta !== '' ? prevDelta : null;
+      let request: OutlookDeltaRequest = prevDelta !== '' ? { deltaLink: prevDelta } : {};
+
+      for (let pages = 0; pages < 1000; pages += 1) {
+        let page: OutlookDeltaPage;
+        try {
+          page = await api.getDelta(request);
+        } catch (err) {
+          if (mode === 'incremental' && isOutlookDeltaExpired(err)) {
+            mode = 'full';
+            reset = 'delta_expired';
+            ids = [];
+            request = {};
+            continue;
+          }
+          throw err;
+        }
+        ids.push(...page.messageIds);
+        if (page.nextLink) {
+          request = { nextLink: page.nextLink };
+          continue;
+        }
+        newDelta = page.deltaLink ?? newDelta;
+        break;
+      }
+
+      ids = dedupeStrings(ids);
+      const tally = newTally();
+      for (const id of ids) {
+        try {
+          const raw = await api.getRaw(id);
+          await ingestOne(ingest, id, raw, tally);
+        } catch (err) {
+          if (err instanceof RefreshFailedError) throw err;
+          tally.checked += 1;
+          tally.failed += 1;
+        }
+      }
+
+      return {
+        mode,
+        cursor: newDelta ? { deltaLink: newDelta } : {},
+        reset,
+        checked: tally.checked,
+        added: tally.added,
+        skipped: tally.skipped,
+        failed: tally.failed,
+      };
+    },
+  };
+}

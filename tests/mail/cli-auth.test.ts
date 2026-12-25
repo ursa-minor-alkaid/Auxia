@@ -1,0 +1,70 @@
+// CLI 授权入口形态验证：IMAP 只给授权码指引、不读取/不回显凭据；缺账号参数给出用法。
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import { afterEach, describe, expect, it } from 'vitest';
+import { makeMailTestEnv, type MailTestEnv } from './fixtures.js';
+
+const execFileAsync = promisify(execFile);
+
+interface CliResult {
+  code: number;
+  stdout: string;
+  stderr: string;
+}
+
+async function runCli(args: string[], env: NodeJS.ProcessEnv): Promise<CliResult> {
+  try {
+    const { stdout, stderr } = await execFileAsync(
+      process.execPath,
+      ['--import', 'tsx', 'src/cli/auth.ts', ...args],
+      { cwd: process.cwd(), env, timeout: 20_000 },
+    );
+    return { code: 0, stdout, stderr };
+  } catch (err) {
+    const error = err as { code?: number; stdout?: string; stderr?: string };
+    return { code: typeof error.code === 'number' ? error.code : 1, stdout: error.stdout ?? '', stderr: error.stderr ?? '' };
+  }
+}
+
+describe('src/cli/auth.ts 授权 CLI', () => {
+  const envs: MailTestEnv[] = [];
+  afterEach(() => {
+    for (const env of envs.splice(0)) env.cleanup();
+  });
+
+  it('IMAP 账号输出授权码指引，不回显环境变量凭据', async () => {
+    const env = makeMailTestEnv(() => [
+      {
+        id: 'imap-cli',
+        provider: 'imap',
+        address: '10001@qq.com',
+        secretRef: { type: 'env', name: 'AA_TEST_CLI_AUTH_CODE' },
+        imap: { host: 'imap.qq.com', port: 993, secure: true },
+      },
+    ]);
+    envs.push(env);
+    const sentinel = 'CLI_AUTH_CODE_SENTINEL_9876543210';
+    const result = await runCli(['imap-cli'], {
+      ...process.env,
+      AA_CONFIG: env.env.configPath,
+      AA_HOME: env.env.home,
+      AA_TEST_CLI_AUTH_CODE: sentinel,
+    });
+    expect(result.code).toBe(0);
+    expect(result.stdout).toContain('授权码');
+    expect(result.stdout).not.toContain(sentinel);
+    expect(result.stderr).not.toContain(sentinel);
+  });
+
+  it('缺少账号参数或账号不存在时非零退出并给出中文提示', async () => {
+    const env = makeMailTestEnv([]);
+    envs.push(env);
+    const noArg = await runCli([], { ...process.env, AA_CONFIG: env.env.configPath, AA_HOME: env.env.home });
+    expect(noArg.code).not.toBe(0);
+    expect(noArg.stderr).toContain('用法');
+
+    const missing = await runCli(['nope'], { ...process.env, AA_CONFIG: env.env.configPath, AA_HOME: env.env.home });
+    expect(missing.code).not.toBe(0);
+    expect(missing.stderr).toContain('未找到账号');
+  });
+});

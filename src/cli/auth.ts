@@ -1,0 +1,58 @@
+#!/usr/bin/env node
+// 交互式邮箱授权 CLI（不暴露为 MCP 工具）：
+//   node --import tsx src/cli/auth.ts <accountId>
+// 只做 OAuth 授权并把 token 落盘到账号 secretRef 指定的 token 文件；绝不打印任何 token / 授权码。
+import { loadConfig } from '../core/config.js';
+import { createPaths } from '../core/paths.js';
+import { createAudit } from '../core/audit.js';
+import { createGuard, redact } from '../core/guard.js';
+import { runAccountAuth } from '../mail/oauth.js';
+import type { ToolCtx } from '../tools/types.js';
+
+async function main(): Promise<void> {
+  const accountId = (process.argv[2] ?? '').trim();
+  if (accountId === '') {
+    console.error('用法：node --import tsx src/cli/auth.ts <accountId>');
+    process.exitCode = 1;
+    return;
+  }
+
+  const config = loadConfig(process.env);
+  if (!config.configured) {
+    console.error(`未配置：${config.error ?? '缺少 config.json'}`);
+    process.exitCode = 1;
+    return;
+  }
+  const account = config.accounts.find((item) => item.id === accountId);
+  if (!account) {
+    console.error(`未找到账号：${accountId}`);
+    process.exitCode = 1;
+    return;
+  }
+
+  const paths = createPaths(config, process.env);
+  const audit = createAudit(paths.home.auditLog);
+  const guard = createGuard({ audit, env: process.env });
+  const ctx: ToolCtx = { config, paths, audit, guard };
+  const ensured = await paths.ensure();
+  const failed = ensured.failed.find((item) => item.path === paths.home.tokens);
+  if (failed) {
+    console.error('tokens 目录不可用，请检查 ~/.admin-assistant 的磁盘与权限');
+    process.exitCode = 1;
+    return;
+  }
+
+  const result = await runAccountAuth(ctx, account);
+  if (result.kind === 'imap') {
+    console.log(result.message);
+    return;
+  }
+  audit.record({ action: 'mail_auth', target: account.id, result: 'ok', detail: `provider=${result.kind}` });
+  console.log(`授权完成，token 已保存到：${result.tokenPath}`);
+}
+
+main().catch((err: unknown) => {
+  const message = redact(err instanceof Error ? err.message : String(err));
+  process.stderr.write(`授权失败：${message}\n`);
+  process.exitCode = 1;
+});

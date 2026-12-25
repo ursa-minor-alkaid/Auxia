@@ -2,7 +2,9 @@
 
 为个人行政事务（多邮箱、微信文件、大量网站登录与在线表单）提供一套跑在现有 AI Agent 桌面软件里的助手能力：把邮件与微信文件归档到本地供后续按需查看，把常用密码安全地用于网站登录，并维护一套人和 AI 都能快速定位的记忆。
 
-**当前状态**：需求已定稿（v1.1）、架构方案 v0.1 已定稿，**尚未开始编码**。下一阶段由开发智能体执行 M0 + M1。
+**当前状态**：M0（骨架与接入）+ M1（归档三件套）**已编码完成**。`npm run typecheck`、`npm test`（83 项通过，1 项真实账号集成测试按设计跳过）、`npm run build`（Node SEA 单文件 `dist/admin-assistant.exe`）、`npm run test:artifact`（产物 stdio 冒烟）全部通过。M2（凭据与登录）与 M3（打磨）**未开始**。
+
+> 真机验收仍有缺口：三邮箱需要真实账号与 OAuth 应用、微信需要真实数据目录、WorkBuddy 桌面端接入未验证、宿主侧"工具被列出"需重启客户端后确认。详见下文「已知问题与未验证项」。
 
 ---
 
@@ -29,6 +31,72 @@
 ```
 
 > 归档数据**不在**本仓库：按项目制存放在各项目的 `<项目根>/resources/文档汇总/`，全局配置与记忆在 `~/.admin-assistant/`。
+
+---
+
+## 实现说明（M0 + M1）
+
+### 源码布局
+
+```
+src/
+  index.ts  server.ts     装配 ToolCtx 与全部工具 → 单个 stdio MCP server
+  core/                   config（凭据只允许引用）/ paths / audit / guard（脱敏 + 无人值守本地拒绝）
+  tools/                  status + mail / wechat / memory 三个 registrar
+  mail/  wechat/  memory/ 三个域的引擎
+  cli/auth.ts             交互式授权入口（OAuth / IMAP 授权码指引）
+tests/                    core / mail / wechat / memory / smoke
+scripts/build.mjs         esbuild 单文件 + Node SEA 打包
+docs/host-config/         三家宿主接入配置示例与字段依据
+```
+
+### 已实现工具（同一个 server，共 16 个）
+
+`status`；`mail_sync` / `mail_list` / `mail_search` / `mail_delete` / `mail_export`；`wechat_archive` / `wechat_list` / `wechat_export` / `wechat_delete` / `wechat_note`；`memory_index` / `memory_propose` / `memory_commit` / `memory_read` / `memory_search`。
+
+工具只返回**文件路径 + 短摘要**；外部内容（邮件正文、微信文件与聊天片段）一律标记为不可信；删除只动本地归档。
+
+### 检查与构建
+
+| 命令 | 作用 |
+|---|---|
+| `npm run typecheck` | `tsc --noEmit` |
+| `npm test` | vitest 全量 |
+| `npm run build` | 打包 `dist/admin-assistant.exe`（Node SEA，自包含） |
+| `npm run test:artifact` | 真实 spawn 产物的 stdio 冒烟 |
+| `npm run auth -- <accountId>` | 交互式授权（OAuth 走回环地址；IMAP 输出授权码指引），不回显任何凭据 |
+
+### 配置
+
+`~/.admin-assistant/config.json`（或用 `AA_CONFIG` 指向别处）：`inboxProjectRoot`、`accounts[]`（`id` / `provider` / `secretRef` / `imap` / `oauth` / `rateLimit`）、`wechat.sourceDirs` + `wechat.layout`、`memory.maxLines` / `maxBytes` / `maxEntries`。
+
+- **凭据只写引用**：`secretRef: { "type": "file" | "env", ... }`。配置文件里出现 `password` / `token` / `授权码` 这类内联键会直接校验失败。
+- OAuth 账号的 token 落 `~/.admin-assistant/tokens/<id>.json`；续期失败会写 `refresh_failed` 标记，`status()` 显式告警。
+
+### 落盘结构
+
+- **邮件**：`<account>/YYYY-MM/<msgid>.md` + `att/<msgid>/<附件>` + `index.db`（FTS5 trigram）+ `exports/`；**不产出 `.eml`**
+- **微信**：`wechat/raw/{3x|4x}/YYYY-MM/{file|video}/` + 月度 `manifest.csv`（原路径 / size / mtime / sha1 / 归档相对路径）；`wechat/derived/`（含 `notes/`、`exports/`）+ 派生层 `manifest.csv`
+- **记忆**：全局 `~/.admin-assistant/memory/` 与项目 `resources/文档汇总/memory/`，各含 `INDEX.md` + `topics/`（全局另有 `sources/` 原文指针）
+
+### 宿主接入
+
+见 [docs/host-config/README.md](docs/host-config/README.md)：三家各一条 stdio 配置、字段依据、与架构方案的差异、记忆加载落点，以及守 `memory_commit` 的人工闸门配置。server **不依赖当前工作目录**，配置路径通过 `AA_CONFIG` 传入。
+
+### 已知问题与未验证项
+
+- **三邮箱真机接入未验证**（本机无账号）：Gmail / Outlook / QQ 的授权、token 自动续期、限流与各服务商错误码均未实测；同步、游标回退、编码、检索等逻辑用假 provider 与 MIME 夹具覆盖。
+- **微信真实目录形态未实测**（本机无微信数据目录）：用仿真目录验证了只读复制、排除、去重与待重试；未完成标记目前只排除 `.tmp`，若实测出现 `*.part` 等形态需补充。
+- **WorkBuddy 桌面端接入未验证**；其 stdio 配置只写官方 schema 确认的键。
+- **宿主侧"工具被列出"需重启客户端后确认**（server 侧已验证：产物握手成功、暴露 16 个工具、`status()` 正常）。
+- **与文档冲突之处以实测为准（未改文档）**：
+  - FTS5 必须用默认 `detail=full`——`detail=none` 会让 ≥4 字中文查询直接报 `phrase queries are not supported`；
+  - `@azure/msal-node` 没有 `SerializableTokenCache`（那是 MSAL Python 的类名），实际用 `cachePlugin`；
+  - CodeBuddy 的 `mcp.json` 没有 `timeout` / `enabled`，禁用键是 `disabled`；
+  - WorkBuddy 的 `timeout` / `runtime` / `minWorkbuddyVersion` 与"只允许一个 server"在官方文档与 schema 中查不到依据。
+- `status()` 只报"游标是否存在"与上次同步时间，不回传游标内容。
+- `wechat_note` 写入的片段未登记到派生层 `manifest.csv`（片段没有原样层 sha1 可追溯）。
+- 记忆超限时只**暂停写入并提示人工整理**；压缩合并与 `memory_compact` 属 M3。
 
 ---
 

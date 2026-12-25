@@ -1,0 +1,168 @@
+// 交互式授权（仅 CLI 使用，不暴露为 MCP 工具）：
+// - Gmail：OAuth2Client + PKCE(S256) + 回环重定向 http://127.0.0.1:<port>，scope gmail.readonly。
+// - Outlook：MSAL PublicClientApplication.acquireTokenInteractive（内置 PKCE + 回环），cachePlugin 落盘。
+// 绝不打印任何 token / 授权码；只输出授权 URL 与最终 token 文件路径。
+import { spawn } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
+import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
+import { dirname } from 'node:path';
+import { CodeChallengeMethod, OAuth2Client } from 'google-auth-library';
+import type { MailAccountConfig } from '../core/config.js';
+import type { ToolCtx } from '../tools/types.js';
+import { AuthConfigError } from './errors.js';
+import { OUTLOOK_SCOPES, createMsalApp } from './providers/outlook.js';
+import { GMAIL_READONLY_SCOPE } from './providers/gmail.js';
+import { clearRefreshFailed, resolveOAuthSettings, writeTokenFile } from './secret.js';
+
+export type AccountAuthResult = { kind: 'gmail' | 'outlook'; tokenPath: string } | { kind: 'imap'; message: string };
+
+function launchBrowser(command: string, args: string[]): void {
+  try {
+    const child = spawn(command, args, { detached: true, stdio: 'ignore' });
+    child.on('error', () => undefined);
+    child.unref();
+  } catch {
+    // 无法自动打开浏览器时，用户可手动复制终端打印的授权 URL
+  }
+}
+
+export async function openExternalBrowser(url: string): Promise<void> {
+  process.stdout.write(`请在浏览器中完成授权（如未自动打开，请手动复制下面的 URL）：\n${url}\n`);
+  if (process.platform === 'win32') {
+    launchBrowser('rundll32', ['url.dll,FileProtocolHandler', url]);
+  } else if (process.platform === 'darwin') {
+    launchBrowser('open', [url]);
+  } else {
+    launchBrowser('xdg-open', [url]);
+  }
+}
+
+export async function authorizeGmail(ctx: ToolCtx, account: MailAccountConfig): Promise<{ tokenPath: string }> {
+  const settings = resolveOAuthSettings(ctx, account);
+
+  const server = createServer();
+  await new Promise<void>((resolveListen, rejectListen) => {
+    server.once('error', rejectListen);
+    server.listen(settings.redirectPort ?? 0, '127.0.0.1', () => resolveListen());
+  });
+
+  try {
+    const address = server.address();
+    const port = typeof address === 'object' && address !== null ? address.port : 0;
+    if (port <= 0) throw new AuthConfigError('无法分配回环重定向端口');
+    const redirectUri = `http://127.0.0.1:${port}`;
+    const client = new OAuth2Client({
+      clientId: settings.clientId,
+      clientSecret: settings.clientSecret === '' ? undefined : settings.clientSecret,
+      redirectUri,
+    });
+    const { codeVerifier, codeChallenge } = await client.generateCodeVerifierAsync();
+    const state = randomBytes(16).toString('hex');
+    const authUrl = client.generateAuthUrl({
+      access_type: 'offline',
+      prompt: 'consent',
+      scope: [GMAIL_READONLY_SCOPE],
+      code_challenge_method: CodeChallengeMethod.S256,
+      code_challenge: codeChallenge,
+      redirect_uri: redirectUri,
+      state,
+    });
+
+    const codePromise = new Promise<string>((resolveCode, rejectCode) => {
+      const timer = setTimeout(() => rejectCode(new AuthConfigError('授权超时（10 分钟），请重试')), 10 * 60 * 1000);
+      timer.unref?.();
+      server.on('request', (req, res) => {
+        try {
+          const url = new URL(req.url ?? '/', redirectUri);
+          if (url.pathname !== '/' && url.pathname !== '/callback') {
+            res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+            res.end('Not found');
+            return;
+          }
+          const error = url.searchParams.get('error');
+          const code = url.searchParams.get('code');
+          const returnedState = url.searchParams.get('state');
+          if (error) {
+            res.writeHead(400, { 'Content-Type': 'text/html; charset=utf-8' });
+            res.end('<h1>授权失败，请回到终端查看。</h1>');
+            clearTimeout(timer);
+            rejectCode(new AuthConfigError('授权被拒绝或失败（请查看浏览器提示）'));
+            return;
+          }
+          if (!code || returnedState !== state) {
+            res.writeHead(400, { 'Content-Type': 'text/html; charset=utf-8' });
+            res.end('<h1>授权回调校验失败。</h1>');
+            clearTimeout(timer);
+            rejectCode(new AuthConfigError('授权回调缺少 code 或 state 不匹配'));
+            return;
+          }
+          res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+          res.end('<h1>授权完成，可关闭此页面。</h1>');
+          clearTimeout(timer);
+          resolveCode(code);
+        } catch {
+          res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' });
+          res.end('Bad request');
+        }
+      });
+    });
+
+    await openExternalBrowser(authUrl);
+    const code = await codePromise;
+    const { tokens } = await client.getToken({ code, codeVerifier, redirect_uri: redirectUri });
+    if (!tokens.refresh_token) {
+      throw new AuthConfigError('未获得 refresh_token：请在 Google 账号中撤销旧授权后重试，或确认已设置 access_type=offline');
+    }
+    writeTokenFile(settings.tokenPath, {
+      provider: 'gmail',
+      client_id: settings.clientId,
+      refresh_token: tokens.refresh_token,
+      access_token: tokens.access_token ?? '',
+      expiry_date: tokens.expiry_date ?? null,
+      scope: tokens.scope ?? GMAIL_READONLY_SCOPE,
+      token_type: tokens.token_type ?? 'Bearer',
+    });
+    clearRefreshFailed(settings.tokenPath);
+    return { tokenPath: settings.tokenPath };
+  } finally {
+    await new Promise<void>((resolveClose) => server.close(() => resolveClose()));
+  }
+}
+
+export async function authorizeOutlook(ctx: ToolCtx, account: MailAccountConfig): Promise<{ tokenPath: string }> {
+  const settings = resolveOAuthSettings(ctx, account);
+  const pca = createMsalApp(settings);
+  const result = await pca.acquireTokenInteractive({
+    scopes: OUTLOOK_SCOPES,
+    openBrowser: async (url: string) => {
+      await openExternalBrowser(url);
+    },
+    preferredPort: settings.redirectPort,
+    successTemplate: '<h1>授权完成，可关闭此页面。</h1>',
+    errorTemplate: '<h1>授权失败，请回到终端查看。</h1>',
+  });
+  if (!result?.accessToken) throw new AuthConfigError('授权未返回访问令牌');
+  if (!existsSync(settings.tokenPath)) {
+    mkdirSync(dirname(settings.tokenPath), { recursive: true });
+    writeFileSync(settings.tokenPath, pca.getTokenCache().serialize(), { encoding: 'utf8', mode: 0o600 });
+  }
+  clearRefreshFailed(settings.tokenPath);
+  return { tokenPath: settings.tokenPath };
+}
+
+export async function runAccountAuth(ctx: ToolCtx, account: MailAccountConfig): Promise<AccountAuthResult> {
+  if (account.provider === 'imap') {
+    return {
+      kind: 'imap',
+      message:
+        'IMAP 账号使用授权码，不走交互式 OAuth：请在 QQ 邮箱网页版开启 IMAP 并生成授权码，写入账号 secretRef 指向的文件或环境变量（本工具不读取、不回显授权码）。',
+    };
+  }
+  if (account.provider === 'gmail') {
+    const { tokenPath } = await authorizeGmail(ctx, account);
+    return { kind: 'gmail', tokenPath };
+  }
+  const { tokenPath } = await authorizeOutlook(ctx, account);
+  return { kind: 'outlook', tokenPath };
+}

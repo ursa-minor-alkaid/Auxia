@@ -1,0 +1,1300 @@
+// 记忆管理域核心逻辑（M1）：
+// - memory_propose 只校验并暂存在进程内存，绝不落盘；
+// - 只有 memory_commit(id) 能把待审条目写入 topics/ + INDEX.md + sources/ 指针，且 id 必须来自本进程 propose；
+// - 无人值守上下文 memory_commit 由 ctx.guard.denyIfUnattended 本地拒绝并写审计；
+// - 常驻索引超限时先暂停写入并提示人工整理，不静默丢弃；不实现 M3 的压缩合并。
+import { randomBytes } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { isAbsolute, join, resolve, sep } from 'node:path';
+import type { ToolCtx } from '../tools/types.js';
+import {
+  appendIndexLine,
+  buildSourcePointerFile,
+  buildTopicFile,
+  collapseSingleLine,
+  countIndexBytes,
+  countIndexEntries,
+  countIndexLines,
+  emptyIndexMetrics,
+  formatIndexLine,
+  isEntryExpired,
+  isExpiresAtNever,
+  isValidIsoDate,
+  parseFrontmatter,
+  readIndexContent,
+  readIndexMetrics,
+  resolveMemoryLimits,
+  sanitizeTopicBase,
+  titleFromBody,
+} from './metrics.js';
+import {
+  MEMORY_CONTENT_MAX_CHARS,
+  MEMORY_ENTRY_TYPES,
+  MEMORY_PROPOSE_MAX_ITEMS,
+  MEMORY_PROPOSAL_TTL_MS,
+  MEMORY_SOURCE_TYPES,
+  MEMORY_TITLE_MAX_CHARS,
+  type MemoryEntryType,
+  type MemoryIndexMetrics,
+  type MemoryIndexOver,
+  type MemoryLimits,
+  type MemoryScope,
+  type MemorySourceType,
+  type MemoryTopicMeta,
+  type NormalizedMemoryItem,
+  type PendingMemoryBatch,
+  type PendingMemoryEntry,
+} from './types.js';
+
+export class MemoryError extends Error {
+  readonly code: string;
+  constructor(message: string, code = 'memory_error') {
+    super(message);
+    this.name = 'MemoryError';
+    this.code = code;
+  }
+}
+
+export interface MemoryLayer {
+  scope: MemoryScope;
+  base: string;
+  indexPath: string;
+  topicsDir: string;
+  sourcesDir: string;
+}
+
+function layerFromBase(scope: MemoryScope, base: string): MemoryLayer {
+  return {
+    scope,
+    base,
+    indexPath: join(base, 'INDEX.md'),
+    topicsDir: join(base, 'topics'),
+    sourcesDir: join(base, 'sources'),
+  };
+}
+
+export function resolveMemoryLayers(ctx: ToolCtx): { global: MemoryLayer; project: MemoryLayer | null } {
+  const globalLayer = layerFromBase('global', ctx.paths.home.memory);
+  const projectLayer = ctx.paths.archive ? layerFromBase('project', ctx.paths.archive.memory) : null;
+  return { global: globalLayer, project: projectLayer };
+}
+
+// ---------------------------------------------------------------------------
+// 进程内待审存储（仅内存；propose 不写磁盘，commit 才消费）
+// ---------------------------------------------------------------------------
+
+const pendingEntries = new Map<string, PendingMemoryEntry>();
+const pendingBatches = new Map<string, PendingMemoryBatch>();
+
+/** 仅供测试隔离使用：清空本进程待审存储。 */
+export function resetMemoryPendingStore(): void {
+  pendingEntries.clear();
+  pendingBatches.clear();
+}
+
+function newId(prefix: string, taken: (id: string) => boolean): string {
+  for (let i = 0; i < 10; i += 1) {
+    const id = `${prefix}_${randomBytes(6).toString('hex')}`;
+    if (!taken(id)) return id;
+  }
+  return `${prefix}_${randomBytes(10).toString('hex')}`;
+}
+
+function prunePendingStore(nowMs: number): void {
+  const maxRecords = 500;
+  if (pendingEntries.size <= maxRecords) return;
+  for (const [id, entry] of pendingEntries) {
+    if (pendingEntries.size <= maxRecords) break;
+    if (entry.status !== 'pending' || nowMs > entry.expiresAtMs) pendingEntries.delete(id);
+  }
+  for (const [id, batch] of pendingBatches) {
+    if (pendingBatches.size <= 200) break;
+    if (batch.status !== 'pending' || nowMs > batch.expiresAtMs) pendingBatches.delete(id);
+  }
+}
+
+function safeAudit(ctx: ToolCtx, entry: Parameters<ToolCtx['audit']['record']>[0]): void {
+  try {
+    ctx.audit.record(entry);
+  } catch (err) {
+    process.stderr.write(
+      `[admin-assistant] 审计写入失败：${ctx.guard.redact(err instanceof Error ? err.message : err)}\n`,
+    );
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 校验与归一化（E3 四字段缺一拒绝）
+// ---------------------------------------------------------------------------
+
+type UnknownRecord = Record<string, unknown>;
+
+function isRecord(value: unknown): value is UnknownRecord {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function firstString(record: UnknownRecord, keys: string[]): string | undefined {
+  for (const key of keys) {
+    const value = record[key];
+    if (typeof value === 'string') return value;
+  }
+  return undefined;
+}
+
+const ENTRY_TYPE_ALIASES: Record<string, MemoryEntryType> = {
+  偏好: '偏好',
+  preference: '偏好',
+  preferences: '偏好',
+  pref: '偏好',
+  联系人: '联系人',
+  contact: '联系人',
+  contacts: '联系人',
+  常用站点: '常用站点',
+  常用网站: '常用站点',
+  site: '常用站点',
+  sites: '常用站点',
+  website: '常用站点',
+  办事sop: '办事 SOP',
+  sop: '办事 SOP',
+  流程: '办事 SOP',
+  办事流程: '办事 SOP',
+  索引指针: '索引指针',
+  pointer: '索引指针',
+  index: '索引指针',
+  ref: '索引指针',
+};
+
+const SOURCE_TYPE_ALIASES: Record<string, MemorySourceType> = {
+  人工: '人工',
+  manual: '人工',
+  human: '人工',
+  手工: '人工',
+  用户: '人工',
+  邮件: '邮件',
+  mail: '邮件',
+  email: '邮件',
+  'e-mail': '邮件',
+  微信: '微信',
+  wechat: '微信',
+  网页: '网页',
+  web: '网页',
+  webpage: '网页',
+  page: '网页',
+  网站: '网页',
+};
+
+function lookupEntryType(token: string): MemoryEntryType | undefined {
+  const key = token.trim().toLowerCase().replace(/[\s_-]+/g, '');
+  if (key === '办事sop') return '办事 SOP';
+  return ENTRY_TYPE_ALIASES[key] ?? ENTRY_TYPE_ALIASES[token.trim()];
+}
+
+function lookupSourceType(token: string): MemorySourceType | undefined {
+  const key = token.trim().toLowerCase();
+  return SOURCE_TYPE_ALIASES[key] ?? SOURCE_TYPE_ALIASES[token.trim()];
+}
+
+function normalizeEntryType(raw: unknown, index: number): MemoryEntryType {
+  if (typeof raw !== 'string' || raw.trim() === '') {
+    throw new MemoryError(`条目[${index}] 缺少必填字段 type（偏好 / 联系人 / 常用站点 / 办事 SOP / 索引指针）`);
+  }
+  const normalized = lookupEntryType(raw);
+  if (!normalized) {
+    throw new MemoryError(
+      `条目[${index}] 的 type 非法："${collapseSingleLine(raw, 30)}"；只允许 ${MEMORY_ENTRY_TYPES.join(' / ')}`,
+    );
+  }
+  return normalized;
+}
+
+function validateSourcePath(rawPath: string | undefined, index: number): string | undefined {
+  if (rawPath === undefined) return undefined;
+  const path = rawPath.trim();
+  if (path === '') return undefined;
+  if (/[\r\n\u0000]/.test(path)) {
+    throw new MemoryError(`条目[${index}] 的归档文件路径包含换行或控制字符，已拒绝`);
+  }
+  if (path.length > 500) {
+    throw new MemoryError(`条目[${index}] 的归档文件路径过长（超过 500 字符）`);
+  }
+  return path;
+}
+
+function parseSourceField(
+  raw: unknown,
+  explicitPath: string | undefined,
+  index: number,
+): { source: MemorySourceType; sourcePath?: string } {
+  if (raw === undefined || raw === null || (typeof raw === 'string' && raw.trim() === '')) {
+    throw new MemoryError(`条目[${index}] 缺少必填字段 source（人工 / 邮件 / 微信 / 网页）`);
+  }
+
+  let source: MemorySourceType | undefined;
+  let embeddedPath = '';
+
+  if (typeof raw === 'string') {
+    const text = raw.trim();
+    const exact = lookupSourceType(text);
+    if (exact) {
+      source = exact;
+    } else {
+      const prefixMatch = /^([^\s:：(\[（]+)\s*(.*)$/s.exec(text);
+      if (prefixMatch) {
+        source = lookupSourceType(prefixMatch[1]);
+        embeddedPath = prefixMatch[2] ?? '';
+      }
+    }
+    if (!source) {
+      throw new MemoryError(
+        `条目[${index}] 的 source 非法；只允许 ${MEMORY_SOURCE_TYPES.join(' / ')}（外部来源须附归档文件路径）`,
+      );
+    }
+    embeddedPath = embeddedPath
+      .trim()
+      .replace(/^[:：(\[（\s]+/, '')
+      .replace(/[)\]）\s]+$/, '');
+  } else if (isRecord(raw)) {
+    const typeRaw = firstString(raw, ['type', 'kind', 'name', 'category']);
+    if (typeRaw === undefined) {
+      throw new MemoryError(`条目[${index}] 的 source 对象缺少 type（人工 / 邮件 / 微信 / 网页）`);
+    }
+    source = lookupSourceType(typeRaw);
+    if (!source) {
+      throw new MemoryError(
+        `条目[${index}] 的 source.type 非法："${collapseSingleLine(typeRaw, 30)}"；只允许 ${MEMORY_SOURCE_TYPES.join(' / ')}`,
+      );
+    }
+    embeddedPath = firstString(raw, ['path', 'file', 'archivePath', 'archive_path', 'source_path', 'sourcePath']) ?? '';
+  } else {
+    throw new MemoryError(`条目[${index}] 的 source 必须是字符串或对象`);
+  }
+
+  const sourcePath = validateSourcePath(explicitPath ?? embeddedPath, index);
+
+  if (source !== '人工' && !sourcePath) {
+    throw new MemoryError(
+      `条目[${index}] 的 source 为外部来源（${source}）时必须给出归档文件路径（source_path 或 "邮件: <路径>" 形式）`,
+    );
+  }
+
+  return sourcePath ? { source, sourcePath } : { source };
+}
+
+function validateIsoField(
+  raw: unknown,
+  field: 'updated_at' | 'expires_at',
+  index: number,
+): string {
+  if (typeof raw !== 'string' || raw.trim() === '') {
+    throw new MemoryError(`条目[${index}] 缺少必填字段 ${field}（ISO 日期${field === 'expires_at' ? '或 never' : ''}）`);
+  }
+  const value = raw.trim();
+  if (field === 'expires_at' && isExpiresAtNever(value)) return 'never';
+  if (!isValidIsoDate(value)) {
+    throw new MemoryError(
+      `条目[${index}] 的 ${field} 不是合法 ISO 日期："${collapseSingleLine(value, 30)}"${field === 'expires_at' ? '（应为 YYYY-MM-DD 或 never）' : ''}`,
+    );
+  }
+  return value;
+}
+
+function normalizeScope(raw: unknown, ctx: ToolCtx, index: number): MemoryScope {
+  if (raw === undefined || raw === null || raw === '') return 'global';
+  if (typeof raw !== 'string') throw new MemoryError(`条目[${index}] 的 scope 必须是 global 或 project`);
+  const key = raw.trim().toLowerCase();
+  let scope: MemoryScope;
+  if (key === 'global' || key === '全局' || key === 'auto') scope = 'global';
+  else if (key === 'project' || key === '项目') scope = 'project';
+  else throw new MemoryError(`条目[${index}] 的 scope 非法："${collapseSingleLine(raw, 20)}"；只允许 global 或 project`);
+  if (scope === 'project' && !ctx.paths.archive) {
+    throw new MemoryError(`条目[${index}] 指定了 project 作用域，但未配置 inboxProjectRoot，项目记忆层不可用`);
+  }
+  return scope;
+}
+
+function normalizeMemoryItem(
+  ctx: ToolCtx,
+  raw: unknown,
+  index: number,
+): NormalizedMemoryItem {
+  if (!isRecord(raw)) throw new MemoryError(`条目[${index}] 必须是对象`);
+
+  const contentRaw = firstString(raw, ['content', 'text', 'body', 'summary', 'value']);
+  if (contentRaw === undefined || contentRaw.trim() === '') {
+    throw new MemoryError(`条目[${index}] 缺少必填字段 content（提炼后的记忆内容，不能为空）`);
+  }
+  const content = contentRaw.trim();
+  const contentChars = Array.from(content).length;
+  if (contentChars > MEMORY_CONTENT_MAX_CHARS) {
+    throw new MemoryError(
+      `条目[${index}] 的 content 超过单条长度上限（${contentChars} > ${MEMORY_CONTENT_MAX_CHARS} 字符）；请只写提炼后的内容，不要整段粘贴邮件 / 微信原文`,
+    );
+  }
+  if (ctx.guard.redact(content) !== content) {
+    throw new MemoryError(
+      `条目[${index}] 的 content 疑似包含密码 / token / 授权码 / 会话密钥等敏感明文，已拒绝（明文永不进入记忆）`,
+    );
+  }
+
+  const titleRaw = firstString(raw, ['title', 'name']);
+  let title: string;
+  if (titleRaw === undefined) {
+    title = collapseSingleLine(content.split(/\r?\n/)[0] ?? '', 24);
+  } else {
+    title = titleRaw.trim();
+    if (title === '') title = collapseSingleLine(content.split(/\r?\n/)[0] ?? '', 24);
+  }
+  title = collapseSingleLine(title, MEMORY_TITLE_MAX_CHARS);
+  if (title === '') throw new MemoryError(`条目[${index}] 的 title 不能为空`);
+  if (ctx.guard.redact(title) !== title) {
+    throw new MemoryError(`条目[${index}] 的 title 疑似包含敏感明文，已拒绝`);
+  }
+
+  const type = normalizeEntryType(raw.type, index);
+
+  const explicitPath = validateSourcePath(
+    firstString(raw, ['source_path', 'sourcePath', 'archive_path', 'archivePath']),
+    index,
+  );
+  const { source, sourcePath } = parseSourceField(raw.source, explicitPath, index);
+
+  const updatedAt = validateIsoField(
+    raw.updated_at ?? raw.updatedAt,
+    'updated_at',
+    index,
+  );
+  const expiresAt = validateIsoField(
+    raw.expires_at ?? raw.expiresAt,
+    'expires_at',
+    index,
+  );
+
+  const scope = normalizeScope(raw.scope ?? raw.layer ?? raw.target, ctx, index);
+
+  let requestedTopic: string | undefined;
+  const topicRaw = firstString(raw, ['topic']);
+  if (topicRaw !== undefined && topicRaw.trim() !== '') {
+    const topic = topicRaw.trim();
+    if (/[\\/]/.test(topic) || topic.includes('..')) {
+      throw new MemoryError(`条目[${index}] 的 topic 不能包含路径分隔符或 ..`);
+    }
+    requestedTopic = topic;
+  }
+
+  const item: NormalizedMemoryItem = {
+    title,
+    content,
+    type,
+    source,
+    updatedAt,
+    expiresAt,
+    scope,
+  };
+  if (sourcePath) item.sourcePath = sourcePath;
+  if (requestedTopic) item.requestedTopic = requestedTopic;
+  return item;
+}
+
+// ---------------------------------------------------------------------------
+// memory_propose
+// ---------------------------------------------------------------------------
+
+export interface ProposeInput {
+  items?: unknown;
+}
+
+export function proposeMemory(ctx: ToolCtx, args: ProposeInput): Record<string, unknown> {
+  let rawItems = args.items;
+  if (typeof rawItems === 'string') {
+    try {
+      rawItems = JSON.parse(rawItems);
+    } catch {
+      throw new MemoryError('items 不是合法 JSON 数组');
+    }
+  }
+  if (isRecord(rawItems)) rawItems = [rawItems];
+  if (!Array.isArray(rawItems) || rawItems.length === 0) {
+    throw new MemoryError('items 必须是非空数组，每个条目含 content / type / source / updated_at / expires_at');
+  }
+  if (rawItems.length > MEMORY_PROPOSE_MAX_ITEMS) {
+    throw new MemoryError(`单次 memory_propose 最多 ${MEMORY_PROPOSE_MAX_ITEMS} 条，当前 ${rawItems.length} 条`);
+  }
+
+  const normalizedItems = rawItems.map((raw, index) => normalizeMemoryItem(ctx, raw, index));
+  const nowMs = Date.now();
+  prunePendingStore(nowMs);
+
+  const approvalId = newId('apr', (id) => pendingBatches.has(id));
+  const batch: PendingMemoryBatch = {
+    approvalId,
+    itemIds: [],
+    createdAtMs: nowMs,
+    expiresAtMs: nowMs + MEMORY_PROPOSAL_TTL_MS,
+    status: 'pending',
+  };
+
+  const items: Array<Record<string, unknown>> = [];
+  for (const item of normalizedItems) {
+    const id = newId('mem', (candidate) => pendingEntries.has(candidate));
+    const record: PendingMemoryEntry = {
+      id,
+      approvalId,
+      item,
+      createdAtMs: nowMs,
+      expiresAtMs: nowMs + MEMORY_PROPOSAL_TTL_MS,
+      status: 'pending',
+    };
+    pendingEntries.set(id, record);
+    batch.itemIds.push(id);
+    const view: Record<string, unknown> = {
+      id,
+      approvalId,
+      title: item.title,
+      content: item.content,
+      type: item.type,
+      source: item.source,
+      updated_at: item.updatedAt,
+      expires_at: item.expiresAt,
+      scope: item.scope,
+    };
+    if (item.sourcePath) view.source_path = item.sourcePath;
+    if (item.requestedTopic) view.topic = item.requestedTopic;
+    items.push(view);
+  }
+  pendingBatches.set(approvalId, batch);
+
+  return {
+    status: 'pending',
+    approvalId,
+    count: items.length,
+    createdAt: new Date(nowMs).toISOString(),
+    expiresAt: new Date(batch.expiresAtMs).toISOString(),
+    expiresInMinutes: Math.round(MEMORY_PROPOSAL_TTL_MS / 60000),
+    items,
+    note:
+      '待审条目仅保存在进程内存，尚未落盘。请先将清单交人工确认；确认后调用 memory_commit(id) 落盘（可按单条 id 或 approvalId 整批提交）。',
+  };
+}
+
+// ---------------------------------------------------------------------------
+// memory_commit
+// ---------------------------------------------------------------------------
+
+function typeSlug(type: MemoryEntryType): string {
+  switch (type) {
+    case '偏好':
+      return 'preference';
+    case '联系人':
+      return 'contact';
+    case '常用站点':
+      return 'site';
+    case '办事 SOP':
+      return 'sop';
+    case '索引指针':
+      return 'pointer';
+  }
+}
+
+function listMarkdownFiles(dir: string): string[] {
+  try {
+    return readdirSync(dir, { withFileTypes: true })
+      .filter((entry) => entry.isFile() && entry.name.toLowerCase().endsWith('.md'))
+      .map((entry) => entry.name)
+      .sort((a, b) => a.localeCompare(b));
+  } catch {
+    return [];
+  }
+}
+
+function stemSet(layer: MemoryLayer): Set<string> {
+  const set = new Set<string>();
+  for (const file of listMarkdownFiles(layer.topicsDir)) set.add(file.replace(/\.md$/i, ''));
+  for (const file of listMarkdownFiles(layer.sourcesDir)) set.add(file.replace(/\.md$/i, ''));
+  return set;
+}
+
+function chooseTopicStem(base: string, entryId: string, reserved: Set<string>): string {
+  const suffix = entryId.replace(/^mem_/, '').slice(0, 6);
+  let candidate = base;
+  if (!reserved.has(candidate)) {
+    reserved.add(candidate);
+    return candidate;
+  }
+  candidate = `${base}-${suffix}`;
+  if (!reserved.has(candidate)) {
+    reserved.add(candidate);
+    return candidate;
+  }
+  let n = 2;
+  while (reserved.has(`${base}-${suffix}-${n}`)) n += 1;
+  candidate = `${base}-${suffix}-${n}`;
+  reserved.add(candidate);
+  return candidate;
+}
+
+function desiredTopicBase(item: NormalizedMemoryItem): string {
+  const fallback = typeSlug(item.type);
+  if (item.requestedTopic) return sanitizeTopicBase(item.requestedTopic, fallback);
+  return sanitizeTopicBase(item.title, fallback);
+}
+
+interface PlannedWrite {
+  entry: PendingMemoryEntry;
+  topicStem: string;
+  topicFileName: string;
+  topicPath: string;
+  sourcePointerPath?: string;
+  indexLine: string;
+}
+
+interface LayerPlan {
+  layer: MemoryLayer;
+  writes: PlannedWrite[];
+  indexContent: string;
+  metrics: MemoryIndexMetrics;
+}
+
+function formatLimitMessage(scope: MemoryScope, metrics: MemoryIndexMetrics): string {
+  const label = scope === 'global' ? '全局' : '项目';
+  return (
+    `记忆常驻索引超过上限（${label}：行 ${metrics.lines}/${metrics.limits.lines}，` +
+    `字节 ${metrics.bytes}/${metrics.limits.bytes}，条目 ${metrics.entries}/${metrics.limits.entries}），` +
+    '已暂停写入；请人工整理压缩后再提交（压缩合并与 memory_compact 待后续实现），不会静默丢弃任何条目。'
+  );
+}
+
+function isBatchOrEntryExpired(record: { expiresAtMs: number; status: string }, nowMs: number): boolean {
+  return record.status === 'expired' || nowMs >= record.expiresAtMs;
+}
+
+export function commitMemory(ctx: ToolCtx, rawId: unknown): Record<string, unknown> {
+  // 红线：无人值守本地拒绝（并写审计），必须发生在任何落盘之前。
+  ctx.guard.denyIfUnattended('memory_commit');
+
+  if (typeof rawId !== 'string' || rawId.trim() === '') {
+    throw new MemoryError('memory_commit 需要 id 参数（memory_propose 返回的待审条目 id 或 approvalId）');
+  }
+  const id = rawId.trim();
+  const nowMs = Date.now();
+
+  const entriesToCommit: PendingMemoryEntry[] = [];
+  let batchRecord: PendingMemoryBatch | undefined;
+
+  const single = pendingEntries.get(id);
+  if (single) {
+    if (single.status === 'committed') {
+      safeAudit(ctx, {
+        action: 'memory_commit',
+        target: id,
+        result: 'rejected',
+        detail: '重复提交：该待审条目已落盘',
+      });
+      throw new MemoryError(`待审条目 ${id} 已提交，不能重复提交`);
+    }
+    if (isBatchOrEntryExpired(single, nowMs)) {
+      single.status = 'expired';
+      safeAudit(ctx, {
+        action: 'memory_commit',
+        target: id,
+        result: 'rejected',
+        detail: '待审条目已过期',
+      });
+      throw new MemoryError(`待审条目 ${id} 已过期，请重新调用 memory_propose`);
+    }
+    entriesToCommit.push(single);
+  } else {
+    const batch = pendingBatches.get(id);
+    if (!batch) {
+      safeAudit(ctx, {
+        action: 'memory_commit',
+        target: id,
+        result: 'rejected',
+        detail: '未知待审 id（未经 memory_propose 生成）',
+      });
+      throw new MemoryError(
+        `未知的待审 id：${id}；只能提交本进程 memory_propose 生成的待审条目（不存在绕过 propose 的写入路径）`,
+      );
+    }
+    if (batch.status === 'committed') {
+      safeAudit(ctx, {
+        action: 'memory_commit',
+        target: id,
+        result: 'rejected',
+        detail: '重复提交：该审批批次已落盘',
+      });
+      throw new MemoryError(`审批号 ${id} 已提交，不能重复提交`);
+    }
+    if (isBatchOrEntryExpired(batch, nowMs)) {
+      batch.status = 'expired';
+      safeAudit(ctx, {
+        action: 'memory_commit',
+        target: id,
+        result: 'rejected',
+        detail: '待审批次已过期',
+      });
+      throw new MemoryError(`审批号 ${id} 已过期，请重新调用 memory_propose`);
+    }
+    batchRecord = batch;
+    for (const itemId of batch.itemIds) {
+      const entry = pendingEntries.get(itemId);
+      if (!entry) continue;
+      if (entry.status === 'committed') continue;
+      if (isBatchOrEntryExpired(entry, nowMs)) {
+        entry.status = 'expired';
+        safeAudit(ctx, {
+          action: 'memory_commit',
+          target: id,
+          result: 'rejected',
+          detail: `待审条目 ${itemId} 已过期`,
+        });
+        throw new MemoryError(`待审条目 ${itemId} 已过期，请重新调用 memory_propose`);
+      }
+      entriesToCommit.push(entry);
+    }
+    if (entriesToCommit.length === 0) {
+      const allCommitted =
+        batch.itemIds.length > 0 &&
+        batch.itemIds.every((itemId) => pendingEntries.get(itemId)?.status === 'committed');
+      if (allCommitted) {
+        batch.status = 'committed';
+        safeAudit(ctx, {
+          action: 'memory_commit',
+          target: id,
+          result: 'rejected',
+          detail: '重复提交：该审批批次已落盘',
+        });
+        throw new MemoryError(`审批号 ${id} 已提交，不能重复提交`);
+      }
+      safeAudit(ctx, {
+        action: 'memory_commit',
+        target: id,
+        result: 'rejected',
+        detail: '审批号下没有可提交的待审条目',
+      });
+      throw new MemoryError(`审批号 ${id} 下没有可提交的待审条目`);
+    }
+  }
+
+  const layers = resolveMemoryLayers(ctx);
+  const limits = resolveMemoryLimits(ctx.config.memory);
+
+  // 预检：先计算落盘后的 INDEX 内容并检查硬上限；任何超限都在写盘前整体拒绝（不静默丢弃、不写半截）。
+  const grouped = new Map<MemoryScope, PendingMemoryEntry[]>();
+  for (const entry of entriesToCommit) {
+    const list = grouped.get(entry.item.scope) ?? [];
+    list.push(entry);
+    grouped.set(entry.item.scope, list);
+  }
+
+  const plans: LayerPlan[] = [];
+  for (const [scope, list] of grouped) {
+    const layer = scope === 'global' ? layers.global : layers.project;
+    if (!layer) {
+      safeAudit(ctx, {
+        action: 'memory_commit',
+        target: id,
+        result: 'rejected',
+        detail: '项目记忆层不可用（未配置 inboxProjectRoot）',
+      });
+      throw new MemoryError('项目记忆层不可用（未配置 inboxProjectRoot）');
+    }
+    const existing = existsSync(layer.indexPath) ? readFileSync(layer.indexPath, 'utf8') : null;
+    const reserved = stemSet(layer);
+    let prospective = existing;
+    const writes: PlannedWrite[] = [];
+    for (const entry of list) {
+      const base = desiredTopicBase(entry.item);
+      const topicStem = chooseTopicStem(base, entry.id, reserved);
+      const topicFileName = `${topicStem}.md`;
+      const indexLine = formatIndexLine(entry.item.type, entry.item.title, topicFileName);
+      prospective = appendIndexLine(prospective, scope, indexLine);
+      const write: PlannedWrite = {
+        entry,
+        topicStem,
+        topicFileName,
+        topicPath: join(layer.topicsDir, topicFileName),
+        indexLine,
+      };
+      if (entry.item.sourcePath) {
+        write.sourcePointerPath = join(layer.sourcesDir, `${topicStem}.md`);
+      }
+      writes.push(write);
+    }
+    const indexContent = prospective ?? '';
+    const metrics = metricsOfContent(layer.indexPath, indexContent, limits);
+    if (!metrics.withinLimits) {
+      safeAudit(ctx, {
+        action: 'memory_commit',
+        target: id,
+        result: 'limit_exceeded',
+        detail: `scope=${scope}; lines=${metrics.lines}/${limits.lines}; bytes=${metrics.bytes}/${limits.bytes}; entries=${metrics.entries}/${limits.entries}`,
+      });
+      throw new MemoryError(formatLimitMessage(scope, metrics), 'limit_exceeded');
+    }
+    plans.push({ layer, writes, indexContent, metrics });
+  }
+
+  // 写盘：topics 详情层 → sources 指针层 → INDEX.md 常驻索引层。
+  const writtenEntries: Array<Record<string, unknown>> = [];
+  try {
+    for (const plan of plans) {
+      mkdirSync(plan.layer.topicsDir, { recursive: true });
+      mkdirSync(plan.layer.sourcesDir, { recursive: true });
+      for (const write of plan.writes) {
+        const item = write.entry.item;
+        writeFileSync(
+          write.topicPath,
+          buildTopicFile({
+            id: write.entry.id,
+            title: item.title,
+            content: item.content,
+            type: item.type,
+            source: item.source,
+            sourcePath: item.sourcePath,
+            updatedAt: item.updatedAt,
+            expiresAt: item.expiresAt,
+          }),
+          'utf8',
+        );
+        if (write.sourcePointerPath && item.sourcePath) {
+          writeFileSync(
+            write.sourcePointerPath,
+            buildSourcePointerFile({
+              entryId: write.entry.id,
+              topicFileName: write.topicFileName,
+              type: item.type,
+              source: item.source,
+              sourcePath: item.sourcePath,
+              updatedAt: item.updatedAt,
+              expiresAt: item.expiresAt,
+              createdAt: new Date(nowMs).toISOString(),
+            }),
+            'utf8',
+          );
+        }
+      }
+      writeFileSync(plan.layer.indexPath, plan.indexContent, 'utf8');
+    }
+  } catch (err) {
+    const message = ctx.guard.redact(err instanceof Error ? err.message : String(err));
+    safeAudit(ctx, {
+      action: 'memory_commit',
+      target: id,
+      result: 'error',
+      detail: `落盘失败：${message}`,
+    });
+    throw new MemoryError(`写入记忆失败：${message}`, 'write_failed');
+  }
+
+  for (const plan of plans) {
+    for (const write of plan.writes) {
+      const item = write.entry.item;
+      write.entry.status = 'committed';
+      write.entry.topic = write.topicStem;
+      const view: Record<string, unknown> = {
+        id: write.entry.id,
+        title: item.title,
+        type: item.type,
+        source: item.source,
+        updated_at: item.updatedAt,
+        expires_at: item.expiresAt,
+        scope: item.scope,
+        topic: write.topicStem,
+        topicPath: write.topicPath,
+        indexPath: plan.layer.indexPath,
+      };
+      if (item.sourcePath) {
+        view.source_path = item.sourcePath;
+        view.sourcePointerPath = write.sourcePointerPath;
+      }
+      writtenEntries.push(view);
+      safeAudit(ctx, {
+        action: 'memory_commit',
+        target: write.topicPath,
+        result: 'ok',
+        detail: `id=${write.entry.id}; scope=${item.scope}; type=${item.type}; expires_at=${item.expiresAt}`,
+      });
+    }
+  }
+  if (batchRecord) batchRecord.status = 'committed';
+  for (const entry of entriesToCommit) {
+    const batch = pendingBatches.get(entry.approvalId);
+    if (!batch) continue;
+    const allCommitted = batch.itemIds.every(
+      (itemId) => pendingEntries.get(itemId)?.status === 'committed',
+    );
+    if (allCommitted) batch.status = 'committed';
+  }
+
+  const warnings: string[] = [];
+  const expired = collectExpiredEntries(layers, new Date(nowMs));
+  if (expired.length > 0) {
+    warnings.push(`检测到 ${expired.length} 条已过期条目，建议整理（压缩合并 / 清理请人工处理）`);
+  }
+  const lastPlan = plans[plans.length - 1];
+  const firstWrite = plans[0]?.writes[0];
+  const payload: Record<string, unknown> = {
+    status: 'committed',
+    id,
+    committedCount: writtenEntries.length,
+    entries: writtenEntries,
+    metrics: {
+      global: readIndexMetrics(layers.global.indexPath, limits),
+      project: layers.project ? readIndexMetrics(layers.project.indexPath, limits) : null,
+    },
+    warnings,
+    needsCompaction: warnings.length > 0,
+    needs_compaction: warnings.length > 0,
+    message: warnings.length > 0 ? `已落盘 ${writtenEntries.length} 条，但有警告需关注。` : `已落盘 ${writtenEntries.length} 条记忆。`,
+  };
+  if (writtenEntries.length === 1 && firstWrite && lastPlan) {
+    const only = writtenEntries[0];
+    payload.topic = only.topic;
+    payload.topicPath = only.topicPath;
+    payload.indexPath = only.indexPath;
+    if (only.sourcePointerPath) payload.sourcePointerPath = only.sourcePointerPath;
+    payload.entry = only;
+  }
+  return payload;
+}
+
+function metricsOfContent(
+  indexPath: string,
+  content: string,
+  limits: MemoryLimits,
+): MemoryIndexMetrics {
+  const lines = countIndexLines(content);
+  const bytes = countIndexBytes(content);
+  const entries = countIndexEntries(content);
+  const over: MemoryIndexOver = {
+    lines: lines > limits.lines,
+    bytes: bytes > limits.bytes,
+    entries: entries > limits.entries,
+  };
+  return {
+    indexPath,
+    exists: true,
+    lines,
+    bytes,
+    entries,
+    limits,
+    withinLimits: !over.lines && !over.bytes && !over.entries,
+    over,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 读取、检索、索引
+// ---------------------------------------------------------------------------
+
+interface ParsedFile {
+  scope: MemoryScope;
+  layer: MemoryLayer;
+  kind: 'topic' | 'source';
+  fileName: string;
+  stem: string;
+  path: string;
+  meta: MemoryTopicMeta;
+  title: string;
+  body: string;
+}
+
+function readParsedFiles(layer: MemoryLayer, kind: 'topic' | 'source'): ParsedFile[] {
+  const dir = kind === 'topic' ? layer.topicsDir : layer.sourcesDir;
+  const files: ParsedFile[] = [];
+  for (const fileName of listMarkdownFiles(dir)) {
+    const filePath = join(dir, fileName);
+    let text: string;
+    try {
+      text = readFileSync(filePath, 'utf8');
+    } catch {
+      continue;
+    }
+    const { meta, body } = parseFrontmatter(text);
+    const stem = fileName.replace(/\.md$/i, '');
+    let title = titleFromBody(body, meta.title ?? stem);
+    if (kind === 'source') title = `原文指针：${meta.source_path ?? stem}`;
+    files.push({ scope: layer.scope, layer, kind, fileName, stem, path: filePath, meta, title, body });
+  }
+  return files;
+}
+
+function collectExpiredEntries(
+  layers: { global: MemoryLayer; project: MemoryLayer | null },
+  now: Date,
+): Array<{ scope: MemoryScope; topic: string; path: string; expires_at: string }> {
+  const expired: Array<{ scope: MemoryScope; topic: string; path: string; expires_at: string }> = [];
+  const available = layers.project ? [layers.global, layers.project] : [layers.global];
+  for (const layer of available) {
+    for (const file of readParsedFiles(layer, 'topic')) {
+      const expires = file.meta.expires_at;
+      if (!expires || isExpiresAtNever(expires)) continue;
+      if (isEntryExpired(expires, now)) {
+        expired.push({ scope: layer.scope, topic: file.stem, path: file.path, expires_at: expires });
+      }
+    }
+  }
+  return expired;
+}
+
+function combineLimitCheck(
+  layers: { global: MemoryLayer; project: MemoryLayer | null },
+  limits: MemoryLimits,
+): { metrics: MemoryIndexMetrics; reasons: string[] } {
+  const globalContent = readIndexContent(layers.global.indexPath);
+  const projectContent = layers.project ? readIndexContent(layers.project.indexPath) : null;
+  const totalLines =
+    countIndexLines(globalContent.content) + (projectContent ? countIndexLines(projectContent.content) : 0);
+  const totalBytes =
+    globalContent.bytes + (projectContent ? projectContent.bytes : 0);
+  const totalEntries =
+    countIndexEntries(globalContent.content) +
+    (projectContent ? countIndexEntries(projectContent.content) : 0);
+  const over: MemoryIndexOver = {
+    lines: totalLines > limits.lines,
+    bytes: totalBytes > limits.bytes,
+    entries: totalEntries > limits.entries,
+  };
+  const combined: MemoryIndexMetrics = {
+    indexPath: null,
+    exists: globalContent.exists || Boolean(projectContent?.exists),
+    lines: totalLines,
+    bytes: totalBytes,
+    entries: totalEntries,
+    limits,
+    withinLimits: !over.lines && !over.bytes && !over.entries,
+    over,
+  };
+  const reasons: string[] = [];
+  if (!combined.withinLimits) {
+    reasons.push(
+      `全局与项目常驻索引合计超过上限（行 ${totalLines}/${limits.lines}，字节 ${totalBytes}/${limits.bytes}，条目 ${totalEntries}/${limits.entries}）`,
+    );
+  }
+  return { metrics: combined, reasons };
+}
+
+export function getMemoryIndex(ctx: ToolCtx): Record<string, unknown> {
+  const layers = resolveMemoryLayers(ctx);
+  const limits = resolveMemoryLimits(ctx.config.memory);
+
+  const buildLayerView = (layer: MemoryLayer | null, scope: MemoryScope) => {
+    if (!layer) {
+      const empty = emptyIndexMetrics(null, limits);
+      return {
+        scope,
+        base: null,
+        available: false,
+        content: '',
+        ...empty,
+      };
+    }
+    const { exists, content, bytes } = readIndexContent(layer.indexPath);
+    const lines = countIndexLines(content);
+    const entries = countIndexEntries(content);
+    const over: MemoryIndexOver = {
+      lines: lines > limits.lines,
+      bytes: bytes > limits.bytes,
+      entries: entries > limits.entries,
+    };
+    const metrics: MemoryIndexMetrics = {
+      indexPath: layer.indexPath,
+      exists,
+      lines,
+      bytes,
+      entries,
+      limits,
+      withinLimits: !over.lines && !over.bytes && !over.entries,
+      over,
+    };
+    return { scope, base: layer.base, available: true, content, ...metrics };
+  };
+
+  const globalView = buildLayerView(layers.global, 'global');
+  const projectView = buildLayerView(layers.project, 'project');
+  const combinedCheck = combineLimitCheck(layers, limits);
+  const expired = collectExpiredEntries(layers, new Date());
+
+  const reasons: string[] = [];
+  if (!globalView.withinLimits) reasons.push('全局记忆常驻索引超过硬上限（行 / 字节 / 条目）');
+  if (projectView.available && !projectView.withinLimits) reasons.push('项目记忆常驻索引超过硬上限（行 / 字节 / 条目）');
+  if (!combinedCheck.metrics.withinLimits) reasons.push(...combinedCheck.reasons);
+  if (expired.length > 0) reasons.push(`存在 ${expired.length} 条已过期条目，建议整理`);
+  const warnings: string[] = [];
+  if (!layers.project) warnings.push('未配置 inboxProjectRoot，项目记忆层不可用（仅返回全局记忆）');
+  if (!globalView.exists) warnings.push('全局 INDEX.md 尚不存在（尚无落盘记忆）');
+  if (layers.project && !projectView.exists) warnings.push('项目 INDEX.md 尚不存在（尚无项目补充记忆）');
+
+  return {
+    global: globalView,
+    project: projectView,
+    combined: combinedCheck.metrics,
+    limits,
+    needsCompaction: reasons.length > 0,
+    needs_compaction: reasons.length > 0,
+    compactionReasons: reasons,
+    expiredCount: expired.length,
+    expired: expired.slice(0, 20),
+    warnings,
+    note: '常驻索引层只含索引与指针；详情请用 memory_read(topic)，检索请用 memory_search(query)。',
+  };
+}
+
+function parseScopeArg(raw: unknown): MemoryScope | undefined {
+  if (raw === undefined || raw === null || raw === '') return undefined;
+  if (typeof raw !== 'string') throw new MemoryError('scope 必须是 global 或 project');
+  const key = raw.trim().toLowerCase();
+  if (key === 'global' || key === '全局') return 'global';
+  if (key === 'project' || key === '项目') return 'project';
+  throw new MemoryError(`scope 非法："${collapseSingleLine(raw, 20)}"；只允许 global 或 project`);
+}
+
+function scopedLayers(
+  layers: { global: MemoryLayer; project: MemoryLayer | null },
+  scope: MemoryScope | undefined,
+): MemoryLayer[] {
+  if (scope === 'global') return [layers.global];
+  if (scope === 'project') {
+    if (!layers.project) throw new MemoryError('项目记忆层不可用（未配置 inboxProjectRoot）');
+    return [layers.project];
+  }
+  return layers.project ? [layers.global, layers.project] : [layers.global];
+}
+
+function metadataView(meta: MemoryTopicMeta, kind: 'topic' | 'source', title: string): Record<string, unknown> {
+  const out: Record<string, unknown> = { title };
+  if (kind === 'topic') {
+    if (meta.id) out.id = meta.id;
+  } else if (meta.entry_id) {
+    out.id = meta.entry_id;
+  }
+  if (meta.type) out.type = meta.type;
+  if (meta.source) out.source = meta.source;
+  if (meta.source_path) out.source_path = meta.source_path;
+  if (meta.updated_at) out.updated_at = meta.updated_at;
+  if (meta.expires_at) out.expires_at = meta.expires_at;
+  return out;
+}
+
+function isInsideDir(target: string, dir: string): boolean {
+  const resolvedTarget = resolve(target);
+  const resolvedDir = resolve(dir);
+  return resolvedTarget === resolvedDir || resolvedTarget.startsWith(`${resolvedDir}${sep}`);
+}
+
+export function readMemory(ctx: ToolCtx, rawTopic: unknown, rawScope?: unknown): Record<string, unknown> {
+  if (typeof rawTopic !== 'string' || rawTopic.trim() === '') {
+    throw new MemoryError('memory_read 需要 topic 参数（主题名、主题 id 或 topics/ 下的文件名）');
+  }
+  const raw = rawTopic.trim();
+  const scope = parseScopeArg(rawScope);
+  const layers = resolveMemoryLayers(ctx);
+  const available = scopedLayers(layers, scope);
+
+  // 允许直接传入记忆目录内的绝对路径（例如 commit 返回的 topicPath）。
+  if (isAbsolute(raw)) {
+    const resolved = resolve(raw);
+    for (const layer of available) {
+      for (const kind of ['topic', 'source'] as const) {
+        const dir = kind === 'topic' ? layer.topicsDir : layer.sourcesDir;
+        if (!isInsideDir(resolved, dir)) continue;
+        if (!existsSync(resolved)) continue;
+        const text = readFileSync(resolved, 'utf8');
+        const { meta, body } = parseFrontmatter(text);
+        const stem = resolved.replace(/\\/g, '/').split('/').pop()?.replace(/\.md$/i, '') ?? '';
+        const title = kind === 'topic' ? titleFromBody(body, meta.title ?? stem) : `原文指针：${meta.source_path ?? stem}`;
+        return {
+          scope: layer.scope,
+          kind,
+          topic: stem,
+          path: resolved,
+          content: text,
+          metadata: metadataView(meta, kind, title),
+          matchedBy: 'path',
+        };
+      }
+    }
+    // 绝对路径不在记忆目录内时按非法参数处理，防止越界读取。
+    throw new MemoryError('topic 路径不在记忆目录范围内，已拒绝');
+  }
+
+  let normalized = raw.replace(/\\/g, '/');
+  let kindHint: 'topic' | 'source' | undefined;
+  if (normalized.startsWith('topics/')) {
+    kindHint = 'topic';
+    normalized = normalized.slice('topics/'.length);
+  } else if (normalized.startsWith('sources/')) {
+    kindHint = 'source';
+    normalized = normalized.slice('sources/'.length);
+  }
+  if (normalized.includes('/') || normalized.includes('..') || normalized.includes('\u0000')) {
+    throw new MemoryError('topic 参数非法（只能是主题名、主题 id 或 topics/ 下的文件名）');
+  }
+  const needle = normalized.replace(/\.md$/i, '').trim();
+  if (needle === '') throw new MemoryError('topic 参数不能为空');
+  const lower = needle.toLowerCase();
+
+  for (const layer of available) {
+    const kinds: Array<'topic' | 'source'> = kindHint ? [kindHint] : ['topic', 'source'];
+    for (const kind of kinds) {
+      const files = readParsedFiles(layer, kind);
+      let match: { file: ParsedFile; matchedBy: string } | undefined;
+      match = files
+        .filter((file) => file.stem.toLowerCase() === lower)
+        .map((file) => ({ file, matchedBy: 'stem' }))[0];
+      if (!match) {
+        match = files
+          .filter((file) => (file.meta.id ?? file.meta.entry_id ?? '').toLowerCase() === lower)
+          .map((file) => ({ file, matchedBy: 'id' }))[0];
+      }
+      if (!match) {
+        match = files
+          .filter((file) => file.title.toLowerCase() === lower)
+          .map((file) => ({ file, matchedBy: 'title' }))[0];
+      }
+      if (!match) {
+        match = files
+          .filter((file) => file.stem.toLowerCase().startsWith(`${lower}-`))
+          .map((file) => ({ file, matchedBy: 'prefix' }))[0];
+      }
+      if (match) {
+        const { file } = match;
+        const text = readFileSync(file.path, 'utf8');
+        return {
+          scope: layer.scope,
+          kind,
+          topic: file.stem,
+          path: file.path,
+          content: text,
+          metadata: metadataView(file.meta, kind, file.title),
+          matchedBy: match.matchedBy,
+        };
+      }
+    }
+  }
+
+  const stems = available.flatMap((layer) => readParsedFiles(layer, 'topic').map((file) => file.stem));
+  const hint = stems.length > 0 ? `；可用主题（最多 10 个）：${stems.slice(0, 10).join('、')}` : '';
+  throw new MemoryError(`未找到记忆主题：${raw}${hint}`, 'not_found');
+}
+
+function makeSnippet(text: string, terms: string[], maxChars = 120): string {
+  const flat = text.replace(/\s+/g, ' ').trim();
+  if (flat === '') return '';
+  const lower = flat.toLowerCase();
+  let pos = -1;
+  for (const term of terms) {
+    const idx = lower.indexOf(term);
+    if (idx >= 0) {
+      pos = idx;
+      break;
+    }
+  }
+  const chars = Array.from(flat);
+  if (chars.length <= maxChars && pos < 0) return flat;
+  const startChar = pos < 0 ? 0 : Math.max(0, Array.from(flat.slice(0, pos)).length - 30);
+  const slice = chars.slice(startChar, startChar + maxChars).join('');
+  const prefix = startChar > 0 ? '…' : '';
+  const suffix = startChar + maxChars < chars.length ? '…' : '';
+  return `${prefix}${slice}${suffix}`;
+}
+
+export function searchMemory(
+  ctx: ToolCtx,
+  rawQuery: unknown,
+  rawScope?: unknown,
+  rawLimit?: unknown,
+): Record<string, unknown> {
+  if (typeof rawQuery !== 'string' || rawQuery.trim() === '') {
+    throw new MemoryError('memory_search 需要非空 query 参数');
+  }
+  const query = rawQuery.trim();
+  const scope = parseScopeArg(rawScope);
+  let limit = 20;
+  if (typeof rawLimit === 'number' && Number.isFinite(rawLimit)) {
+    limit = Math.max(1, Math.min(50, Math.floor(rawLimit)));
+  }
+  const terms = query.toLowerCase().split(/\s+/).filter(Boolean);
+  const matches = (haystack: string): boolean => {
+    const lower = haystack.toLowerCase();
+    return terms.every((term) => lower.includes(term));
+  };
+
+  const layers = resolveMemoryLayers(ctx);
+  const available = scopedLayers(layers, scope);
+  const hits: Array<Record<string, unknown>> = [];
+  const seenTopicPaths = new Set<string>();
+
+  for (const layer of available) {
+    for (const file of readParsedFiles(layer, 'topic')) {
+      const metaText = Object.values(file.meta).filter(Boolean).join(' ');
+      const haystack = `${file.title}\n${metaText}\n${file.body}`;
+      if (!matches(haystack)) continue;
+      const hit: Record<string, unknown> = {
+        scope: layer.scope,
+        kind: 'topic',
+        id: file.meta.id ?? file.stem,
+        title: file.title,
+        path: file.path,
+        snippet: makeSnippet(file.body, terms),
+      };
+      if (file.meta.type) hit.type = file.meta.type;
+      if (file.meta.source) hit.source = file.meta.source;
+      if (file.meta.source_path) hit.source_path = file.meta.source_path;
+      if (file.meta.updated_at) hit.updated_at = file.meta.updated_at;
+      if (file.meta.expires_at) hit.expires_at = file.meta.expires_at;
+      hits.push(hit);
+      seenTopicPaths.add(resolve(file.path));
+    }
+
+    for (const file of readParsedFiles(layer, 'source')) {
+      const metaText = Object.values(file.meta).filter(Boolean).join(' ');
+      const haystack = `${file.title}\n${metaText}\n${file.body}`;
+      if (!matches(haystack)) continue;
+      const hit: Record<string, unknown> = {
+        scope: layer.scope,
+        kind: 'source',
+        id: file.meta.entry_id ?? file.stem,
+        title: file.title,
+        path: file.path,
+        snippet: makeSnippet(`${file.meta.source_path ?? ''} ${file.body}`, terms),
+      };
+      if (file.meta.type) hit.type = file.meta.type;
+      if (file.meta.source) hit.source = file.meta.source;
+      if (file.meta.source_path) hit.source_path = file.meta.source_path;
+      if (file.meta.updated_at) hit.updated_at = file.meta.updated_at;
+      if (file.meta.expires_at) hit.expires_at = file.meta.expires_at;
+      hits.push(hit);
+    }
+
+    const { content } = readIndexContent(layer.indexPath);
+    if (content !== '') {
+      for (const line of content.split(/\r?\n/)) {
+        if (!/^\s*(?:[-*+]|\d+[.)])\s+\S/.test(line)) continue;
+        if (!matches(line)) continue;
+        const pointer = /topics\/([^\s)]+?\.md)/.exec(line);
+        if (pointer) {
+          const topicPath = join(layer.topicsDir, pointer[1]);
+          if (seenTopicPaths.has(resolve(topicPath))) continue;
+        }
+        hits.push({
+          scope: layer.scope,
+          kind: 'index',
+          title: line.trim().replace(/^\s*(?:[-*+]|\d+[.)])\s+/, ''),
+          path: layer.indexPath,
+          snippet: makeSnippet(line, terms),
+        });
+      }
+    }
+  }
+
+  const total = hits.length;
+  const truncated = total > limit;
+  return {
+    query,
+    searchedScopes: available.map((layer) => layer.scope),
+    total,
+    truncated,
+    hits: hits.slice(0, limit),
+  };
+}
