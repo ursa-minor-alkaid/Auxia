@@ -17,6 +17,7 @@
 | [docs/03-开发任务书.md](docs/03-开发任务书.md) | 本阶段范围、硬约束、验收标准、禁止事项、回报方式 | 接手开发时先读这份 |
 | [docs/04-经验与避坑清单.md](docs/04-经验与避坑清单.md) | 调研踩过的坑、24 条技术踩坑、流程经验 | **动手前扫一遍**，能省掉大量返工 |
 | [docs/99-变更记录.md](docs/99-变更记录.md) | 需求 / 架构文档的每次修改记录 | 想知道"为什么是这样"时读 |
+| [docs/host-config/README.md](docs/host-config/README.md) | 三家宿主接入配置示例、字段依据与实测结论（代码在 `docs/host-config/*.json`） | 接入宿主或排查 MCP 连接时读 |
 
 ---
 
@@ -25,8 +26,14 @@
 ```
 行政助手开发（临时）/
   README.md                 ← 你在这里
-  docs/                     需求、架构、任务书、变更记录（本对话只改这里）
-  src/                      开发智能体的代码（M0 起）
+  AGENTS.md                 仓库约束（文档边界、硬约束、Git 行为）
+  docs/                     需求、架构、任务书、避坑清单、变更记录
+  docs/host-config/         三处宿主接入配置示例与说明
+  src/                      源码（M0 + M1）
+  tests/                    单元测试、仿真夹具与 stdio / 产物冒烟
+  scripts/build.mjs         esbuild 单文件 + Node SEA 打包
+  package.json  tsconfig.json  vitest.config.ts
+  dist/                     构建产物（已 gitignore）
   .gitignore
 ```
 
@@ -78,6 +85,8 @@ docs/host-config/         三家宿主接入配置示例与字段依据
 - **邮件**：`<account>/YYYY-MM/<msgid>.md` + `att/<msgid>/<附件>` + `index.db`（FTS5 trigram）+ `exports/`；**不产出 `.eml`**
 - **微信**：`wechat/raw/{3x|4x}/YYYY-MM/{file|video}/` + 月度 `manifest.csv`（原路径 / size / mtime / sha1 / 归档相对路径）；`wechat/derived/`（含 `notes/`、`exports/`）+ 派生层 `manifest.csv`
 - **记忆**：全局 `~/.admin-assistant/memory/` 与项目 `resources/文档汇总/memory/`，各含 `INDEX.md` + `topics/`（全局另有 `sources/` 原文指针）
+- **审计**：`~/.admin-assistant/audit.log`（JSONL，记录归档 / 删除 / 导出等操作，写入前统一脱敏）
+- **收件箱与分发**：全量邮件与微信先归档到 `inboxProjectRoot` 指向的固定“收件箱项目”；分发时由人工或模型把归档文件**复制**到目标项目 `<项目根>/resources/文档汇总/` 的对应子目录（`mail_export` 导出到归档内 `exports/`，`wechat_export` 可用 `dest` 指定导出目录），不直接移动收件箱内的归档以免索引 / manifest 失效，也不触碰邮箱服务端与微信原目录
 
 ### 宿主接入
 
@@ -132,16 +141,11 @@ docs/host-config/         三家宿主接入配置示例与字段依据
 
 ---
 
-## 本对话的职责
+## 文档与实现的分工
 
-**只负责根据后续开发情况修改需求与架构文档**，不写代码、不改 `src/`。
-
-修改流程：
-
-1. 改 `docs/01-需求基线.md` 或 `docs/02-架构方案.md`
-2. 若涉及决策变化，同步更新需求基线的**决策台账**（新增 D 编号或修订既有条目）
-3. 在 `docs/99-变更记录.md` 追加一条：日期 + 改了什么 + 为什么
-4. 若影响开发范围，同步更新 `docs/03-开发任务书.md`
-5. 通知开发智能体（由你转达）
+- **需求与架构文档只读**：`docs/01-需求基线.md`、`docs/02-架构方案.md` 是唯一事实来源与架构基线，开发阶段不修改；`docs/03-开发任务书.md`、`docs/04-经验与避坑清单.md` 为同批交接文档，同样不随手改写。
+- **实现说明随代码更新**：本 README 的“当前状态 / 实现说明 / 已知问题”与 `docs/host-config/` 说明由开发侧随实现同步。
+- **实测结论与文档冲突**：不改基线文档，记录在本 README 的「已知问题与未验证项」与 `docs/host-config/README.md`。
+- **需求缺口或文档矛盾**：由需求对话修订 `docs/01`、`docs/02`，并在 `docs/99-变更记录.md` 追加记录。
 
 **唯一事实来源**：`docs/01-需求基线.md`。其他文档若与之冲突，以需求基线为准。
