@@ -1,0 +1,13 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json",
+  "mcpServers": {
+    "admin-assistant": {
+      "type": "stdio",
+      "command": "D:\\tools\\admin-assistant\\admin-assistant.exe",
+      "args": [],
+      "env": {
+        "AA_CONFIG": "C:\\Users\\ERRUI\\.admin-assistant\\config.json"
+      }
+    }
+  }
+}

@@ -1,0 +1,38 @@
+{
+  "name": "admin-assistant-core",
+  "version": "0.1.0",
+  "private": true,
+  "description": "行政助手：单个 stdio MCP server（邮箱 / 微信 / 记忆归档）",
+  "type": "module",
+  "bin": {
+    "admin-assistant-core": "dist/index.cjs"
+  },
+  "engines": {
+    "node": ">=22.5.0"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:artifact": "node tests/smoke/artifact-smoke.mjs",
+    "build": "node scripts/build.mjs",
+    "start": "node dist/index.cjs",
+    "auth": "node --import tsx src/cli/auth.ts"
+  },
+  "dependencies": {
+    "@azure/msal-node": "^7.2.5",
+    "@modelcontextprotocol/server": "^2.6.0",
+    "google-auth-library": "^11.4.1",
+    "iconv-lite": "^0.7.3",
+    "imapflow": "^2.15.2",
+    "mailparser": "^3.15.11"
+  },
+  "devDependencies": {
+    "@types/mailparser": "^3.10.0",
+    "@types/node": "^22.15.0",
+    "esbuild": "^0.25.0",
+    "postject": "^1.0.0-alpha.6",
+    "tsx": "^4.19.0",
+    "typescript": "^5.8.0",
+    "vitest": "^3.0.0"
+  }
+}
