@@ -6,7 +6,7 @@ import { registerMailTools } from '../../src/tools/mail.js';
 import { registerStatusTools } from '../../src/tools/status.js';
 import type { ToolCtx } from '../../src/tools/types.js';
 import { RefreshFailedError, ProviderHttpError } from '../../src/mail/errors.js';
-import { createGmailProvider, type GmailApi } from '../../src/mail/providers/gmail.js';
+import { createGmailProvider, type GmailApi, type GmailRawMessage } from '../../src/mail/providers/gmail.js';
 import { createOutlookProvider, type OutlookApi, type OutlookDeltaPage } from '../../src/mail/providers/outlook.js';
 import { createImapProvider, type ImapApi, type ImapFetchedMessage } from '../../src/mail/providers/imap.js';
 import { clearProviderOverrides, setProviderOverride } from '../../src/mail/providers/index.js';
@@ -97,11 +97,11 @@ class FakeGmailApi implements GmailApi {
     return Promise.resolve([...this.messages.keys()]);
   }
 
-  getRaw(id: string): Promise<Buffer> {
+  getRaw(id: string): Promise<GmailRawMessage> {
     this.calls += 1;
     const raw = this.messages.get(id);
     if (!raw) return Promise.reject(new ProviderHttpError(404, 'not found', 'NOT_FOUND'));
-    return Promise.resolve(raw);
+    return Promise.resolve({ raw });
   }
 }
 

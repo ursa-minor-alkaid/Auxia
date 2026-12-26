@@ -6,7 +6,7 @@ import type { ToolCtx } from '../../tools/types.js';
 import { CredentialError, ProviderError, ProviderHttpError, RefreshFailedError } from '../errors.js';
 import { clearRefreshFailed, markRefreshFailed, readTokenFile, resolveOAuthSettings, writeTokenFile } from '../secret.js';
 import type { ProviderSyncResult } from '../types.js';
-import { dedupeStrings, ingestOne, newTally, type MailProvider } from './types.js';
+import { dedupeStrings, ingestOne, newTally, normalizeInternalDate, type MailProvider } from './types.js';
 
 export const GMAIL_READONLY_SCOPE = 'https://www.googleapis.com/auth/gmail.readonly';
 const GMAIL_API_BASE = 'https://gmail.googleapis.com/gmail/v1/users/me';
@@ -16,11 +16,17 @@ export interface GmailHistoryResult {
   lastHistoryId: string | null;
 }
 
+export interface GmailRawMessage {
+  raw: Buffer;
+  /** 服务器收到时间（ISO 8601）；响应里没有 internalDate 时不带。 */
+  internalDate?: string;
+}
+
 export interface GmailApi {
   getProfile(): Promise<{ historyId: string }>;
   listHistory(startHistoryId: string): Promise<GmailHistoryResult>;
   listMessageIds(): Promise<string[]>;
-  getRaw(id: string): Promise<Buffer>;
+  getRaw(id: string): Promise<GmailRawMessage>;
 }
 
 function stringField(value: unknown): string | undefined {
@@ -238,14 +244,16 @@ export class HttpGmailApi implements GmailApi {
     return ids;
   }
 
-  async getRaw(id: string): Promise<Buffer> {
-    const data = await this.requestJson<{ raw?: unknown }>(
+  async getRaw(id: string): Promise<GmailRawMessage> {
+    const data = await this.requestJson<{ raw?: unknown; internalDate?: unknown }>(
       `${GMAIL_API_BASE}/messages/${encodeURIComponent(id)}?format=raw`,
     );
     if (typeof data.raw !== 'string' || data.raw === '') {
       throw new ProviderError('Gmail 邮件内容缺少 raw 字段');
     }
-    return Buffer.from(data.raw, 'base64url');
+    const raw = Buffer.from(data.raw, 'base64url');
+    const internalDate = normalizeInternalDate(data.internalDate);
+    return internalDate !== undefined ? { raw, internalDate } : { raw };
   }
 }
 
@@ -306,8 +314,11 @@ export function createGmailProvider(api: GmailApi): MailProvider {
           continue;
         }
         try {
-          const raw = await api.getRaw(id);
-          await ingestOne(ingest, id, raw, tally, { remoteId: id });
+          const fetched = await api.getRaw(id);
+          await ingestOne(ingest, id, fetched.raw, tally, {
+            remoteId: id,
+            ...(fetched.internalDate !== undefined ? { internalDate: fetched.internalDate } : {}),
+          });
         } catch (err) {
           if (err instanceof RefreshFailedError) throw err;
           tally.checked += 1;

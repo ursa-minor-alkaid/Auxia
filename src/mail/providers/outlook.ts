@@ -17,7 +17,7 @@ import {
   type OAuthSettings,
 } from '../secret.js';
 import type { ProviderSyncResult } from '../types.js';
-import { dedupeStrings, ingestOne, newTally, type MailProvider } from './types.js';
+import { dedupeStrings, ingestOne, newTally, normalizeInternalDate, type MailProvider } from './types.js';
 
 export const OUTLOOK_SCOPES = ['Mail.Read', 'User.Read', 'offline_access'];
 const GRAPH_BASE = 'https://graph.microsoft.com/v1.0';
@@ -95,6 +95,8 @@ export interface OutlookDeltaRequest {
 
 export interface OutlookDeltaPage {
   messageIds: string[];
+  /** 每个消息 id 对应的服务器收到时间（receivedDateTime，原样字符串） */
+  receivedDateTime?: Record<string, string>;
   nextLink?: string;
   deltaLink?: string;
 }
@@ -187,7 +189,7 @@ export class HttpOutlookApi implements OutlookApi {
     else if (request.nextLink) url = request.nextLink;
     const res = await this.fetchWithAuth(url, 'application/json');
     let data: {
-      value?: Array<{ id?: unknown; '@removed'?: unknown }>;
+      value?: Array<{ id?: unknown; receivedDateTime?: unknown; '@removed'?: unknown }>;
       '@odata.nextLink'?: unknown;
       '@odata.deltaLink'?: unknown;
     };
@@ -197,13 +199,20 @@ export class HttpOutlookApi implements OutlookApi {
       throw new ProviderError('Microsoft Graph 返回内容无法解析');
     }
     const messageIds: string[] = [];
+    const receivedDateTime: Record<string, string> = {};
     if (Array.isArray(data.value)) {
       for (const item of data.value) {
         if (!item || item['@removed']) continue;
-        if (typeof item.id === 'string' && item.id !== '') messageIds.push(item.id);
+        if (typeof item.id === 'string' && item.id !== '') {
+          messageIds.push(item.id);
+          if (typeof item.receivedDateTime === 'string' && item.receivedDateTime !== '') {
+            receivedDateTime[item.id] = item.receivedDateTime;
+          }
+        }
       }
     }
     const page: OutlookDeltaPage = { messageIds };
+    if (Object.keys(receivedDateTime).length > 0) page.receivedDateTime = receivedDateTime;
     if (typeof data['@odata.nextLink'] === 'string' && data['@odata.nextLink'] !== '') {
       page.nextLink = data['@odata.nextLink'];
     }
@@ -243,6 +252,7 @@ export function createOutlookProvider(api: OutlookApi): MailProvider {
       let mode: 'full' | 'incremental' = prevDelta !== '' && !legacyDelta ? 'incremental' : 'full';
       let reset: string | undefined = legacyDelta ? 'delta_scope_changed' : undefined;
       let ids: string[] = [];
+      let receivedDateTime: Record<string, string> = {};
       let newDelta: string | null = prevDelta !== '' && !legacyDelta ? prevDelta : null;
       let request: OutlookDeltaRequest = prevDelta !== '' && !legacyDelta ? { deltaLink: prevDelta } : {};
 
@@ -255,12 +265,14 @@ export function createOutlookProvider(api: OutlookApi): MailProvider {
             mode = 'full';
             reset = 'delta_expired';
             ids = [];
+            receivedDateTime = {};
             request = {};
             continue;
           }
           throw err;
         }
         ids.push(...page.messageIds);
+        if (page.receivedDateTime) receivedDateTime = { ...receivedDateTime, ...page.receivedDateTime };
         if (page.nextLink) {
           request = { nextLink: page.nextLink };
           continue;
@@ -278,7 +290,11 @@ export function createOutlookProvider(api: OutlookApi): MailProvider {
         }
         try {
           const raw = await api.getRaw(id);
-          await ingestOne(ingest, id, raw, tally, { remoteId: id });
+          const internalDate = normalizeInternalDate(receivedDateTime[id]);
+          await ingestOne(ingest, id, raw, tally, {
+            remoteId: id,
+            ...(internalDate !== undefined ? { internalDate } : {}),
+          });
         } catch (err) {
           if (err instanceof RefreshFailedError) throw err;
           tally.checked += 1;

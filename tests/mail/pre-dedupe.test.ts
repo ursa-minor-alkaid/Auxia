@@ -4,7 +4,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { archiveRawMessage } from '../../src/mail/archive.js';
 import { MailIndex } from '../../src/mail/index-db.js';
 import { ProviderHttpError } from '../../src/mail/errors.js';
-import { createGmailProvider, type GmailApi } from '../../src/mail/providers/gmail.js';
+import { createGmailProvider, type GmailApi, type GmailRawMessage } from '../../src/mail/providers/gmail.js';
 import { createImapProvider, type ImapApi, type ImapFetchedMessage } from '../../src/mail/providers/imap.js';
 import { clearProviderOverrides, setProviderOverride } from '../../src/mail/providers/index.js';
 import { registerMailTools } from '../../src/tools/mail.js';
@@ -72,11 +72,11 @@ class CountGmailApi implements GmailApi {
     return Promise.resolve([...this.messages.keys()]);
   }
 
-  getRaw(id: string): Promise<Buffer> {
+  getRaw(id: string): Promise<GmailRawMessage> {
     this.getRawCalls.push(id);
     const raw = this.messages.get(id);
     if (!raw) return Promise.reject(new ProviderHttpError(404, 'not found', 'NOT_FOUND'));
-    return Promise.resolve(raw);
+    return Promise.resolve({ raw });
   }
 }
 

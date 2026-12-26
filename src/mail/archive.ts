@@ -109,11 +109,15 @@ export async function archiveRawMessage(options: ArchiveRawOptions): Promise<Ing
   let parsedText: string | false | undefined = undefined;
   let attachmentIndex = 0;
 
-  const parser = new MailParser({ skipTextToHtml: true });
+  let parsedHeaders: Parameters<typeof parseHeaderInfo>[0] | null = null;
+  let rawHeaderLines: ReadonlyArray<{ key: string; line: string }> | undefined;
+  let headerSetupDone = false;
 
-  parser.on('headers', (headers) => {
+  const setupHeader = (): void => {
+    if (headerSetupDone || !parsedHeaders) return;
+    headerSetupDone = true;
     try {
-      const info = parseHeaderInfo(headers, provider, providerId, internalDate);
+      const info = parseHeaderInfo(parsedHeaders, provider, providerId, internalDate, rawHeaderLines);
       state.header = info;
       const found = index.getRecord(info.msgid);
       if (found) {
@@ -131,6 +135,19 @@ export async function archiveRawMessage(options: ArchiveRawOptions): Promise<Ing
     } catch (err) {
       failure = failure ?? (err instanceof Error ? err : new Error(String(err)));
     }
+  };
+
+  const parser = new MailParser({ skipTextToHtml: true });
+
+  parser.on('headers', (headers) => {
+    parsedHeaders = headers;
+    // headerLines 紧随 headers 发出；若未收到则先用 headers 继续解析
+    if (rawHeaderLines !== undefined) setupHeader();
+  });
+
+  parser.on('headerLines', (lines) => {
+    rawHeaderLines = lines;
+    setupHeader();
   });
 
   const handleAttachment = (att: AttachmentStream): void => {
@@ -171,6 +188,7 @@ export async function archiveRawMessage(options: ArchiveRawOptions): Promise<Ing
   };
 
   parser.on('data', (data: unknown) => {
+    if (!headerSetupDone && parsedHeaders) setupHeader();
     const piece = data as AttachmentStream | MessageText | null;
     if (!piece || typeof piece !== 'object') return;
     if (piece.type === 'attachment') {

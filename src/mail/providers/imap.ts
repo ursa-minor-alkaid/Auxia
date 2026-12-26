@@ -369,7 +369,10 @@ export function createImapProvider(api: ImapApi): MailProvider {
             const message = byUid.get(uid);
             if (!message) continue;
             try {
-              await ingestOne(ingest, `uid:${uid}`, message.raw, tally, { remoteId: remoteIdFor(uid) });
+              await ingestOne(ingest, `uid:${uid}`, message.raw, tally, {
+                remoteId: remoteIdFor(uid),
+                ...(message.internalDate !== undefined ? { internalDate: message.internalDate } : {}),
+              });
             } catch (err) {
               if (err instanceof RefreshFailedError) throw err;
               tally.checked += 1;

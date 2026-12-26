@@ -3,6 +3,7 @@
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
+import iconv from 'iconv-lite';
 import type { Headers as MailHeaders, HeaderValue } from 'mailparser';
 import { htmlToMarkdown, textToMarkdown } from './html-to-markdown.js';
 
@@ -113,21 +114,29 @@ export function parseHeaderInfo(
   provider: string,
   providerId: string,
   internalDate?: string,
+  rawHeaderLines?: ReadonlyArray<{ key: string; line: string }>,
 ): HeaderInfo {
-  const subject = asString(headers.get('subject')).replace(/\s+/g, ' ').trim();
+  let subject = asString(headers.get('subject')).replace(/\s+/g, ' ').trim();
+  const rawSubjectBytes = rawHeaderValueBytes(rawHeaderLines, 'subject');
+  if (rawSubjectBytes !== null) {
+    subject = decodeSubjectFallback(rawSubjectBytes, subject).replace(/\s+/g, ' ').trim();
+  }
   const from = addressText(headers.get('from'));
   const to = addressText(headers.get('to'));
 
   let date: Date | null = null;
-  const dateHeader = headers.get('date');
-  if (dateHeader instanceof Date) date = dateHeader;
-  else if (typeof dateHeader === 'string') {
-    const parsed = new Date(dateHeader);
-    if (!Number.isNaN(parsed.getTime())) date = parsed;
+  if (rawHeaderLines !== undefined) {
+    // mailparser 在 Date 头缺失或非法时会回退为当前时间，因此以原始 Date 头为准。
+    const rawDateBytes = rawHeaderValueBytes(rawHeaderLines, 'date');
+    if (rawDateBytes !== null) {
+      const parsed = parseDateValue(rawDateBytes.toString('latin1').trim());
+      if (parsed) date = parsed;
+    }
+  } else {
+    date = parseDateValue(headers.get('date'));
   }
   if (!date && internalDate) {
-    const parsed = new Date(internalDate);
-    if (!Number.isNaN(parsed.getTime())) date = parsed;
+    date = parseDateValue(internalDate);
   }
   if (!date) date = new Date();
   const iso = date.toISOString();
@@ -143,6 +152,49 @@ export function parseHeaderInfo(
     date: iso,
     month: iso.slice(0, 7),
   };
+}
+
+function parseDateValue(value: unknown): Date | null {
+  if (value instanceof Date) return Number.isNaN(value.getTime()) ? null : value;
+  if (typeof value === 'string' && value.trim() !== '') {
+    const parsed = new Date(value);
+    return Number.isNaN(parsed.getTime()) ? null : parsed;
+  }
+  return null;
+}
+
+/**
+ * mailparser 的 headerLines 把原始头部行按 latin1（每字符对应一个原始字节）保存；
+ * 取出指定头部第一个逻辑行的原始字节（折叠行去掉 CRLF 保留空白）。没有该头部返回 null。
+ */
+function rawHeaderValueBytes(
+  rawHeaderLines: ReadonlyArray<{ key: string; line: string }> | undefined,
+  key: string,
+): Buffer | null {
+  if (!rawHeaderLines) return null;
+  const found = rawHeaderLines.find((item) => typeof item?.key === 'string' && item.key.toLowerCase() === key);
+  if (!found || typeof found.line !== 'string') return null;
+  const colon = found.line.indexOf(':');
+  if (colon < 0) return null;
+  const unfolded = found.line.slice(colon + 1).replace(/\r?\n(?=[ \t])/g, '');
+  return Buffer.from(unfolded, 'latin1');
+}
+
+/**
+ * 主题兜底：仅当 mailparser 解码结果含替换字符 U+FFFD 且原始字节非纯 ASCII 时，
+ * 用 GB18030 重新解码原始字节；结果不含 U+FFFD 才采用。RFC 2047 编码词是纯 ASCII，不受影响。
+ */
+export function decodeSubjectFallback(rawBytes: Buffer, decoded: string): string {
+  if (!decoded.includes('\uFFFD')) return decoded;
+  if (rawBytes.length === 0) return decoded;
+  if (!rawBytes.some((byte) => byte >= 0x80)) return decoded;
+  try {
+    const candidate = iconv.decode(rawBytes, 'gb18030');
+    if (candidate.trim() !== '' && !candidate.includes('\uFFFD')) return candidate;
+  } catch {
+    // 解码失败时保留原解码结果
+  }
+  return decoded;
 }
 
 export function renderBodyMarkdown(html: string | false | undefined, text: string | false | undefined): string {
