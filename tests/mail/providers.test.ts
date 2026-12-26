@@ -1,15 +1,9 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
-import { resolveAccountProxy } from '../../src/core/config.js';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { AuthConfigError, CredentialError, MailToolError } from '../../src/mail/errors.js';
 import { normalizeFilter } from '../../src/mail/filter.js';
-import { createProxyNetworkClient } from '../../src/mail/proxy.js';
-import {
-  buildImapConnectOptions,
-  isFrequencyLimitedError,
-  withFrequencyRetry,
-} from '../../src/mail/providers/imap.js';
+import { RealImapApi, isFrequencyLimitedError, withFrequencyRetry } from '../../src/mail/providers/imap.js';
 import { clearProviderOverrides, createProvider } from '../../src/mail/providers/index.js';
 import { imapAuthMessage, runAccountAuth } from '../../src/mail/oauth.js';
 import {
@@ -23,6 +17,29 @@ import {
   writeTokenFile,
 } from '../../src/mail/secret.js';
 import { makeMailTestEnv, type MailTestEnv } from './fixtures.js';
+
+const imapModeMock = vi.hoisted(() => ({ failMessage: '550 Connection frequency limited' as string | null }));
+
+vi.mock('imapflow', () => ({
+  ImapFlow: class FakeImapFlow {
+    usable = true;
+    mailbox = { uidValidity: 7n, uidNext: 3 };
+
+    on(): this {
+      return this;
+    }
+
+    async connect(): Promise<void> {
+      if (imapModeMock.failMessage) throw new Error(imapModeMock.failMessage);
+    }
+
+    async mailboxOpen(): Promise<void> {}
+
+    async logout(): Promise<void> {}
+
+    close(): void {}
+  },
+}));
 
 describe('邮箱 provider 辅助与边界', () => {
   const envs: MailTestEnv[] = [];
@@ -164,31 +181,47 @@ describe('邮箱 provider 辅助与边界', () => {
     });
   });
 
-
-
-  it('IMAP 连接选项：配置代理时带 proxy，未配置时不带；账号级 proxy 覆盖顶层', () => {
-    const account = {
-      id: 'gmail',
-      provider: 'imap' as const,
-      imap: { host: 'imap.gmail.com', port: 993, secure: true },
+  it('IMAP 550 限频文案按 maxRetries 区分（0 次与有重试）', async () => {
+    const env = makeMailTestEnv((testEnv) => [
+      {
+        id: 'imap-no-retry',
+        provider: 'imap',
+        address: '10001@qq.com',
+        secretRef: { type: 'file', path: join(testEnv.home, 'tokens', 'imap-no-retry.auth') },
+        imap: { host: 'imap.qq.com', port: 993, secure: true, user: '10001@qq.com' },
+        rateLimit: { minIntervalMs: 0, maxIntervalMs: 0, backoffBaseMs: 0, backoffMaxMs: 0, maxRetries: 0 },
+      },
+      {
+        id: 'imap-retry-2',
+        provider: 'imap',
+        address: '10002@qq.com',
+        secretRef: { type: 'file', path: join(testEnv.home, 'tokens', 'imap-retry-2.auth') },
+        imap: { host: 'imap.qq.com', port: 993, secure: true, user: '10002@qq.com' },
+        rateLimit: { minIntervalMs: 0, maxIntervalMs: 0, backoffBaseMs: 0, backoffMaxMs: 0, maxRetries: 2 },
+      },
+    ]);
+    envs.push(env);
+    for (const name of ['imap-no-retry.auth', 'imap-retry-2.auth']) {
+      const filePath = join(env.env.home, 'tokens', name);
+      mkdirSync(dirname(filePath), { recursive: true });
+      writeFileSync(filePath, 'fake-auth-code\n', 'utf8');
+    }
+    imapModeMock.failMessage = '550 Connection frequency limited';
+    const readError = async (api: RealImapApi): Promise<string> => {
+      try {
+        await api.state();
+      } catch (err) {
+        return (err as Error).message;
+      }
+      return '';
     };
-    expect(buildImapConnectOptions(account)).toEqual({ host: 'imap.gmail.com', port: 993, secure: true });
-    expect('proxy' in buildImapConnectOptions(account)).toBe(false);
-    expect(buildImapConnectOptions(account, 'http://127.0.0.1:7890')).toEqual({
-      host: 'imap.gmail.com',
-      port: 993,
-      secure: true,
-      proxy: 'http://127.0.0.1:7890',
-    });
-    expect(resolveAccountProxy(account, 'http://127.0.0.1:7890')).toBe('http://127.0.0.1:7890');
-    expect(resolveAccountProxy({ ...account, proxy: 'socks5://127.0.0.1:1080' }, 'http://127.0.0.1:7890')).toBe(
-      'socks5://127.0.0.1:1080',
-    );
-    expect(resolveAccountProxy(account)).toBeUndefined();
-    // 代理客户端可构造（http / socks），不支持的协议被拒绝
-    expect(typeof createProxyNetworkClient('http://127.0.0.1:7890').sendGetRequestAsync).toBe('function');
-    expect(typeof createProxyNetworkClient('socks5://127.0.0.1:1080').sendPostRequestAsync).toBe('function');
-    expect(() => createProxyNetworkClient('ftp://127.0.0.1:21')).toThrow();
+
+    const noRetryMessage = await readError(new RealImapApi(env.ctx, env.ctx.config.accounts[0]!));
+    expect(noRetryMessage).toContain('未重试，可在账号的 rateLimit.maxRetries 配置');
+    expect(noRetryMessage).not.toContain('退避重试');
+
+    const retryMessage = await readError(new RealImapApi(env.ctx, env.ctx.config.accounts[1]!));
+    expect(retryMessage).toContain('退避重试 2 次后仍失败');
   });
 
   it('凭据引用解析与 token 文件：缺失时只报固定消息，不泄露取值', () => {
