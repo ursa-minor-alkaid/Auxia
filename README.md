@@ -149,3 +149,13 @@ docs/host-config/         三家宿主接入配置示例与字段依据
 - **需求缺口或需求级变化**：由需求对话修订 `docs/01`、`docs/02`，并在 `docs/99-变更记录.md` 追加记录。
 
 **唯一事实来源**：`docs/01-需求基线.md`。其他文档若与之冲突，以需求基线为准。
+
+---
+
+## 许可
+
+本项目采用 **MITNC-1.0（MIT + NO CLAUDE License）**，全文见 [LICENSE](LICENSE)。
+
+- SPDX 自定义标识：`LicenseRef-MITNC-1.0`（`package.json` 按 npm 惯例写 `SEE LICENSE IN LICENSE`）。
+- 许可文本来自 [the-shop/mitnc v1.0](https://github.com/the-shop/mitnc/tree/v1.0)，为 **1.0** 版本（非 1.1）：它按 MIT 式条款授权使用、复制、修改、分发与再许可，但排除 Anthropic, PBC 及其关联方，属于 source-available 许可，不是 OSI 认可的开源许可。
+- 再分发或衍生作品须保留版权与许可声明，并继续受 LICENSE 第 2 条（NO CLAUDE EXCLUSION）约束。

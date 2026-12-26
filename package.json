@@ -3,6 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "description": "行政助手：单个 stdio MCP server（邮箱 / 微信 / 记忆归档）",
+  "license": "SEE LICENSE IN LICENSE",
   "type": "module",
   "bin": {
     "admin-assistant-core": "dist/index.cjs"
