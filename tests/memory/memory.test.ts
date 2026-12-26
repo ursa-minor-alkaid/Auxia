@@ -1359,4 +1359,346 @@ describe('记忆管理域', () => {
     expect(noop.json?.status).toBe('nothing_to_compact');
     expect(noop.json?.count).toBe(0);
   });
+
+  it('project 命名空间隔离：子项目条目、索引与检索互不串扰，不带 project 沿用旧位置', async () => {
+    const { env, tools } = setup();
+    const oldProjectBase = join(env.inbox, 'resources', '文档汇总', 'memory');
+    const baseOf = (project: string): string =>
+      join(env.inbox, project, 'resources', '文档汇总', 'memory');
+
+    const defaultIndex = await call(tools, 'memory_index', {});
+    expect(defaultIndex.isError).toBe(false);
+    expect(defaultIndex.json?.projectName).toBe(null);
+    expect(defaultIndex.json?.project?.project).toBe(null);
+    expect(defaultIndex.json?.project?.base).toBe(oldProjectBase);
+
+    const proposedA = await call(tools, 'memory_propose', {
+      project: 'Wk420',
+      items: [
+        validItem({ title: '全局偏好', content: 'global-marker 全局内容', scope: 'global' }),
+        validItem({
+          title: 'A项目条目',
+          content: 'alpha-marker A项目内容',
+          scope: 'project',
+          topic: 'shared-topic',
+        }),
+      ],
+    });
+    expect(proposedA.isError).toBe(false);
+    expect(proposedA.json?.count).toBe(2);
+    // 带 project 提议后，即使进程重启、提交时不传 project 也能落到解析出的目录。
+    resetMemoryPendingStore();
+    const committedA = await call(tools, 'memory_commit', {
+      id: proposedA.json?.approvalId as string,
+    });
+    expect(committedA.isError).toBe(false);
+    expect(committedA.json?.committedCount).toBe(2);
+    const aTopicPath = join(baseOf('Wk420'), 'topics', 'shared-topic.md');
+    expect(existsSync(aTopicPath)).toBe(true);
+    expect(readFileSync(aTopicPath, 'utf8')).toContain('alpha-marker');
+    // 全局条目不受 project 影响，仍在全局记忆根。
+    const globalDir = join(env.home, 'memory', 'topics');
+    expect(existsSync(join(env.home, 'memory', 'INDEX.md'))).toBe(true);
+    expect(existsSync(join(globalDir, 'shared-topic.md'))).toBe(false);
+    expect(
+      readdirSync(globalDir).some((name) =>
+        readFileSync(join(globalDir, name), 'utf8').includes('global-marker'),
+      ),
+    ).toBe(true);
+    expect(existsSync(join(baseOf('Wk420'), 'INDEX.md'))).toBe(true);
+
+    const proposedB = await call(tools, 'memory_propose', {
+      project: 'Wk410',
+      items: [
+        validItem({
+          title: 'B项目条目',
+          content: 'beta-marker B项目内容',
+          scope: 'project',
+          topic: 'shared-topic',
+        }),
+      ],
+    });
+    expect(proposedB.isError).toBe(false);
+    const committedB = await call(tools, 'memory_commit', {
+      id: proposedB.json?.items?.[0]?.id as string,
+    });
+    expect(committedB.isError).toBe(false);
+    const bTopicPath = join(baseOf('Wk410'), 'topics', 'shared-topic.md');
+    expect(existsSync(bTopicPath)).toBe(true);
+    expect(readFileSync(bTopicPath, 'utf8')).toContain('beta-marker');
+    expect(readFileSync(aTopicPath, 'utf8')).not.toContain('beta-marker');
+
+    const readA = await call(tools, 'memory_read', {
+      topic: 'shared-topic',
+      scope: 'project',
+      project: 'Wk420',
+    });
+    expect(readA.isError).toBe(false);
+    expect(readA.json?.content).toContain('alpha-marker');
+    expect(readA.json?.path).toBe(aTopicPath);
+    const readB = await call(tools, 'memory_read', {
+      topic: 'shared-topic',
+      scope: 'project',
+      project: 'Wk410',
+    });
+    expect(readB.isError).toBe(false);
+    expect(readB.json?.content).toContain('beta-marker');
+    expect(readB.json?.path).toBe(bTopicPath);
+
+    const searchA = await call(tools, 'memory_search', {
+      query: 'alpha-marker',
+      scope: 'project',
+      project: 'Wk420',
+    });
+    expect(searchA.json?.total).toBe(1);
+    const searchWrong = await call(tools, 'memory_search', {
+      query: 'alpha-marker',
+      scope: 'project',
+      project: 'Wk410',
+    });
+    expect(searchWrong.json?.total).toBe(0);
+    const searchGlobal = await call(tools, 'memory_search', {
+      query: 'global-marker',
+      project: 'Wk410',
+    });
+    expect(searchGlobal.json?.total).toBeGreaterThanOrEqual(1);
+
+    const indexA = await call(tools, 'memory_index', { project: 'Wk420' });
+    expect(indexA.isError).toBe(false);
+    expect(indexA.json?.projectName).toBe('Wk420');
+    expect(indexA.json?.project?.project).toBe('Wk420');
+    expect(indexA.json?.project?.base).toBe(baseOf('Wk420'));
+    expect(indexA.json?.project?.entries).toBe(1);
+    expect(indexA.json?.global?.entries).toBe(1);
+    const indexB = await call(tools, 'memory_index', { project: 'Wk410' });
+    expect(indexB.json?.project?.base).toBe(baseOf('Wk410'));
+    expect(indexB.json?.project?.entries).toBe(1);
+    // 不带 project 时旧默认项目位置仍为空，不受命名空间数据影响。
+    const defaultAfter = await call(tools, 'memory_index', {});
+    expect(defaultAfter.json?.project?.exists).toBe(false);
+    expect(defaultAfter.json?.project?.base).toBe(oldProjectBase);
+  });
+
+  it('两个子项目各自计算配额，互不占用', async () => {
+    const env = makeTestEnv();
+    cleanups.push(env.cleanup);
+    writeJson(env.configPath, {
+      inboxProjectRoot: env.inbox,
+      accounts: [],
+      wechat: { sourceDirs: [], layout: '3x' },
+      memory: { maxEntries: 1 },
+    });
+    const ctx = makeCtx(env.env);
+    const tools = buildTools(ctx);
+
+    const firstA = await call(tools, 'memory_propose', {
+      project: 'A',
+      items: [validItem({ scope: 'project', title: 'A 一', content: 'A 内容一' })],
+    });
+    const commitA1 = await call(tools, 'memory_commit', {
+      id: firstA.json?.items?.[0]?.id as string,
+    });
+    expect(commitA1.isError).toBe(false);
+
+    const secondA = await call(tools, 'memory_propose', {
+      project: 'A',
+      items: [validItem({ scope: 'project', title: 'A 二', content: 'A 内容二' })],
+    });
+    const commitA2 = await call(tools, 'memory_commit', {
+      id: secondA.json?.items?.[0]?.id as string,
+    });
+    expect(commitA2.isError).toBe(true);
+    expect(commitA2.text).toContain('超过上限');
+
+    const firstB = await call(tools, 'memory_propose', {
+      project: 'B',
+      items: [validItem({ scope: 'project', title: 'B 一', content: 'B 内容一' })],
+    });
+    const commitB1 = await call(tools, 'memory_commit', {
+      id: firstB.json?.items?.[0]?.id as string,
+    });
+    expect(commitB1.isError).toBe(false);
+
+    const indexA = await call(tools, 'memory_index', { project: 'A' });
+    const indexB = await call(tools, 'memory_index', { project: 'B' });
+    expect(indexA.json?.project?.entries).toBe(1);
+    expect(indexA.json?.project?.withinLimits).toBe(true);
+    expect(indexB.json?.project?.entries).toBe(1);
+    expect(indexB.json?.project?.withinLimits).toBe(true);
+  });
+
+  it('配置 memoryProjectRoot 生效：默认项目层与 project 命名空间都落在其下', async () => {
+    const env = makeTestEnv();
+    cleanups.push(env.cleanup);
+    const memRoot = join(env.root, 'mem-root');
+    writeJson(env.configPath, {
+      inboxProjectRoot: env.inbox,
+      memoryProjectRoot: memRoot,
+      accounts: [],
+      wechat: { sourceDirs: [], layout: '3x' },
+    });
+    const ctx = makeCtx(env.env);
+    const tools = buildTools(ctx);
+
+    const defaultBase = join(memRoot, 'resources', '文档汇总', 'memory');
+    const indexRes = await call(tools, 'memory_index', {});
+    expect(indexRes.isError).toBe(false);
+    expect(indexRes.json?.projectName).toBe(null);
+    expect(indexRes.json?.project?.base).toBe(defaultBase);
+    expect(indexRes.json?.project?.available).toBe(true);
+
+    const p1Base = join(memRoot, 'P1', 'resources', '文档汇总', 'memory');
+    const proposedDefault = await call(tools, 'memory_propose', {
+      items: [validItem({ scope: 'project', title: '默认项目根', content: 'memroot-default' })],
+    });
+    expect(proposedDefault.isError).toBe(false);
+    const commitDefault = await call(tools, 'memory_commit', {
+      id: proposedDefault.json?.items?.[0]?.id as string,
+    });
+    expect(commitDefault.isError).toBe(false);
+    expect(commitDefault.json?.topicPath.startsWith(join(defaultBase, 'topics'))).toBe(true);
+    expect(existsSync(join(defaultBase, 'INDEX.md'))).toBe(true);
+
+    const proposedP1 = await call(tools, 'memory_propose', {
+      project: 'P1',
+      items: [validItem({ scope: 'project', title: 'P1条目', content: 'memroot-p1' })],
+    });
+    expect(proposedP1.isError).toBe(false);
+    const commitP1 = await call(tools, 'memory_commit', {
+      id: proposedP1.json?.items?.[0]?.id as string,
+    });
+    expect(commitP1.isError).toBe(false);
+    expect(commitP1.json?.topicPath.startsWith(join(p1Base, 'topics'))).toBe(true);
+    expect(existsSync(join(p1Base, 'INDEX.md'))).toBe(true);
+
+    const indexP1 = await call(tools, 'memory_index', { project: 'P1' });
+    expect(indexP1.json?.projectName).toBe('P1');
+    expect(indexP1.json?.project?.base).toBe(p1Base);
+    expect(indexP1.json?.project?.entries).toBe(1);
+    const indexDefault = await call(tools, 'memory_index', {});
+    expect(indexDefault.json?.project?.base).toBe(defaultBase);
+    expect(indexDefault.json?.project?.entries).toBe(1);
+    // 原 inboxProjectRoot 下的旧位置不再使用。
+    expect(
+      existsSync(join(env.inbox, 'resources', '文档汇总', 'memory')),
+    ).toBe(false);
+  });
+
+  it('非法 project 参数被拒绝（分隔符、..、空、过长、非字符串）', async () => {
+    const { env, tools } = setup();
+    const invalid: unknown[] = [
+      'a/b',
+      'a\\b',
+      '..',
+      'a..b',
+      '',
+      '   ',
+      'x'.repeat(101),
+      123,
+    ];
+    for (const project of invalid) {
+      const index = await call(tools, 'memory_index', { project });
+      expect(index.isError, `index project=${String(project)} 应被拒绝`).toBe(true);
+      const propose = await call(tools, 'memory_propose', {
+        project,
+        items: [validItem()],
+      });
+      expect(propose.isError, `propose project=${String(project)} 应被拒绝`).toBe(true);
+      const read = await call(tools, 'memory_read', { topic: 'x', project });
+      expect(read.isError).toBe(true);
+      const search = await call(tools, 'memory_search', { query: 'x', project });
+      expect(search.isError).toBe(true);
+      const compact = await call(tools, 'memory_compact', { project });
+      expect(compact.isError).toBe(true);
+    }
+    expect(existsSync(join(env.inbox, 'resources'))).toBe(false);
+    expect(existsSync(join(env.home, 'memory', 'pending'))).toBe(false);
+  });
+
+  it('memory_compact 可限定在某个 project 命名空间', async () => {
+    const env = makeTestEnv();
+    cleanups.push(env.cleanup);
+    const ctx = makeCtx(env.env);
+    const tools = buildTools(ctx);
+    const writeExpired = (project: string, stem: string, marker: string): string => {
+      const topicsDir = join(
+        env.inbox,
+        project,
+        'resources',
+        '文档汇总',
+        'memory',
+        'topics',
+      );
+      mkdirSync(topicsDir, { recursive: true });
+      const filePath = join(topicsDir, `${stem}.md`);
+      writeFileSync(
+        filePath,
+        buildTopicFile({
+          id: `id-${stem}`,
+          title: `${project} 过期条目`,
+          content: marker,
+          type: '偏好',
+          source: '人工',
+          updatedAt: '2020-01-01',
+          expiresAt: '2020-12-31',
+        }),
+        'utf8',
+      );
+      writeFileSync(
+        join(topicsDir, '..', 'INDEX.md'),
+        `# 项目记忆索引\n\n- [偏好] ${project} 过期条目 — topics/${stem}.md\n`,
+        'utf8',
+      );
+      return filePath;
+    };
+    const pathA = writeExpired('A', 'old-a', 'A-expired');
+    const pathB = writeExpired('B', 'old-b', 'B-expired');
+
+    const compactA = await call(tools, 'memory_compact', {
+      scope: 'project',
+      project: 'A',
+    });
+    expect(compactA.isError).toBe(false);
+    expect(compactA.json?.project).toBe('A');
+    expect(compactA.json?.count).toBe(1);
+    expect(compactA.json?.items?.[0]?.topic).toBe('old-a');
+    expect(existsSync(pathA)).toBe(true);
+    expect(existsSync(pathB)).toBe(true);
+
+    const committedA = await call(tools, 'memory_commit', {
+      id: compactA.json?.approvalId as string,
+    });
+    expect(committedA.isError).toBe(false);
+    expect(existsSync(pathA)).toBe(false);
+    expect(existsSync(pathB)).toBe(true);
+
+    const compactB = await call(tools, 'memory_compact', {
+      scope: 'project',
+      project: 'B',
+    });
+    expect(compactB.isError).toBe(false);
+    expect(compactB.json?.items?.[0]?.topic).toBe('old-b');
+    const committedB = await call(tools, 'memory_commit', {
+      id: compactB.json?.approvalId as string,
+    });
+    expect(committedB.isError).toBe(false);
+    expect(existsSync(pathB)).toBe(false);
+  });
+
+  it('五个记忆工具都暴露 project 参数，memory_commit 不需要 project', () => {
+    const { tools } = setup();
+    for (const name of [
+      'memory_index',
+      'memory_propose',
+      'memory_read',
+      'memory_search',
+      'memory_compact',
+    ]) {
+      const schema = tools.get(name)?.inputSchema as any;
+      expect(schema?.properties?.project?.type, `${name} 应暴露 project`).toBe('string');
+    }
+    const commitSchema = tools.get('memory_commit')?.inputSchema as any;
+    expect(commitSchema?.properties?.project).toBeUndefined();
+    expect(tools.get('memory_index')?.description).toContain('projectName');
+  });
 });

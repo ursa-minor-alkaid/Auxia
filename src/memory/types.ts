@@ -40,6 +40,9 @@ export const MEMORY_PROPOSE_MAX_ITEMS = 20;
 export const MEMORY_ENTRY_MODES = ['add', 'update', 'delete'] as const;
 export type MemoryEntryMode = (typeof MEMORY_ENTRY_MODES)[number];
 
+/** 项目命名空间参数 project 的最大长度。 */
+export const MEMORY_PROJECT_NAME_MAX_CHARS = 100;
+
 /** 通过 E3 校验后的新增 / 更新条目（尚在待审阶段，未落盘）。 */
 export interface NormalizedAddMemoryItem {
   mode: 'add' | 'update';
@@ -72,6 +75,8 @@ export interface PendingMemoryEntry {
   createdAtMs: number;
   expiresAtMs: number;
   status: 'pending' | 'committed' | 'expired';
+  /** 提议时解析出的记忆层根目录（项目命名空间隔离后，提交不再需要 project 参数）。 */
+  baseDir?: string;
   /** update / delete 提议时解析出的目标主题文件路径。 */
   targetPath?: string;
   /** update 时保留的原条目 metadata id。 */
