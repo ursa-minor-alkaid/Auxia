@@ -11,6 +11,14 @@
         },
         "enabled": true,
         "timeoutMs": 120000
+      },
+      "memory": {
+        "type": "stdio",
+        "command": "D:\\tools\\admin-assistant\\memory-mcp.exe",
+        "args": [],
+        "cwd": "D:\\tools\\admin-assistant",
+        "enabled": true,
+        "timeoutMs": 120000
       }
     }
   }
