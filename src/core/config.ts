@@ -213,7 +213,8 @@ function validateAccount(raw: unknown, index: number, seenIds: Set<string>): Mai
   const idRaw = raw.id;
   if (typeof idRaw !== 'string' || idRaw.trim() === '') fail(`${where}.id 缺失或为空`);
   const id = idRaw.trim();
-  if (seenIds.has(id)) fail(`${where}.id 重复："${id}"`);
+  // 报错只指出位置，不回显取值：配置校验的失败原因会经 status() 的 reload_error 报告出来。
+  if (seenIds.has(id)) fail(`${where}.id 与前面某个账号的 id 重复`);
   seenIds.add(id);
 
   const providerRaw = raw.provider;

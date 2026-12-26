@@ -145,7 +145,7 @@ export const registerMailTools = (ctx: ToolCtx): ToolDef[] => [
     description: [
       '删除本地邮件归档：支持两种互斥用法，二选一且不能同时给出。',
       '① 按 msgid（ids，单次最多 200 个，来自 mail_list / mail_search 的 id 字段）：删除本地 Markdown 正文、附件文件与索引记录。',
-      '② 按条件（before 必填，YYYY-MM-DD；account 可选）：删除 before 这天之前收到的本地归档（before 当日不删）；可带 preview=true 只返回匹配数量与至多 10 条样例（msgid 与日期），不做任何删除；执行时按条件取出全部匹配的 msgid 逐条删除，不受 200 个限制。',
+      '② 按条件（before 必填，YYYY-MM-DD；account 可选，省略时对所有账号生效）：删除 before 这天之前收到的本地归档（before 当日不删）；可带 preview=true 只返回匹配数量与至多 10 条样例（msgid 与日期），不做任何删除；执行时按条件取出全部匹配的 msgid 逐条删除，不受 200 个限制。',
       '两种用法都只作用于本地归档，绝不调用任何邮箱 API，不删除、不移动、不标记邮箱原件；返回删除数、未找到数、失败数、清理的文件数，并明示不影响邮箱原件；不返回正文或附件内容。',
       UNTRUSTED_DESC,
     ].join('\n'),
