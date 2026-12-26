@@ -1,29 +1,12 @@
-import { existsSync, readFileSync, statSync, statfsSync } from 'node:fs';
+import { existsSync, readFileSync, statfsSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type { MailAccountConfig } from '../core/config.js';
 import { expandHome } from '../core/paths.js';
 import { readAuthCodeSafe } from '../mail/secret.js';
+import { emptyIndexMetrics, readIndexMetrics, resolveMemoryLimits } from '../memory/metrics.js';
+import type { MemoryIndexMetrics } from '../memory/types.js';
 import type { ToolCtx, ToolDef, ToolResult } from './types.js';
-
-/** 记忆常驻索引层硬上限（D10 / E2 / E8）：行数 / 字节数 / 条目数。 */
-export const MEMORY_INDEX_LIMITS = { lines: 200, bytes: 25 * 1024, entries: 100 } as const;
-
-/**
- * 生效限额：默认用硬上限，可被 `config.memory` 的 maxLines / maxBytes / maxEntries 覆盖。
- * 与记忆域（src/memory）保持同一口径，避免 status() 与 memory_* 报出互相矛盾的限额。
- */
-export function resolveMemoryLimits(memory?: {
-  maxLines?: number;
-  maxBytes?: number;
-  maxEntries?: number;
-}): { lines: number; bytes: number; entries: number } {
-  return {
-    lines: memory?.maxLines ?? MEMORY_INDEX_LIMITS.lines,
-    bytes: memory?.maxBytes ?? MEMORY_INDEX_LIMITS.bytes,
-    entries: memory?.maxEntries ?? MEMORY_INDEX_LIMITS.entries,
-  };
-}
 
 type TokenHealth = 'ok' | 'missing' | 'refresh_failed' | 'invalid';
 type SyncState = '未同步' | '已同步' | '已建索引（未读取游标明细）';
@@ -36,17 +19,6 @@ interface AccountStatus {
   syncState: SyncState;
   lastSyncAt: string | null;
   cursorPresent: boolean | null;
-}
-
-interface MemoryIndexMetrics {
-  indexPath: string | null;
-  exists: boolean;
-  lines: number;
-  bytes: number;
-  entries: number;
-  limits: { lines: number; bytes: number; entries: number };
-  withinLimits: boolean;
-  over: { lines: boolean; bytes: boolean; entries: boolean };
 }
 
 interface DiskStatus {
@@ -71,70 +43,6 @@ interface StatusSummary {
   accounts: AccountStatus[];
   memory: { global: MemoryIndexMetrics; project: MemoryIndexMetrics };
   pendingIssues: string[];
-}
-
-function safeStatSize(filePath: string): number {
-  try {
-    return statSync(filePath).size;
-  } catch {
-    return 0;
-  }
-}
-
-function countLines(content: string): number {
-  if (content === '') return 0;
-  const parts = content.split(/\r?\n/);
-  return content.endsWith('\n') ? parts.length - 1 : parts.length;
-}
-
-/** 常驻索引条目数：统计 Markdown 列表项 / 编号项行（INDEX.md 的索引条目形态）。 */
-function countEntries(content: string): number {
-  let count = 0;
-  for (const line of content.split(/\r?\n/)) {
-    if (/^\s*(?:[-*+]|\d+[.)])\s+\S/.test(line)) count += 1;
-  }
-  return count;
-}
-
-function readMemoryMetrics(
-  indexPath: string | null,
-  limits: { lines: number; bytes: number; entries: number },
-): MemoryIndexMetrics {
-  const empty: MemoryIndexMetrics = {
-    indexPath,
-    exists: false,
-    lines: 0,
-    bytes: 0,
-    entries: 0,
-    limits,
-    withinLimits: true,
-    over: { lines: false, bytes: false, entries: false },
-  };
-  if (!indexPath || !existsSync(indexPath)) return empty;
-
-  try {
-    const content = readFileSync(indexPath, 'utf8');
-    const bytes = safeStatSize(indexPath);
-    const lines = countLines(content);
-    const entries = countEntries(content);
-    const over = {
-      lines: lines > limits.lines,
-      bytes: bytes > limits.bytes,
-      entries: entries > limits.entries,
-    };
-    return {
-      indexPath,
-      exists: true,
-      lines,
-      bytes,
-      entries,
-      limits,
-      withinLimits: !over.lines && !over.bytes && !over.entries,
-      over,
-    };
-  } catch {
-    return { ...empty, exists: true };
-  }
 }
 
 /**
@@ -299,11 +207,10 @@ async function buildStatus(ctx: ToolCtx): Promise<StatusSummary> {
     : [];
 
   const memoryLimits = resolveMemoryLimits(config.memory);
-  const globalMemory = readMemoryMetrics(join(paths.home.memory, 'INDEX.md'), memoryLimits);
-  const projectMemory = readMemoryMetrics(
-    archive ? join(archive.memory, 'INDEX.md') : null,
-    memoryLimits,
-  );
+  const globalMemory = readIndexMetrics(join(paths.home.memory, 'INDEX.md'), memoryLimits);
+  const projectMemory = archive
+    ? readIndexMetrics(join(archive.memory, 'INDEX.md'), memoryLimits)
+    : emptyIndexMetrics(null, memoryLimits);
 
   const pendingIssues: string[] = [];
   if (!config.configured) {

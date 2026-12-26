@@ -130,10 +130,15 @@ describe('status 工具', () => {
     await callStatus(ctx);
 
     const globalIndex = join(env.home, 'memory', 'INDEX.md');
-    const overLimitContent = `${Array.from({ length: 201 }, (_, i) => `- 条目 ${i + 1}`).join('\n')}\n`;
+    const overLimitContent = `${Array.from({ length: 201 }, (_, i) => `- [偏好] 条目 ${i + 1} — topics/t-${i + 1}.md`).join('\n')}\n`;
     writeFileSync(globalIndex, overLimitContent, 'utf8');
     const projectIndex = join(env.inbox, 'resources', '文档汇总', 'memory', 'INDEX.md');
-    writeFileSync(projectIndex, '- 条目 A\n- 条目 B\n- 条目 C\n', 'utf8');
+    // 只有带 topics/ 或 sources/ 指针的标准索引行计入条目数；普通备注行不占条目配额
+    writeFileSync(
+      projectIndex,
+      '- [偏好] 条目 A — topics/a.md\n- [联系人] 条目 B — topics/b.md\n- [办事 SOP] 条目 C — topics/c.md\n- 普通备注行（不计条目）\n',
+      'utf8',
+    );
 
     const { summary } = await callStatus(ctx);
     expect(summary.memory.global.exists).toBe(true);
@@ -146,7 +151,7 @@ describe('status 工具', () => {
     expect(summary.memory.global.withinLimits).toBe(false);
 
     expect(summary.memory.project.exists).toBe(true);
-    expect(summary.memory.project.lines).toBe(3);
+    expect(summary.memory.project.lines).toBe(4);
     expect(summary.memory.project.entries).toBe(3);
     expect(summary.memory.project.withinLimits).toBe(true);
 
