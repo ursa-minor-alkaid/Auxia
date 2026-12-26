@@ -162,6 +162,11 @@ class FakeImapApi implements ImapApi {
     return Promise.resolve(uids);
   }
 
+  searchUids(): Promise<number[]> {
+    this.listCalls += 1;
+    return Promise.resolve([...this.messages.keys()].sort((a, b) => a - b));
+  }
+
   fetchMany(uids: number[]): Promise<ImapFetchedMessage[]> {
     this.fetchManyCalls += 1;
     this.fetchedBatches.push([...uids]);

@@ -16,7 +16,7 @@ import {
   writeTokenFile,
   type OAuthSettings,
 } from '../secret.js';
-import type { ProviderSyncResult } from '../types.js';
+import type { ProviderSyncResult, SyncWindow } from '../types.js';
 import { dedupeStrings, ingestOne, newTally, normalizeInternalDate, type MailProvider } from './types.js';
 
 export const OUTLOOK_SCOPES = ['Mail.Read', 'User.Read', 'offline_access'];
@@ -242,11 +242,28 @@ export function isOutlookDeltaExpired(err: unknown): boolean {
   );
 }
 
+/** 全量分支本地过滤：按页里带回的 receivedDateTime（服务器收到时间）判断是否落在窗口内。 */
+function inFullWindow(received: string | undefined, window: SyncWindow | undefined): boolean {
+  if (!window || (window.since === null && window.until === null)) return true;
+  if (received === undefined || received === '') return true;
+  const ts = Date.parse(received);
+  if (Number.isNaN(ts)) return true;
+  if (window.since !== null) {
+    const start = Date.parse(`${window.since}T00:00:00.000Z`);
+    if (!Number.isNaN(start) && ts < start) return false;
+  }
+  if (window.until !== null) {
+    const end = Date.parse(`${window.until}T23:59:59.999Z`);
+    if (!Number.isNaN(end) && ts > end) return false;
+  }
+  return true;
+}
+
 /** 纯逻辑 provider：可注入 fake OutlookApi 做 410 回退全量测试。 */
 export function createOutlookProvider(api: OutlookApi): MailProvider {
   return {
     provider: 'outlook',
-    async sync({ cursor, ingest, isArchived }): Promise<ProviderSyncResult> {
+    async sync({ cursor, ingest, isArchived, window }): Promise<ProviderSyncResult> {
       const prevDelta = cursor && typeof cursor.deltaLink === 'string' ? cursor.deltaLink : '';
       const legacyDelta = prevDelta !== '' && isLegacyFullMailboxDeltaLink(prevDelta);
       let mode: 'full' | 'incremental' = prevDelta !== '' && !legacyDelta ? 'incremental' : 'full';
@@ -271,7 +288,14 @@ export function createOutlookProvider(api: OutlookApi): MailProvider {
           }
           throw err;
         }
-        ids.push(...page.messageIds);
+        // 全量分支在本地按页内 receivedDateTime 过滤；增量分支不套窗口（避免漏新邮件）。
+        if (mode === 'full') {
+          for (const id of page.messageIds) {
+            if (inFullWindow(page.receivedDateTime?.[id], window)) ids.push(id);
+          }
+        } else {
+          ids.push(...page.messageIds);
+        }
         if (page.receivedDateTime) receivedDateTime = { ...receivedDateTime, ...page.receivedDateTime };
         if (page.nextLink) {
           request = { nextLink: page.nextLink };

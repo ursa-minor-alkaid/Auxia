@@ -98,6 +98,10 @@ class CountImapApi implements ImapApi {
     return Promise.resolve(uids);
   }
 
+  searchUids(): Promise<number[]> {
+    return Promise.resolve([...this.messages.keys()].sort((a, b) => a - b));
+  }
+
   fetchMany(uids: number[]): Promise<ImapFetchedMessage[]> {
     this.fetchManyCalls += 1;
     this.fetchedBatches.push([...uids]);

@@ -221,7 +221,8 @@ describe('入库日期回退链与主题乱码兜底', () => {
       getRaw: async () => raw,
     };
     setProviderOverride('outlook-date', createOutlookProvider(api));
-    const synced = await callTool(env.ctx, 'mail_sync', {});
+    // 该用例验证 receivedDateTime 透传，2025 年样本需要关闭默认 105 天窗口
+    const synced = await callTool(env.ctx, 'mail_sync', { lookbackDays: 0 });
     expect(synced.json.added).toBe(1);
 
     const index = MailIndex.open(env.dbPath);
@@ -265,6 +266,7 @@ describe('入库日期回退链与主题乱码兜底', () => {
     const api: ImapApi = {
       state: async () => ({ uidvalidity: 7, uidnext: 2 }),
       listUidsSince: async () => [1],
+      searchUids: async () => [1],
       fetchMany: async (uids): Promise<ImapFetchedMessage[]> =>
         uids.map((uid) => ({
           uid,

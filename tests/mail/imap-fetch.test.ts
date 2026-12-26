@@ -9,6 +9,7 @@ import { makeMailTestEnv, makeSimpleMail, type MailTestEnv } from './fixtures.js
 
 const imapMock = vi.hoisted(() => ({
   fetchCalls: [] as Array<{ range: string; query: Record<string, unknown>; options?: unknown }>,
+  searchCalls: [] as Array<Record<string, unknown>>,
   failFrequency: false,
   messages: new Map<number, { source: Buffer; internalDate?: Date }>(),
 }));
@@ -29,6 +30,11 @@ vi.mock('imapflow', () => ({
     async logout(): Promise<void> {}
 
     close(): void {}
+
+    async search(query: Record<string, unknown>): Promise<number[]> {
+      imapMock.searchCalls.push(query);
+      return [...imapMock.messages.keys()].sort((a, b) => a - b);
+    }
 
     async *fetch(range: string, query: Record<string, unknown>, options?: unknown) {
       imapMock.fetchCalls.push({ range, query, options });
@@ -67,6 +73,7 @@ describe('IMAP 批量拉取与限速', () => {
   afterEach(() => {
     clearProviderOverrides();
     imapMock.fetchCalls = [];
+    imapMock.searchCalls = [];
     imapMock.failFrequency = false;
     imapMock.messages.clear();
     for (const env of envs.splice(0)) env.cleanup();

@@ -35,7 +35,10 @@ export const registerMailTools = (ctx: ToolCtx): ToolDef[] => [
     description: [
       '增量同步并归档邮箱（Gmail historyId / Outlook Graph deltaLink / IMAP UIDVALIDITY+UIDNEXT），正文转 Markdown，附件独立落盘，写入本地 SQLite FTS5(trigram) 索引。',
       '仅同步收件箱（INBOX）邮件，不扫描垃圾箱 / 已删除 / 已发送 / 草稿 / 归档等其它文件夹；归档后邮件离开收件箱不会删除本地归档。',
-      '返回短摘要：每个账号的新增 / 跳过 / 下载前判重跳过（preSkipped）/ 失败计数、同步模式（全量 / 增量）、游标是否回退及原因；不返回邮件正文或附件内容。',
+      '时间窗口只约束首次全量同步与游标失效后的回退全量，正常增量同步不受窗口限制（避免漏新邮件）；日期按服务器收到时间理解。',
+      '可选参数 since / until 为 YYYY-MM-DD（含当日边界按各平台原生语义）；lookbackDays 为回溯天数（默认 105，0 表示不设下界），与 since 同时给出时 since 优先；until 表示不处理这天之后收到的邮件。调用参数优先于账号 sync 配置（sync.since / sync.lookbackDays / sync.until）。',
+      '已知差异：IMAP 的 SINCE 按服务器收到时间判断，与邮件头日期可能差几封；Gmail 全量用 q=after:/before:，IMAP 用 SINCE/BEFORE，Outlook 按页内 receivedDateTime 本地过滤。',
+      '返回短摘要：每个账号的新增 / 跳过 / 下载前判重跳过（preSkipped）/ 失败计数、同步模式（全量 / 增量）、游标是否回退及原因、本次生效窗口与来源（window：since / until / lookback_days / source=call|config|default）；不返回邮件正文或附件内容。',
       '游标失效（Gmail 404 / Graph 410 / IMAP UIDVALIDITY 变化）自动回退全量重扫，已归档 msgid 跳过、不产生重复。',
       'IMAP 账号可配 rateLimit：minIntervalMs / maxIntervalMs 为每次请求前的随机间隔（QQ 主机 imap.qq.com 默认 1000–3000 毫秒；其它主机默认 0–0 不限速）；backoffBaseMs / backoffMaxMs 为遇 550 限频时的指数退避起点与上限（QQ 默认 60000 / 300000 毫秒；其它主机默认 1000 / 30000 毫秒）；maxRetries 为限频重试次数（默认 3）。',
       'IMAP 批量拉取数量由账号 sync.batchSize 决定（默认 20，范围 1–100），一次请求取一批邮件的原文，请求数远少于邮件数。',
@@ -47,12 +50,19 @@ export const registerMailTools = (ctx: ToolCtx): ToolDef[] => [
       type: 'object',
       properties: {
         account: { type: 'string', description: '只同步指定账号 id；省略则同步全部已配置账号' },
+        since: { type: 'string', description: '只处理这天及之后收到的邮件（YYYY-MM-DD；仅约束首次与回退全量）' },
+        until: { type: 'string', description: '不处理这天之后收到的邮件（YYYY-MM-DD；仅约束首次与回退全量）' },
+        lookbackDays: {
+          type: 'integer',
+          minimum: 0,
+          description: '全量同步回溯天数（不小于 0 的整数；默认 105，0 表示不设下界；与 since 同时给出时 since 优先）',
+        },
       },
       additionalProperties: false,
     },
     handler: async (args): Promise<ToolResult> => {
       try {
-        const summary = await syncMail(ctx, args.account);
+        const summary = await syncMail(ctx, args);
         const failed = summary.accounts.filter((item) => item.mode === 'failed').length;
         const result: ToolResult = {
           content: [{ type: 'text', text: JSON.stringify(summary, null, 2) }],

@@ -26,6 +26,8 @@ export interface ImapApi {
   state(): Promise<ImapMailboxState>;
   /** afterUid 为 null 表示全量；否则返回 uid >= afterUid 的邮件 UID。 */
   listUidsSince(afterUid: number | null): Promise<number[]>;
+  /** 按服务器收到时间搜索：SINCE since / BEFORE until（日期 YYYY-MM-DD；null 表示该端不设界）。 */
+  searchUids(range: { since: string | null; until: string | null }): Promise<number[]>;
   /** 批量取一批 UID 的原文与服务器收到时间（按账号 batchSize 分块请求）；缺失的 UID 不返回。 */
   fetchMany(uids: number[]): Promise<ImapFetchedMessage[]>;
   fetchRaw(uid: number): Promise<Buffer>;
@@ -262,6 +264,19 @@ export class RealImapApi implements ImapApi {
     });
   }
 
+  async searchUids(range: { since: string | null; until: string | null }): Promise<number[]> {
+    return this.runRequest(async (client) => {
+      const query: { since?: Date; before?: Date } = {};
+      if (range.since) query.since = new Date(`${range.since}T00:00:00.000Z`);
+      if (range.until) query.before = new Date(`${range.until}T00:00:00.000Z`);
+      const found = await client.search(query, { uid: true });
+      const uids = Array.isArray(found)
+        ? found.filter((value): value is number => typeof value === 'number' && Number.isFinite(value))
+        : [];
+      return Array.from(new Set(uids)).sort((a, b) => a - b);
+    });
+  }
+
   async fetchMany(uids: number[]): Promise<ImapFetchedMessage[]> {
     const unique = Array.from(new Set(uids)).filter((uid) => Number.isFinite(uid));
     const out: ImapFetchedMessage[] = [];
@@ -321,7 +336,7 @@ function parseCursor(cursor: Record<string, unknown> | null): { uidvalidity: num
 export function createImapProvider(api: ImapApi): MailProvider {
   return {
     provider: 'imap',
-    async sync({ account, cursor, ingest, isArchived }): Promise<ProviderSyncResult> {
+    async sync({ account, cursor, ingest, isArchived, window }): Promise<ProviderSyncResult> {
       try {
         const state = await api.state();
         const prev = parseCursor(cursor);
@@ -338,7 +353,12 @@ export function createImapProvider(api: ImapApi): MailProvider {
         } else {
           if (prev) reset = 'uidvalidity_changed';
           mode = 'full';
-          uids = await api.listUidsSince(null);
+          // 全量且有窗口：改用 server SEARCH SINCE / BEFORE（按服务器收到时间），不再按 UID 数值下界。
+          if (window && (window.since !== null || window.until !== null)) {
+            uids = await api.searchUids(window);
+          } else {
+            uids = await api.listUidsSince(null);
+          }
         }
 
         const uniqueUids = Array.from(new Set(uids)).sort((a, b) => a - b);

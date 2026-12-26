@@ -22,10 +22,18 @@ export interface GmailRawMessage {
   internalDate?: string;
 }
 
+export interface GmailListOptions {
+  /** 全量窗口下界（YYYY-MM-DD，服务器收到时间）→ q=after:YYYY/MM/DD */
+  since?: string;
+  /** 全量窗口上界（YYYY-MM-DD）→ q=before:YYYY/MM/DD */
+  until?: string;
+  pageToken?: string;
+}
+
 export interface GmailApi {
   getProfile(): Promise<{ historyId: string }>;
   listHistory(startHistoryId: string): Promise<GmailHistoryResult>;
-  listMessageIds(): Promise<string[]>;
+  listMessageIds(options?: GmailListOptions): Promise<string[]>;
   getRaw(id: string): Promise<GmailRawMessage>;
 }
 
@@ -222,12 +230,21 @@ export class HttpGmailApi implements GmailApi {
     return { messageIds: dedupeStrings(messageIds), lastHistoryId: lastHistoryText };
   }
 
-  async listMessageIds(): Promise<string[]> {
+  /**
+   * Gmail 日期查询按官方语法：`after:YYYY/MM/DD` / `before:YYYY/MM/DD`（服务器收到时间，按天）。
+   * 仅全量分支传入窗口；增量只走 history。
+   */
+  async listMessageIds(options: GmailListOptions = {}): Promise<string[]> {
     const ids: string[] = [];
-    let pageToken: string | undefined;
+    const qParts: string[] = [];
+    if (options.since) qParts.push(`after:${options.since.replace(/-/g, '/')}`);
+    if (options.until) qParts.push(`before:${options.until.replace(/-/g, '/')}`);
+    const q = qParts.join(' ');
+    let pageToken: string | undefined = options.pageToken;
     for (let page = 0; page < 10_000; page += 1) {
       // 仅收件箱：labelIds=INBOX，不带 includeSpamTrash（垃圾箱 / 已删除 / 其它标签均不扫）。
       const params = new URLSearchParams({ maxResults: '500', labelIds: 'INBOX' });
+      if (q !== '') params.set('q', q);
       if (pageToken) params.set('pageToken', pageToken);
       const data = await this.requestJson<{ messages?: Array<{ id?: unknown }>; nextPageToken?: unknown }>(
         `${GMAIL_API_BASE}/messages?${params.toString()}`,
@@ -276,7 +293,7 @@ function maxHistoryId(base: string, candidate: string | null | undefined): strin
 export function createGmailProvider(api: GmailApi): MailProvider {
   return {
     provider: 'gmail',
-    async sync({ cursor, ingest, isArchived }): Promise<ProviderSyncResult> {
+    async sync({ cursor, ingest, isArchived, window }): Promise<ProviderSyncResult> {
       const prevHistory = cursor && typeof cursor.historyId === 'string' ? cursor.historyId : '';
       let mode: 'full' | 'incremental' = prevHistory !== '' ? 'incremental' : 'full';
       let reset: string | undefined;
@@ -304,7 +321,11 @@ export function createGmailProvider(api: GmailApi): MailProvider {
       if (mode === 'full') {
         const profile = await api.getProfile();
         newHistoryId = maxHistoryId(prevHistory, profile.historyId);
-        ids = dedupeStrings(await api.listMessageIds());
+        // 时间窗口只作用于全量（首次 / 游标失效回退）；增量分支不传窗口。
+        const options: GmailListOptions = {};
+        if (window?.since) options.since = window.since;
+        if (window?.until) options.until = window.until;
+        ids = dedupeStrings(await api.listMessageIds(options));
       }
 
       const tally = newTally();

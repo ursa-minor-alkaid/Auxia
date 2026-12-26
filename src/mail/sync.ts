@@ -8,10 +8,25 @@ import { MailIndex } from './index-db.js';
 import { createProvider } from './providers/index.js';
 import { isLegacyFullMailboxDeltaLink } from './providers/outlook.js';
 import { clearRefreshFailed, markRefreshFailed, resolveTokenPath } from './secret.js';
-import type { AccountSyncSummary, IngestResult, RawMailRef, SyncRunSummary } from './types.js';
+import type { AccountSyncSummary, IngestResult, RawMailRef, SyncRunSummary, SyncWindow } from './types.js';
+import { parseSyncWindowInput, resolveSyncWindow } from './window.js';
 
 function sanitizeAccountId(value: unknown): string {
   return typeof value === 'string' ? value.trim().slice(0, 100) : '';
+}
+
+/** 兼容旧调用 syncMail(ctx, accountId) 与新调用 syncMail(ctx, { account?, since?, lookbackDays?, until?, ... })。 */
+function normalizeSyncInput(arg: unknown): { accountRaw: unknown; raw: Record<string, unknown> } {
+  if (arg === undefined || arg === null) return { accountRaw: undefined, raw: {} };
+  if (typeof arg === 'object' && !Array.isArray(arg)) {
+    const record = arg as Record<string, unknown>;
+    return { accountRaw: record.account, raw: record };
+  }
+  return { accountRaw: arg, raw: {} };
+}
+
+function toProviderWindow(window: { since: string | null; until: string | null }): SyncWindow {
+  return { since: window.since, until: window.until };
 }
 
 /** 旧的全邮箱 deltaLink 游标已失效：失败时不能把它原样留在库里，否则下轮仍按旧游标重试。 */
@@ -30,7 +45,7 @@ function keepCursorForFailure(
   return cursor;
 }
 
-export async function syncMail(ctx: ToolCtx, accountIdRaw?: unknown): Promise<SyncRunSummary> {
+export async function syncMail(ctx: ToolCtx, arg?: unknown): Promise<SyncRunSummary> {
   if (!ctx.config.configured) {
     throw new MailToolError(`未配置：${ctx.config.error ?? '缺少 config.json'}`);
   }
@@ -40,7 +55,10 @@ export async function syncMail(ctx: ToolCtx, accountIdRaw?: unknown): Promise<Sy
   const mailFailed = ensured.failed.some((item) => item.path === archive.mail);
   if (mailFailed) throw new MailToolError('归档 mail 目录不可用，请检查磁盘与权限');
 
-  const accountId = accountIdRaw === undefined || accountIdRaw === null ? '' : sanitizeAccountId(accountIdRaw);
+  const { accountRaw, raw: rawInput } = normalizeSyncInput(arg);
+  const windowInput = parseSyncWindowInput(rawInput);
+  const now = new Date();
+  const accountId = accountRaw === undefined || accountRaw === null ? '' : sanitizeAccountId(accountRaw);
   let accounts: MailAccountConfig[];
   if (accountId !== '') {
     const found = ctx.config.accounts.find((account) => account.id === accountId);
@@ -55,6 +73,7 @@ export async function syncMail(ctx: ToolCtx, accountIdRaw?: unknown): Promise<Sy
   try {
     for (const account of accounts) {
       const startedAt = new Date().toISOString();
+      const effectiveWindow = resolveSyncWindow(account, windowInput, now);
       const prevState = index.getCursor(account.id);
       const cursor = prevState && prevState.provider === account.provider ? prevState.cursor : null;
       const isOAuth = account.provider !== 'imap';
@@ -69,6 +88,7 @@ export async function syncMail(ctx: ToolCtx, accountIdRaw?: unknown): Promise<Sy
         preSkipped: 0,
         failed: 0,
         cursor_reset: false,
+        window: effectiveWindow,
         last_sync_at: startedAt,
       };
 
@@ -102,6 +122,7 @@ export async function syncMail(ctx: ToolCtx, accountIdRaw?: unknown): Promise<Sy
           ctx,
           ingest,
           isArchived: (remoteId) => index.hasRef(account.id, remoteId),
+          window: toProviderWindow(effectiveWindow),
         });
         let skipped = result.skipped;
         if (result.added === 0 && skipped === 0 && result.failed === 0 && result.preSkipped === 0) {

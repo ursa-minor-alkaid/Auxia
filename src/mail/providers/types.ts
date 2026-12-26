@@ -1,6 +1,6 @@
 import type { MailAccountConfig } from '../../core/config.js';
 import type { ToolCtx } from '../../tools/types.js';
-import type { IngestFn, ProviderSyncResult } from '../types.js';
+import type { IngestFn, ProviderSyncResult, SyncWindow } from '../types.js';
 
 export interface ProviderSyncInput {
   account: MailAccountConfig;
@@ -9,6 +9,8 @@ export interface ProviderSyncInput {
   ingest: IngestFn;
   /** 远端消息 ID 是否已归档（用于下载前判重） */
   isArchived?: (remoteId: string) => boolean;
+  /** 全量分支时间窗口（首次 / 游标失效回退）；增量分支不受限 */
+  window?: SyncWindow;
 }
 
 export interface MailProvider {

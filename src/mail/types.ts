@@ -110,6 +110,23 @@ export interface IngestResult {
 
 export type IngestFn = (ref: RawMailRef) => Promise<IngestResult>;
 
+/** 传给 provider 的时间窗口（YYYY-MM-DD；null 表示该端不设界）。 */
+export interface SyncWindow {
+  since: string | null;
+  until: string | null;
+}
+
+export type SyncWindowSource = 'call' | 'config' | 'default';
+
+/** 返回给调用方的生效窗口与来源。lookback_days 为 null 表示 since 直接给出。 */
+export interface EffectiveSyncWindow extends SyncWindow {
+  lookback_days: number | null;
+  /** 下界（since / lookbackDays）来源 */
+  source: SyncWindowSource;
+  /** until 来源；未设 until 为 null */
+  until_source: 'call' | 'config' | null;
+}
+
 export interface ProviderSyncResult {
   mode: 'full' | 'incremental';
   cursor: Record<string, unknown>;
@@ -134,6 +151,8 @@ export interface AccountSyncSummary {
   failed: number;
   cursor_reset: boolean;
   reset_reason?: string;
+  /** 本次生效的时间窗口与来源（只约束全量分支） */
+  window: EffectiveSyncWindow;
   error?: string;
   last_sync_at: string | null;
 }
