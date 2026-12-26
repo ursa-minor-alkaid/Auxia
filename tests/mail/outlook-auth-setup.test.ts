@@ -10,11 +10,12 @@ import {
   extractAuthErrorText,
   formatOutlookAuthError,
   normalizeOutlookClientId,
+  promptOutlookClientId,
   redactOAuthErrorParams,
   renderOutlookRegistrationSteps,
 } from '../../src/mail/outlook-setup.js';
 import { writeMsalCacheWithClientId } from '../../src/mail/providers/outlook.js';
-import { writeTokenFile } from '../../src/mail/secret.js';
+import { resolveOAuthSettings, writeTokenFile } from '../../src/mail/secret.js';
 import { makeMailTestEnv, type MailTestEnv } from './fixtures.js';
 
 const GUID = '11111111-2222-3333-4444-555555555555';
@@ -163,6 +164,7 @@ describe('Outlook 授权引导与错误提示', () => {
     }
     expect(thrown).toBeInstanceOf(AuthConfigError);
     expect((thrown as Error).message).toContain('--client-id');
+    expect((thrown as Error).message).toContain('oauth.clientId');
     expect(calls).toBe(0);
     expect(existsSync(env.tokenPath)).toBe(false);
     const printed = prints.join('\n');
@@ -241,6 +243,79 @@ describe('Outlook 授权引导与错误提示', () => {
     expect(prints).toEqual([]);
   });
 
+  it('--client-id 与配置的 oauth.clientId 不一致时：本次授权使用 --client-id 并提示同步配置', async () => {
+    const other = '22222222-3333-4444-5555-666666666666';
+    const env = makeMailTestEnv((testEnv) => [
+      {
+        id: 'outlook-flag-override',
+        provider: 'outlook',
+        address: 'someone@outlook.com',
+        secretRef: { type: 'file', path: join(testEnv.home, 'tokens', 'outlook-flag-override.json') },
+        oauth: { clientId: other },
+      },
+    ]);
+    envs.push(env);
+    const tokenPath = join(env.env.home, 'tokens', 'outlook-flag-override.json');
+    const prints: string[] = [];
+    let seenClientId = '';
+    let seenOauthClientId = '';
+    const result = await runAccountAuth(env.ctx, env.ctx.config.accounts[0]!, {
+      clientIdFlag: GUID,
+      isTTY: false,
+      print: (text) => prints.push(text),
+      authorizeOutlook: async (ctx, account) => {
+        seenClientId = resolveOAuthSettings(ctx, account).clientId;
+        seenOauthClientId = String((account as { oauth?: { clientId?: string } }).oauth?.clientId ?? '');
+        return { tokenPath };
+      },
+    });
+    expect(result).toEqual({ kind: 'outlook', tokenPath });
+    expect(seenClientId).toBe(GUID);
+    expect(seenOauthClientId).toBe(GUID);
+    expect(JSON.parse(readFileSync(tokenPath, 'utf8')).client_id).toBe(GUID);
+    expect(prints.join('\n')).toContain(
+      '配置里的 oauth.clientId 与 --client-id 不一致，本次使用 --client-id，建议同步修改配置',
+    );
+
+    const envSame = makeMailTestEnv((testEnv) => [
+      {
+        id: 'outlook-flag-same',
+        provider: 'outlook',
+        address: 'someone@outlook.com',
+        secretRef: { type: 'file', path: join(testEnv.home, 'tokens', 'outlook-flag-same.json') },
+        oauth: { clientId: GUID },
+      },
+    ]);
+    envs.push(envSame);
+    const samePrints: string[] = [];
+    const same = await runAccountAuth(envSame.ctx, envSame.ctx.config.accounts[0]!, {
+      clientIdFlag: GUID,
+      isTTY: false,
+      print: (text) => samePrints.push(text),
+      authorizeOutlook: async () => ({ tokenPath: join(envSame.env.home, 'tokens', 'outlook-flag-same.json') }),
+    });
+    expect(same.kind).toBe('outlook');
+    expect(samePrints.join('\n')).not.toContain('不一致');
+  });
+
+  it('交互提问在输入流结束或收到 SIGINT 时立即按取消返回', async () => {
+    const listenersBefore = process.listenerCount('SIGINT');
+    const inputEnded = new PassThrough();
+    const outputEnded = new PassThrough();
+    const pendingEnded = promptOutlookClientId({ input: inputEnded, output: outputEnded });
+    inputEnded.end();
+    await expect(pendingEnded).resolves.toEqual({ kind: 'cancelled' });
+
+    const inputSigint = new PassThrough();
+    const outputSigint = new PassThrough();
+    const pendingSigint = promptOutlookClientId({ input: inputSigint, output: outputSigint });
+    process.emit('SIGINT');
+    await expect(pendingSigint).resolves.toEqual({ kind: 'cancelled' });
+    inputSigint.destroy();
+    outputSigint.destroy();
+    expect(process.listenerCount('SIGINT')).toBe(listenersBefore);
+  });
+
   it('常见错误码与模式映射到正确的「→ 怎么办」提示', () => {
     const cases: Array<[string, string]> = [
       ['invalid_client: AADSTS7000218: The request body must contain client_assertion', '公共客户端流'],
@@ -296,7 +371,37 @@ describe('Outlook 授权引导与错误提示', () => {
     expect(redactOAuthErrorParams('error_code=invalid_grant&errorCode=invalid_client&error=access_denied')).toBe(
       'error_code=invalid_grant&errorCode=invalid_client&error=access_denied',
     );
+    expect(redactOAuthErrorParams('error_code=invalid_grant&errorCode=invalid_client&status_code=403')).toBe(
+      'error_code=invalid_grant&errorCode=invalid_client&status_code=403',
+    );
     expect(formatOutlookAuthError('authorization failed code=BARE_CODE_42')).not.toContain('BARE_CODE_42');
+
+    // JSON（单双引号）与冒号形式
+    const jsonRedacted = redactOAuthErrorParams(
+      `{"code":"JSON_SECRET_1",'access_token':'JSON_SECRET_2',"error_code":"KEEP_CODE","errorCode":"KEEP_CODE_2","status_code":403}`,
+    );
+    for (const secret of ['JSON_SECRET_1', 'JSON_SECRET_2']) expect(jsonRedacted).not.toContain(secret);
+    expect(jsonRedacted).toContain('"code":"[REDACTED]"');
+    expect(jsonRedacted).toContain("'access_token':'[REDACTED]'");
+    expect(jsonRedacted).toContain('"error_code":"KEEP_CODE"');
+    expect(jsonRedacted).toContain('"errorCode":"KEEP_CODE_2"');
+    expect(jsonRedacted).toContain('"status_code":403');
+
+    const colonRedacted = redactOAuthErrorParams(
+      'authorization failed code: COLON_SECRET_1, access_token: COLON_SECRET_2; error_code: KEEP_COLON',
+    );
+    expect(colonRedacted).not.toContain('COLON_SECRET_1');
+    expect(colonRedacted).not.toContain('COLON_SECRET_2');
+    expect(colonRedacted).toContain('code: [REDACTED]');
+    expect(colonRedacted).toContain('access_token: [REDACTED]');
+    expect(colonRedacted).toContain('error_code: KEEP_COLON');
+
+    // URL 编码形式
+    const encodedRedacted = redactOAuthErrorParams('GET /callback?code%3DENC_SECRET_1%26state%3Dkeep%26access_token%3DENC_SECRET_2');
+    expect(encodedRedacted).not.toContain('ENC_SECRET_1');
+    expect(encodedRedacted).not.toContain('ENC_SECRET_2');
+    expect(encodedRedacted).toContain('code%3D[REDACTED]');
+    expect(encodedRedacted).toContain('state%3Dkeep');
 
     const msalError = Object.assign(new Error('AADSTS7000218: missing client_assertion'), {
       errorCode: 'invalid_client',

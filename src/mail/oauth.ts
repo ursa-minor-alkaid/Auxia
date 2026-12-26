@@ -19,6 +19,7 @@ import { GMAIL_READONLY_SCOPE } from './providers/gmail.js';
 import {
   clearRefreshFailed,
   readConfiguredClientId,
+  readConfiguredOAuthClientId,
   resolveOAuthSettings,
   resolveTokenPath,
   saveOAuthClientId,
@@ -184,7 +185,7 @@ export async function ensureOutlookClientId(
   ctx: ToolCtx,
   account: MailAccountConfig,
   options: AccountAuthOptions = {},
-): Promise<{ kind: 'ready' } | { kind: 'cancelled' }> {
+): Promise<{ kind: 'ready'; clientIdOverride?: string } | { kind: 'cancelled' }> {
   const print = options.print ?? ((text: string) => process.stdout.write(`${text}\n`));
   const tokenPath = resolveTokenPath(ctx, account);
 
@@ -194,8 +195,12 @@ export async function ensureOutlookClientId(
       print(renderOutlookRegistrationSteps());
       throw new AuthConfigError('--client-id 不是合法的「应用程序(客户端) ID」（应为 8-4-4-4-12 的 GUID）');
     }
+    const configured = readConfiguredOAuthClientId(account);
     saveOAuthClientId(tokenPath, normalized);
-    return { kind: 'ready' };
+    if (configured !== '' && configured.toLowerCase() !== normalized.toLowerCase()) {
+      print('配置里的 oauth.clientId 与 --client-id 不一致，本次使用 --client-id，建议同步修改配置');
+    }
+    return { kind: 'ready', clientIdOverride: normalized };
   }
 
   if (readConfiguredClientId(ctx, account) !== '') return { kind: 'ready' };
@@ -204,7 +209,7 @@ export async function ensureOutlookClientId(
   const isTTY = options.isTTY ?? Boolean(process.stdin.isTTY);
   if (!isTTY) {
     throw new AuthConfigError(
-      '当前不是交互终端，无法读取「应用程序(客户端) ID」：请在终端重新运行授权命令，或使用 --client-id <GUID> 参数',
+      '当前不是交互终端，无法读取「应用程序(客户端) ID」：请在配置的 oauth.clientId 里填写，或用 --client-id <ID> 传入后重新运行授权命令',
     );
   }
   const prompted = await promptOutlookClientId({
@@ -250,7 +255,20 @@ export async function runAccountAuth(
   }
   const prepared = await ensureOutlookClientId(ctx, account, options);
   if (prepared.kind === 'cancelled') return { kind: 'cancelled' };
+  const effectiveAccount =
+    prepared.clientIdOverride !== undefined ? withOAuthClientId(account, prepared.clientIdOverride) : account;
   const authorize = options.authorizeOutlook ?? authorizeOutlook;
-  const { tokenPath } = await authorize(ctx, account);
+  const { tokenPath } = await authorize(ctx, effectiveAccount);
   return { kind: 'outlook', tokenPath };
+}
+
+/** 本次授权使用命令行传入的 clientId（不修改配置），仅覆盖传入账号对象的 oauth.clientId。 */
+function withOAuthClientId(account: MailAccountConfig, clientId: string): MailAccountConfig {
+  const rawOauth = (account as { oauth?: unknown }).oauth;
+  const oauth =
+    rawOauth && typeof rawOauth === 'object' && !Array.isArray(rawOauth)
+      ? { ...(rawOauth as Record<string, unknown>) }
+      : {};
+  oauth.clientId = clientId;
+  return { ...account, oauth } as MailAccountConfig;
 }

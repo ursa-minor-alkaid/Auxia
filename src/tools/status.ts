@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type { MailAccountConfig } from '../core/config.js';
 import { expandHome } from '../core/paths.js';
+import { readAuthCodeSafe } from '../mail/secret.js';
 import type { ToolCtx, ToolDef, ToolResult } from './types.js';
 
 /** 记忆常驻索引层硬上限（D10 / E2 / E8）：行数 / 字节数 / 条目数。 */
@@ -146,38 +147,42 @@ function tokenHealth(account: MailAccountConfig, env: NodeJS.ProcessEnv): TokenH
   if (!ref) return 'missing';
   if (ref.type === 'env') {
     const value = env[ref.name];
-    return typeof value === 'string' && value.trim() !== '' ? 'ok' : 'missing';
+    if (typeof value !== 'string' || value.trim() === '') return 'missing';
+    if (account.provider === 'imap') {
+      return readAuthCodeSafe(account, env).kind === 'ok' ? 'ok' : 'invalid';
+    }
+    return 'ok';
   }
 
   const filePath = expandHome(ref.path);
   if (existsSync(`${filePath}.refresh_failed`)) return 'refresh_failed';
   if (!existsSync(filePath)) return 'missing';
+  if (account.provider === 'imap') {
+    const read = readAuthCodeSafe(account, env);
+    const raw = read.kind === 'missing' ? '' : (read.raw ?? '');
+    if (raw.trim().startsWith('{')) {
+      try {
+        const parsed: unknown = JSON.parse(raw);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          const flags = parsed as Record<string, unknown>;
+          if (
+            flags.refresh_failed === true ||
+            flags.refreshFailed === true ||
+            flags.status === 'refresh_failed' ||
+            flags.status === 'error'
+          ) {
+            return 'refresh_failed';
+          }
+        }
+      } catch {
+        // 不是合法 JSON 时按纯文本授权码处理
+      }
+    }
+    if (read.kind === 'ok') return 'ok';
+    return read.kind === 'missing' ? 'missing' : 'invalid';
+  }
   try {
     const text = readFileSync(filePath, 'utf8').replace(/^\uFEFF/, '').trim();
-    if (account.provider === 'imap') {
-      // IMAP 的 file 型 secretRef 通常是纯文本授权码 / 应用专用密码：非空即正常；
-      // 仍保留 JSON token 形态里的 refresh_failed 标记判断（兼容旧文件）。
-      if (text === '') return 'invalid';
-      if (text.startsWith('{')) {
-        try {
-          const parsed: unknown = JSON.parse(text);
-          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-            const flags = parsed as Record<string, unknown>;
-            if (
-              flags.refresh_failed === true ||
-              flags.refreshFailed === true ||
-              flags.status === 'refresh_failed' ||
-              flags.status === 'error'
-            ) {
-              return 'refresh_failed';
-            }
-          }
-        } catch {
-          // 不是合法 JSON 时按纯文本授权码处理
-        }
-      }
-      return 'ok';
-    }
     const parsed: unknown = JSON.parse(text);
     if (parsed && typeof parsed === 'object') {
       const flags = parsed as Record<string, unknown>;

@@ -40,16 +40,17 @@ export function readSecretRef(ref: SecretRef | undefined, env: NodeJS.ProcessEnv
   }
 }
 
-/** 读取 IMAP 授权码：支持纯文本，或 JSON 中 authCode / authorizationCode / password / value 字段。 */
-export function readAuthCode(account: MailAccountConfig, env: NodeJS.ProcessEnv = process.env): string {
-  const raw = readSecretRef(account.secretRef, env);
-  if (!raw.startsWith('{')) return raw;
+/** 从凭据原始文本中提取授权码：纯文本原样返回；JSON 则按字段优先取非空字符串；取不到返回 null。 */
+export function extractAuthCodeText(raw: string): string | null {
+  const text = raw.replace(/^\uFEFF/, '').trim();
+  if (text === '') return null;
+  if (!text.startsWith('{')) return text;
   let parsed: unknown;
   try {
-    parsed = JSON.parse(raw);
+    parsed = JSON.parse(text);
   } catch {
     // 不是 JSON 就按纯文本处理（例如授权码本身以花括号开头的情况极少）
-    return raw;
+    return text;
   }
   if (parsed && typeof parsed === 'object') {
     const obj = parsed as Record<string, unknown>;
@@ -58,7 +59,51 @@ export function readAuthCode(account: MailAccountConfig, env: NodeJS.ProcessEnv 
       if (typeof candidate === 'string' && candidate.trim() !== '') return candidate.trim();
     }
   }
-  throw new CredentialError('凭据文件格式不正确（未找到授权码字段）');
+  return null;
+}
+
+/** 不抛错版：从 secretRef 取出授权码文本并判定是否非空（供 status() 判定凭据健康）。 */
+export type AuthCodeSafeResult =
+  | { kind: 'ok'; code: string; raw: string }
+  | { kind: 'invalid'; raw?: string }
+  | { kind: 'missing' };
+
+export function readAuthCodeSafe(account: MailAccountConfig, env: NodeJS.ProcessEnv = process.env): AuthCodeSafeResult {
+  const ref = account.secretRef;
+  if (!ref || typeof ref !== 'object') return { kind: 'missing' };
+  if (ref.type === 'env') {
+    const name = typeof ref.name === 'string' ? ref.name.trim() : '';
+    if (name === '') return { kind: 'missing' };
+    const value = env[name];
+    if (typeof value !== 'string' || value.trim() === '') return { kind: 'missing' };
+    const code = extractAuthCodeText(value);
+    if (code === null) return { kind: 'invalid', raw: value };
+    return { kind: 'ok', code, raw: value };
+  }
+  if (ref.type !== 'file' || typeof ref.path !== 'string' || ref.path.trim() === '') {
+    return { kind: 'missing' };
+  }
+  const filePath = expandRefPath(ref.path);
+  if (!existsSync(filePath)) return { kind: 'missing' };
+  let raw: string;
+  try {
+    raw = readFileSync(filePath, 'utf8');
+  } catch {
+    return { kind: 'invalid' };
+  }
+  const code = extractAuthCodeText(raw);
+  if (code === null) return { kind: 'invalid', raw };
+  return { kind: 'ok', code, raw };
+}
+
+/** 读取 IMAP 授权码：支持纯文本，或 JSON 中 authCode / authorizationCode / password / value 字段。 */
+export function readAuthCode(account: MailAccountConfig, env: NodeJS.ProcessEnv = process.env): string {
+  const raw = readSecretRef(account.secretRef, env);
+  const code = extractAuthCodeText(raw);
+  if (code === null) {
+    throw new CredentialError('凭据文件格式不正确（未找到授权码字段）');
+  }
+  return code;
 }
 
 /** OAuth 账号的 token 文件路径：secretRef.file 优先，否则 ~/.admin-assistant/tokens/<account>.json。 */
@@ -81,6 +126,7 @@ export function readTokenFile(tokenPath: string): Record<string, unknown> | null
 }
 
 export function writeTokenFile(tokenPath: string, value: Record<string, unknown>): void {
+  // 已知限制：两个进程同时写同一个凭据文件时可能丢失其中一方更新（未加文件锁，按最后写入生效）。
   mkdirSync(dirname(tokenPath), { recursive: true });
   const tmp = `${tokenPath}.${process.pid}.${Date.now()}.tmp`;
   writeFileSync(tmp, JSON.stringify(value, null, 2), { encoding: 'utf8', mode: 0o600 });
@@ -114,12 +160,19 @@ function readOAuthConfig(account: MailAccountConfig): MailOAuthConfig {
   return {};
 }
 
+function configuredOAuthClientId(oauth: MailOAuthConfig): string {
+  return typeof oauth.clientId === 'string' && oauth.clientId.trim() !== '' ? oauth.clientId.trim() : '';
+}
+
 function pickClientId(oauth: MailOAuthConfig, tokenData: Record<string, unknown>): string {
-  return typeof oauth.clientId === 'string' && oauth.clientId.trim() !== ''
-    ? oauth.clientId.trim()
-    : typeof tokenData.client_id === 'string'
-      ? tokenData.client_id.trim()
-      : '';
+  const configured = configuredOAuthClientId(oauth);
+  if (configured !== '') return configured;
+  return typeof tokenData.client_id === 'string' ? tokenData.client_id.trim() : '';
+}
+
+/** 读取账号配置里的 oauth.clientId（不含 token 文件回退，用于 CLI 提示配置不一致）。 */
+export function readConfiguredOAuthClientId(account: MailAccountConfig): string {
+  return configuredOAuthClientId(readOAuthConfig(account));
 }
 
 /** 读取账号已配置或已保存到 token 文件的 clientId；都没有时返回空字符串（不抛错）。 */

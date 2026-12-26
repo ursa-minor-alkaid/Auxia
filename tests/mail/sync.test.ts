@@ -71,6 +71,8 @@ class FakeGmailApi implements GmailApi {
   historyId = '100';
   expired = new Set<string>();
   historyAdded: string[] = [];
+  labelAddedIds: string[] = [];
+  historyStarts: string[] = [];
   calls = 0;
 
   getProfile(): Promise<{ historyId: string }> {
@@ -80,10 +82,14 @@ class FakeGmailApi implements GmailApi {
 
   listHistory(startHistoryId: string): Promise<{ messageIds: string[]; lastHistoryId: string | null }> {
     this.calls += 1;
+    this.historyStarts.push(startHistoryId);
     if (this.expired.has(startHistoryId)) {
       return Promise.reject(new ProviderHttpError(404, 'Gmail history 已失效', 'NOT_FOUND'));
     }
-    return Promise.resolve({ messageIds: [...this.historyAdded], lastHistoryId: this.historyId });
+    return Promise.resolve({
+      messageIds: [...this.historyAdded, ...this.labelAddedIds],
+      lastHistoryId: this.historyId,
+    });
   }
 
   listMessageIds(): Promise<string[]> {
@@ -106,6 +112,8 @@ class FakeOutlookApi implements OutlookApi {
   added: string[] = [];
   expired = new Set<string>();
   pageNext: OutlookDeltaPage | null = null;
+  fullError: Error | null = null;
+  extraFullIds: string[] = [];
 
   getDelta(request: { deltaLink?: string; nextLink?: string }): Promise<OutlookDeltaPage> {
     if (request.nextLink) {
@@ -119,7 +127,11 @@ class FakeOutlookApi implements OutlookApi {
       }
       return Promise.resolve({ messageIds: [...this.added], deltaLink: this.incrementalDeltaLink });
     }
-    return Promise.resolve({ messageIds: [...this.messages.keys()], deltaLink: this.fullDeltaLink });
+    if (this.fullError) return Promise.reject(this.fullError);
+    return Promise.resolve({
+      messageIds: [...this.messages.keys(), ...this.extraFullIds],
+      deltaLink: this.fullDeltaLink,
+    });
   }
 
   getRaw(id: string): Promise<Buffer> {
@@ -387,6 +399,106 @@ describe('mail_sync 同步、游标与告警', () => {
     expect(fallback.json.skipped).toBe(3);
     expect(fallback.json.failed).toBe(0);
     expect(listFiles(env.mailRoot).filter((file) => extname(file) === '.md')).toHaveLength(4);
+  });
+
+  it('Gmail 增量：labelAdded 的邮件也会下载；空结果用 profile 推进游标且不倒退', async () => {
+    const env = makeMailTestEnv((testEnv) => [gmailAccount(testEnv, 'gmail-label')]);
+    envs.push(env);
+    const api = new FakeGmailApi();
+    api.messages.set('g1', makeSimpleMail({ messageId: 'g-1@example.com', subject: 'Gmail 一', text: '一' }));
+    setProviderOverride('gmail-label', createGmailProvider(api));
+
+    const first = await callTool(env.ctx, 'mail_sync', {});
+    expect(first.json.added).toBe(1);
+    expect(first.json.accounts[0].mode).toBe('full');
+
+    // 从归档 / 垃圾箱移回收件箱：只有 labelAdded 记录消息 id
+    api.messages.set('g2', makeSimpleMail({ messageId: 'g-2@example.com', subject: '移回收件箱', text: '二' }));
+    api.labelAddedIds = ['g2'];
+    api.historyId = '101';
+    const moved = await callTool(env.ctx, 'mail_sync', {});
+    expect(moved.json.added).toBe(1);
+    expect(moved.json.accounts[0].mode).toBe('incremental');
+    expect(api.historyStarts.at(-1)).toBe('100');
+    expect(listFiles(env.mailRoot).filter((file) => extname(file) === '.md')).toHaveLength(2);
+
+    // 空增量：游标推进到 profile.historyId
+    api.labelAddedIds = [];
+    api.historyId = '150';
+    const empty = await callTool(env.ctx, 'mail_sync', {});
+    expect(empty.json.added).toBe(0);
+    expect(empty.json.accounts[0].mode).toBe('incremental');
+    expect(api.historyStarts.at(-1)).toBe('101');
+
+    // 下一次增量从推进后的 150 开始；即使服务端返回更小值也不倒退
+    api.messages.set('g3', makeSimpleMail({ messageId: 'g-3@example.com', subject: '低游标', text: '三' }));
+    api.historyAdded = ['g3'];
+    api.historyId = '120';
+    const low = await callTool(env.ctx, 'mail_sync', {});
+    expect(low.json.added).toBe(1);
+    expect(api.historyStarts.at(-1)).toBe('150');
+
+    api.historyAdded = [];
+    api.historyId = '160';
+    const afterLow = await callTool(env.ctx, 'mail_sync', {});
+    expect(api.historyStarts.at(-1)).toBe('150');
+    expect(afterLow.json.accounts[0].mode).toBe('incremental');
+  });
+
+  it('旧的全邮箱 deltaLink 回退全量失败时不残留旧游标', async () => {
+    const env = makeMailTestEnv((testEnv) => [outlookAccount(testEnv, 'outlook-legacy-fail')]);
+    envs.push(env);
+    const api = new FakeOutlookApi();
+    api.messages.set('o1', makeSimpleMail({ messageId: 'o-1@example.com', subject: 'Outlook 一', text: '一' }));
+    api.fullDeltaLink = 'https://graph.microsoft.com/v1.0/me/messages/delta?$deltatoken=legacy';
+    setProviderOverride('outlook-legacy-fail', createOutlookProvider(api));
+
+    const readStatus = async (): Promise<{ accounts: Array<{ cursorPresent: boolean | null }> }> => {
+      const statusTool = registerStatusTools(env.ctx)[0]!;
+      const res = await statusTool.handler({});
+      return JSON.parse(res.content[0]?.text ?? '{}') as { accounts: Array<{ cursorPresent: boolean | null }> };
+    };
+
+    const first = await callTool(env.ctx, 'mail_sync', {});
+    expect(first.json.added).toBe(1);
+    expect((await readStatus()).accounts[0]?.cursorPresent).toBe(true);
+
+    api.fullError = new Error('Graph 网络失败');
+    const failed = await callTool(env.ctx, 'mail_sync', {});
+    expect(failed.isError).toBe(true);
+    expect(failed.json.accounts[0].mode).toBe('failed');
+    expect((await readStatus()).accounts[0]?.cursorPresent).toBe(false);
+
+    // 清掉旧游标后下一轮走收件箱全量，而不是继续拿旧 deltaLink 增量
+    api.fullError = null;
+    api.fullDeltaLink = 'delta-valid';
+    const next = await callTool(env.ctx, 'mail_sync', {});
+    expect(next.json.accounts[0].mode).toBe('full');
+    expect(next.json.added).toBe(0);
+    expect(next.json.skipped).toBe(1);
+    expect((await readStatus()).accounts[0]?.cursorPresent).toBe(true);
+
+    // 回退全量中途单封失败（partial）同样不残留旧全邮箱游标
+    const env2 = makeMailTestEnv((testEnv) => [outlookAccount(testEnv, 'outlook-legacy-partial')]);
+    envs.push(env2);
+    const api2 = new FakeOutlookApi();
+    api2.messages.set('p1', makeSimpleMail({ messageId: 'p-1@example.com', subject: 'Outlook P1', text: '一' }));
+    api2.fullDeltaLink = 'https://graph.microsoft.com/v1.0/me/messages/delta?$deltatoken=legacy2';
+    setProviderOverride('outlook-legacy-partial', createOutlookProvider(api2));
+    const first2 = await callTool(env2.ctx, 'mail_sync', {});
+    expect(first2.json.added).toBe(1);
+
+    api2.extraFullIds = ['missing-id'];
+    const readStatus2 = async (): Promise<{ accounts: Array<{ cursorPresent: boolean | null }> }> => {
+      const statusTool = registerStatusTools(env2.ctx)[0]!;
+      const res = await statusTool.handler({});
+      return JSON.parse(res.content[0]?.text ?? '{}') as { accounts: Array<{ cursorPresent: boolean | null }> };
+    };
+    expect((await readStatus2()).accounts[0]?.cursorPresent).toBe(true);
+    const partial = await callTool(env2.ctx, 'mail_sync', {});
+    expect(partial.json.failed).toBe(1);
+    expect(partial.json.accounts[0].error).toContain('游标未推进');
+    expect((await readStatus2()).accounts[0]?.cursorPresent).toBe(false);
   });
 
   it('token 续期失败写 refresh_failed 标记，mail_sync 显式报错，status() 告警，且不回显凭据', async () => {

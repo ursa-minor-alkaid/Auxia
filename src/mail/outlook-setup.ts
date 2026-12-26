@@ -32,19 +32,38 @@ export interface ClientIdPromptStreams {
 
 export type ClientIdPromptResult = { kind: 'client-id'; clientId: string } | { kind: 'cancelled' };
 
-/** 交互式询问客户端 ID：空行退出；格式不对则说明并重新提示。 */
+/** 交互式询问客户端 ID：空行退出；格式不对则说明并重新提示；输入流关闭 / EOF / Ctrl+C 一律按取消返回。 */
 export async function promptOutlookClientId(streams: ClientIdPromptStreams): Promise<ClientIdPromptResult> {
+  const input = streams.input as NodeJS.ReadableStream & { readableEnded?: boolean; destroyed?: boolean };
+  if (input.readableEnded || input.destroyed) return { kind: 'cancelled' };
   const rl = createInterface({ input: streams.input, output: streams.output });
+  let cancelled = false;
+  let signalCancel: (() => void) | null = null;
+  const cancelSignal = new Promise<{ kind: 'cancelled' }>((resolve) => {
+    signalCancel = () => resolve({ kind: 'cancelled' });
+  });
+  const onCancel = (): void => {
+    cancelled = true;
+    signalCancel?.();
+    try {
+      rl.close();
+    } catch {
+      // 忽略关闭失败
+    }
+  };
+  process.on('SIGINT', onCancel);
+  rl.on('SIGINT', onCancel);
+  rl.once('close', onCancel);
   try {
     for (;;) {
-      let answer: string;
-      try {
-        answer = await rl.question('请粘贴「应用程序(客户端) ID」（直接回车退出）：');
-      } catch {
-        // stdin 提前关闭 / Ctrl+C 等，按用户取消处理
-        return { kind: 'cancelled' };
-      }
-      const trimmed = answer.trim();
+      if (cancelled) return { kind: 'cancelled' };
+      const answerPromise = rl.question('请粘贴「应用程序(客户端) ID」（直接回车退出）：').then(
+        (value) => ({ kind: 'answer' as const, value }),
+        () => ({ kind: 'cancelled' as const }),
+      );
+      const raced = await Promise.race([answerPromise, cancelSignal]);
+      if (cancelled || raced.kind === 'cancelled') return { kind: 'cancelled' };
+      const trimmed = raced.value.trim();
       if (trimmed === '') return { kind: 'cancelled' };
       if (normalizeOutlookClientId(trimmed) !== null) {
         return { kind: 'client-id', clientId: trimmed };
@@ -54,6 +73,9 @@ export async function promptOutlookClientId(streams: ClientIdPromptStreams): Pro
       );
     }
   } finally {
+    process.removeListener('SIGINT', onCancel);
+    rl.removeListener('SIGINT', onCancel);
+    rl.removeListener('close', onCancel);
     rl.close();
   }
 }
@@ -74,9 +96,30 @@ export function extractAuthErrorText(err: unknown): string {
   return parts.join(' ');
 }
 
-/** 打码授权码与令牌值：既覆盖 URL 查询串 / 片段里的形式（?code=、&access_token=、#id_token=），也覆盖不带前缀的裸 `code=...`。 */
+/**
+ * 打码授权码与令牌值：覆盖 URL 查询串 / 片段（?code=、&access_token=、#id_token=）、
+ * 裸 key=、JSON "key":"…"（单双引号）、冒号 key: … 与 URL 编码 key%3D…；
+ * 键名限定为 code / access_token / refresh_token / id_token，且前一字符不能是字母、数字或下划线
+ * （因此 error_code / errorCode / status_code 这类错误码不受影响）。
+ */
 export function redactOAuthErrorParams(message: string): string {
-  return message.replace(/(^|[?&#;\s"'(])(code|access_token|refresh_token|id_token)=([^&#;\s"')]+)/gi, '$1$2=[REDACTED]');
+  const key = '(code|access_token|refresh_token|id_token)';
+  // 键名前不能是字母 / 数字 / 下划线（避开 error_code / errorCode / status_code），
+  // 但 URL 编码的查询分隔符 %26 后允许出现键名。
+  const boundary = '(?:(?<![A-Za-z0-9_])|(?<=%26))';
+  const encodedValue = "(?:(?!%26)[^&#\\s\"',;)}])+";
+  const colonValue = "[^\\s\"',;)}]+";
+  let out = message;
+  // JSON / 带引号的键值：{"code":"secret"} 或 {'code': 'secret'}
+  out = out.replace(
+    new RegExp(`${boundary}(["'])${key}\\1(\\s*:\\s*)(["'])([^"'\\\\]*)\\4`, 'gi'),
+    '$1$2$1$3$4[REDACTED]$4',
+  );
+  // URL 查询串 / 裸 key= / URL 编码 key%3D
+  out = out.replace(new RegExp(`${boundary}${key}(=|%3[dD])${encodedValue}`, 'gi'), '$1$2[REDACTED]');
+  // 冒号形式：code: secret
+  out = out.replace(new RegExp(`${boundary}${key}(\\s*:\\s*)${colonValue}`, 'gi'), '$1$2[REDACTED]');
+  return out;
 }
 
 /**

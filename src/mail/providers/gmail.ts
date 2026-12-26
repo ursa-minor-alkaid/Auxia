@@ -156,12 +156,22 @@ export class HttpGmailApi implements GmailApi {
         startHistoryId,
         // 只拉收件箱新增：其它标签 / 垃圾箱 / 已删除的变化不进入归档。
         labelId: 'INBOX',
-        historyTypes: 'messageAdded',
         maxResults: '500',
       });
+      // 同时拉 messageAdded 与 labelAdded：从垃圾箱 / 归档等位置移回收件箱只产生 labelAdded。
+      params.append('historyTypes', 'messageAdded');
+      params.append('historyTypes', 'labelAdded');
       if (pageToken) params.set('pageToken', pageToken);
       const data = await this.requestJson<{
-        history?: Array<{ id?: unknown; messagesAdded?: Array<{ message?: { id?: unknown } }> }>;
+        history?: Array<{
+          id?: unknown;
+          messagesAdded?: Array<{ message?: { id?: unknown } }>;
+          labelsAdded?: Array<{
+            message?: { id?: unknown; labelIds?: unknown };
+            messageId?: unknown;
+            labelIds?: unknown;
+          }>;
+        }>;
         nextPageToken?: unknown;
       }>(`${GMAIL_API_BASE}/history?${params.toString()}`);
       if (Array.isArray(data.history)) {
@@ -180,13 +190,30 @@ export class HttpGmailApi implements GmailApi {
               if (typeof id === 'string' && id !== '') messageIds.push(id);
             }
           }
+          if (Array.isArray(item.labelsAdded)) {
+            for (const added of item.labelsAdded) {
+              const labels = Array.isArray(added?.labelIds)
+                ? added.labelIds
+                : Array.isArray(added?.message?.labelIds)
+                  ? added.message.labelIds
+                  : [];
+              if (!labels.includes('INBOX')) continue;
+              const id =
+                typeof added?.messageId === 'string'
+                  ? added.messageId
+                  : typeof added?.message?.id === 'string'
+                    ? added.message.id
+                    : undefined;
+              if (id !== undefined && id !== '') messageIds.push(id);
+            }
+          }
         }
       }
       const next = stringField(data.nextPageToken);
       if (!next) break;
       pageToken = next;
     }
-    return { messageIds, lastHistoryId: lastHistoryText };
+    return { messageIds: dedupeStrings(messageIds), lastHistoryId: lastHistoryText };
   }
 
   async listMessageIds(): Promise<string[]> {
@@ -226,6 +253,17 @@ export function isGmailHistoryExpired(err: unknown): boolean {
   return err instanceof ProviderHttpError && err.status === 404;
 }
 
+
+function maxHistoryId(base: string, candidate: string | null | undefined): string {
+  if (candidate === null || candidate === undefined || candidate === '') return base;
+  if (base === '') return candidate;
+  try {
+    return BigInt(candidate) > BigInt(base) ? candidate : base;
+  } catch {
+    return base;
+  }
+}
+
 /** 纯逻辑 provider：可注入 fake GmailApi 做游标失效回退测试。 */
 export function createGmailProvider(api: GmailApi): MailProvider {
   return {
@@ -241,7 +279,13 @@ export function createGmailProvider(api: GmailApi): MailProvider {
         try {
           const history = await api.listHistory(prevHistory);
           ids = dedupeStrings(history.messageIds);
-          newHistoryId = history.lastHistoryId ?? prevHistory;
+          if (ids.length === 0) {
+            // 空增量里游标可能停在原值：用 profile 的最新 historyId 推进，但绝不倒退。
+            const profile = await api.getProfile();
+            newHistoryId = maxHistoryId(prevHistory, profile.historyId);
+          } else {
+            newHistoryId = maxHistoryId(prevHistory, history.lastHistoryId ?? prevHistory);
+          }
         } catch (err) {
           if (!isGmailHistoryExpired(err)) throw err;
           mode = 'full';
@@ -251,7 +295,7 @@ export function createGmailProvider(api: GmailApi): MailProvider {
 
       if (mode === 'full') {
         const profile = await api.getProfile();
-        newHistoryId = profile.historyId;
+        newHistoryId = maxHistoryId(prevHistory, profile.historyId);
         ids = dedupeStrings(await api.listMessageIds());
       }
 

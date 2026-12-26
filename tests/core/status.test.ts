@@ -153,7 +153,7 @@ describe('status 工具', () => {
     expect(summary.pendingIssues.join('\n')).toContain('超过上限');
   });
 
-  it('IMAP 纯文本授权码文件非空视为正常，空文件视为异常', async () => {
+  it('IMAP 授权码：JSON authCode 为空视为 invalid，非空或纯文本视为 ok，空文件视为 invalid', async () => {
     const env = makeTestEnv();
     cleanups.push(env.cleanup);
     const tokensDir = join(env.home, 'tokens');
@@ -162,11 +162,17 @@ describe('status 工具', () => {
     writeFileSync(plain, 'plain-auth-code-sentinel-value\n', 'utf8');
     const empty = join(tokensDir, 'imap-empty.auth');
     writeFileSync(empty, '  \n', 'utf8');
+    const jsonEmpty = join(tokensDir, 'imap-json-empty.json');
+    writeFileSync(jsonEmpty, JSON.stringify({ authCode: '' }), 'utf8');
+    const jsonOk = join(tokensDir, 'imap-json-ok.json');
+    writeFileSync(jsonOk, JSON.stringify({ authCode: 'json-auth-code-secret-sentinel' }), 'utf8');
     writeJson(env.configPath, {
       inboxProjectRoot: env.inbox,
       accounts: [
         { id: 'imap-plain', provider: 'imap', secretRef: { type: 'file', path: plain } },
         { id: 'imap-empty', provider: 'imap', secretRef: { type: 'file', path: empty } },
+        { id: 'imap-json-empty', provider: 'imap', secretRef: { type: 'file', path: jsonEmpty } },
+        { id: 'imap-json-ok', provider: 'imap', secretRef: { type: 'file', path: jsonOk } },
         { id: 'oauth-empty', provider: 'gmail', secretRef: { type: 'file', path: empty } },
       ],
       wechat: { sourceDirs: [], layout: '3x' },
@@ -176,8 +182,11 @@ describe('status 工具', () => {
     const byId = new Map(summary.accounts.map((account) => [account.id, account]));
     expect(byId.get('imap-plain')?.tokenHealth).toBe('ok');
     expect(byId.get('imap-empty')?.tokenHealth).toBe('invalid');
+    expect(byId.get('imap-json-empty')?.tokenHealth).toBe('invalid');
+    expect(byId.get('imap-json-ok')?.tokenHealth).toBe('ok');
     expect(byId.get('oauth-empty')?.tokenHealth).toBe('invalid');
     expect(text).not.toContain('plain-auth-code-sentinel-value');
+    expect(text).not.toContain('json-auth-code-secret-sentinel');
   });
 
   it('未配置时给出中文提示而非崩溃', async () => {

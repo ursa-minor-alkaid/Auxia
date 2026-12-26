@@ -6,11 +6,28 @@ import { archiveRawMessage, UNTRUSTED_NOTICE } from './archive.js';
 import { MailToolError, ProviderHttpError, RefreshFailedError } from './errors.js';
 import { MailIndex } from './index-db.js';
 import { createProvider } from './providers/index.js';
+import { isLegacyFullMailboxDeltaLink } from './providers/outlook.js';
 import { clearRefreshFailed, markRefreshFailed, resolveTokenPath } from './secret.js';
 import type { AccountSyncSummary, IngestResult, RawMailRef, SyncRunSummary } from './types.js';
 
 function sanitizeAccountId(value: unknown): string {
   return typeof value === 'string' ? value.trim().slice(0, 100) : '';
+}
+
+/** 旧的全邮箱 deltaLink 游标已失效：失败时不能把它原样留在库里，否则下轮仍按旧游标重试。 */
+function keepCursorForFailure(
+  provider: MailAccountConfig['provider'] | undefined,
+  cursor: Record<string, unknown> | null,
+): Record<string, unknown> | null {
+  if (
+    cursor &&
+    provider === 'outlook' &&
+    typeof cursor.deltaLink === 'string' &&
+    isLegacyFullMailboxDeltaLink(cursor.deltaLink)
+  ) {
+    return null;
+  }
+  return cursor;
 }
 
 export async function syncMail(ctx: ToolCtx, accountIdRaw?: unknown): Promise<SyncRunSummary> {
@@ -81,7 +98,13 @@ export async function syncMail(ctx: ToolCtx, accountIdRaw?: unknown): Promise<Sy
 
         if (result.failed > 0) {
           summary.error = `部分邮件归档失败（${result.failed} 封），游标未推进，可重跑 mail_sync 补漏`;
-          index.setCursor(account.id, account.provider, cursor, startedAt, 'partial');
+          index.setCursor(
+            account.id,
+            account.provider,
+            keepCursorForFailure(account.provider, cursor),
+            startedAt,
+            'partial',
+          );
           ctx.audit.record({
             action: 'mail_sync',
             target: account.id,
@@ -115,7 +138,7 @@ export async function syncMail(ctx: ToolCtx, accountIdRaw?: unknown): Promise<Sy
         index.setCursor(
           account.id,
           account.provider,
-          keepCursor,
+          keepCursorForFailure(account.provider, keepCursor),
           startedAt,
           isRefresh ? 'refresh_failed' : 'failed',
         );

@@ -4,6 +4,7 @@ import { dirname, join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { HttpGmailApi } from '../../src/mail/providers/gmail.js';
 import {
+  HttpOutlookApi,
   createOutlookProvider,
   isLegacyFullMailboxDeltaLink,
   OUTLOOK_INBOX_DELTA_URL,
@@ -83,13 +84,37 @@ describe('邮箱同步仅收件箱', () => {
       if (url.pathname.endsWith('/messages')) {
         return { ok: true, status: 200, json: async () => ({ messages: [{ id: 'g1' }] }) };
       }
-      return { ok: true, status: 200, json: async () => ({ history: [] }) };
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          history: [
+            {
+              id: '101',
+              messagesAdded: [{ message: { id: 'g2' } }],
+              labelsAdded: [
+                { message: { id: 'g3', labelIds: ['INBOX'] }, labelIds: ['INBOX'] },
+                { message: { id: 'g4', labelIds: ['SENT'] }, labelIds: ['SENT'] },
+              ],
+            },
+            {
+              id: '102',
+              labelsAdded: [
+                { messageId: 'g5', labelIds: ['INBOX'] },
+                { messageId: 'g2', labelIds: ['INBOX'] },
+              ],
+            },
+          ],
+        }),
+      };
     });
 
     const api = new HttpGmailApi(env.ctx, env.ctx.config.accounts[0]!);
     const ids = await api.listMessageIds();
     expect(ids).toEqual(['g1']);
-    await api.listHistory('100');
+    const history = await api.listHistory('100');
+    expect(history.messageIds).toEqual(['g2', 'g3', 'g5']);
+    expect(history.lastHistoryId).toBe('102');
 
     expect(urls).toHaveLength(2);
     const listUrl = urls.find((url) => url.pathname.endsWith('/messages'))!;
@@ -98,8 +123,45 @@ describe('邮箱同步仅收件箱', () => {
 
     const historyUrl = urls.find((url) => url.pathname.endsWith('/history'))!;
     expect(historyUrl.searchParams.get('labelId')).toBe('INBOX');
-    expect(historyUrl.searchParams.get('historyTypes')).toBe('messageAdded');
+    expect(historyUrl.searchParams.getAll('historyTypes')).toEqual(['messageAdded', 'labelAdded']);
     expect(historyUrl.searchParams.has('includeSpamTrash')).toBe(false);
+  });
+
+  it('Outlook delta 忽略 @removed 条目', async () => {
+    const env = makeMailTestEnv((testEnv) => [
+      {
+        id: 'outlook-removed',
+        provider: 'outlook',
+        address: 'me@outlook.com',
+        secretRef: { type: 'file', path: join(testEnv.home, 'tokens', 'outlook-removed.json') },
+        oauth: { clientId: 'dummy-client-id' },
+      },
+    ]);
+    envs.push(env);
+    const tokenPath = join(env.env.home, 'tokens', 'outlook-removed.json');
+    mkdirSync(dirname(tokenPath), { recursive: true });
+    writeFileSync(tokenPath, '{}', 'utf8');
+    const api = new HttpOutlookApi(env.ctx, env.ctx.config.accounts[0]!);
+    (api as unknown as { pca: unknown }).pca = {
+      getAllAccounts: async () => [{ homeAccountId: 'home' }],
+      acquireTokenSilent: async () => ({ accessToken: 'fake-access-token' }),
+    };
+    vi.stubGlobal('fetch', async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        value: [
+          { id: 'keep-1' },
+          { id: 'removed-2', '@removed': { reason: 'deleted' } },
+          { id: 'keep-3' },
+        ],
+        '@odata.deltaLink':
+          'https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages/delta?$deltatoken=next',
+      }),
+    }));
+    const page = await api.getDelta({});
+    expect(page.messageIds).toEqual(['keep-1', 'keep-3']);
+    expect(page.deltaLink).toContain('deltatoken=next');
   });
 
   it('Outlook 初始 delta 地址限定在收件箱文件夹', () => {
