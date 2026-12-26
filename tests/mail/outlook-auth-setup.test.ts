@@ -415,7 +415,7 @@ describe('Outlook 授权引导与错误提示', () => {
   });
 
   it('注册步骤与 README 共用同一份文案', () => {
-    const readme = readFileSync(join(process.cwd(), 'README.md'), 'utf8');
+    const readme = readFileSync(join(process.cwd(), 'docs/README.zh-CN.md'), 'utf8');
     expect(OUTLOOK_REGISTRATION_STEPS).toHaveLength(6);
     for (const step of OUTLOOK_REGISTRATION_STEPS) {
       expect(readme).toContain(step);

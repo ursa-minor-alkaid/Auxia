@@ -1,8 +1,12 @@
 // README 的 JSON 配置示例与配置校验、学校 / 公司账号说明的一致性检查。
+// 配置示例与「学校 / 公司账号」说明都在 README 的完整中文版里。
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { validateConfig } from '../../src/core/config.js';
+
+/** README 的完整中文版。 */
+const README_ZH_CN = 'docs/README.zh-CN.md';
 
 /** 提取 README 里的全部 ```json 代码块（每块都应是完整 config.json 示例）。 */
 function extractJsonBlocks(markdown: string): string[] {
@@ -14,7 +18,7 @@ function extractJsonBlocks(markdown: string): string[] {
 }
 
 describe('README 配置示例与说明的一致性', () => {
-  const readme = readFileSync(join(process.cwd(), 'README.md'), 'utf8');
+  const readme = readFileSync(join(process.cwd(), README_ZH_CN), 'utf8');
 
   it('每个 JSON 配置示例都是合法 JSON 且能通过配置校验', () => {
     const blocks = extractJsonBlocks(readme);
