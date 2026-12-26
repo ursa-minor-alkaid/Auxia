@@ -31,6 +31,9 @@ manifest.csv
 memory/INDEX.md
 memory/topics/
 
+# 本地工具目录（计划模式生成的方案文件等，不入库）
+.zcode/
+
 # 临时文件
 *.tmp
 *.log

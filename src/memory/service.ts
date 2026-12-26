@@ -4,7 +4,6 @@
 // - 无人值守上下文 memory_commit 由 ctx.guard.denyIfUnattended 本地拒绝并写审计；
 // - 常驻索引超限时先暂停写入并提示人工整理，不静默丢弃；
 // - 项目记忆层可按子项目目录名隔离（memoryProjectRoot 可选配置）。
-// - 项目记忆层可按子项目目录名隔离（memoryProjectRoot 可选配置）。
 import { randomBytes } from 'node:crypto';
 import {
   chmodSync,
