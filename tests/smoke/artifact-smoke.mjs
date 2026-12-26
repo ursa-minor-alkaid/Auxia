@@ -141,18 +141,40 @@ async function main() {
 
   const list = await request('tools/list', {});
   const names = (list.tools ?? []).map((tool) => tool.name);
-  // 工具清单 = status + 归档三件套已注册的工具；不允许清单外工具，也不允许重名。
-  const allowedToolName =
-    /^(?:status|mail_(?:sync|list|search|delete|export)|wechat_(?:archive|list|delete|export|note)|memory_(?:index|propose|commit|read|search))$/;
+  // 工具清单 = status + 归档三件套已注册的工具，必须与 expectedToolNames 完全一致：
+  // 不允许清单外工具，也不允许重名；缺少清单内工具同样失败（对着旧产物跑不会误判通过）。
+  const expectedToolNames = [
+    'status',
+    'mail_sync',
+    'mail_list',
+    'mail_search',
+    'mail_delete',
+    'mail_export',
+    'wechat_archive',
+    'wechat_list',
+    'wechat_delete',
+    'wechat_export',
+    'wechat_note',
+    'memory_index',
+    'memory_propose',
+    'memory_commit',
+    'memory_read',
+    'memory_search',
+    'memory_compact',
+  ];
   if (!names.includes('status')) {
     throw new Error(`tools/list 应包含 status，实际：${JSON.stringify(names)}`);
   }
   if (new Set(names).size !== names.length) {
     throw new Error(`tools/list 出现重名工具：${JSON.stringify(names)}`);
   }
-  const unexpected = names.filter((name) => !allowedToolName.test(name));
+  const unexpected = names.filter((name) => !expectedToolNames.includes(name));
   if (unexpected.length > 0) {
     throw new Error(`tools/list 出现清单外工具：${JSON.stringify(unexpected)}`);
+  }
+  const missing = expectedToolNames.filter((name) => !names.includes(name));
+  if (missing.length > 0) {
+    throw new Error(`tools/list 缺少已注册工具：${JSON.stringify(missing)}`);
   }
 
   const call = await request('tools/call', { name: 'status', arguments: {} });
