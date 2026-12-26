@@ -60,6 +60,10 @@ export interface ArchiveReport {
   skipped: number;
   duplicates: number;
   excluded: number;
+  /** 扩展名不在白名单内而跳过的文件数。 */
+  excludedByExtension: number;
+  /** 修改时间早于回溯窗口而跳过的文件数。 */
+  excludedByAge: number;
   pendingRetry: {
     count: number;
     reasons: { locked: number; unstable: number };

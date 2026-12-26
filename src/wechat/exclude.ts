@@ -72,6 +72,23 @@ export function checkExcludedFile(fileName: string): ExcludeDecision {
   return checkExcluded([fileName]);
 }
 
+/** 归一化允许的扩展名白名单：统一小写、确保以点开头。 */
+export function normalizeAllowedExtensions(extensions: readonly string[]): Set<string> {
+  const set = new Set<string>();
+  for (const raw of extensions) {
+    const trimmed = raw.trim().toLowerCase();
+    if (trimmed === '') continue;
+    set.add(trimmed.startsWith('.') ? trimmed : `.${trimmed}`);
+  }
+  return set;
+}
+
+/** 扩展名白名单判定（大小写不敏感）；无扩展名视为不符。 */
+export function isAllowedExtension(fileName: string, allowed: Set<string>): boolean {
+  const ext = extname(fileName).toLowerCase();
+  return ext !== '' && allowed.has(ext);
+}
+
 export function classifyKind(relSegments: string[], fileName: string): WechatKind {
   if (relSegments.slice(0, -1).some((seg) => seg.toLowerCase() === 'video')) return 'video';
   if (VIDEO_EXTS.has(extname(fileName).toLowerCase())) return 'video';

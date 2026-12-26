@@ -12,13 +12,16 @@ import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { chmod, lstat, mkdir, open, readdir, stat, unlink, utimes } from 'node:fs/promises';
 import { dirname, extname, join, resolve } from 'node:path';
+import { DEFAULT_ALLOWED_EXTENSIONS, DEFAULT_BACKUP_LOOKBACK_DAYS } from '../core/config.js';
 import type { ToolCtx } from '../tools/types.js';
 import {
   checkExcluded,
   classifyKind,
+  isAllowedExtension,
   isExcludedDirectory,
   monthFromDate,
   monthFromSegments,
+  normalizeAllowedExtensions,
 } from './exclude.js';
 import {
   listRawManifestLocations,
@@ -48,6 +51,26 @@ export interface ArchiveHooks {
   /** 共享读打开源文件；测试可注入以确定性模拟独占占用（EPERM/EACCES/EBUSY）。 */
   openRead?: (filePath: string) => Promise<ReadHandle>;
   stabilityDelayMs?: number;
+}
+
+export interface ArchiveOptions {
+  /** 回溯天数覆盖（0 表示不限）；缺省取 config.wechat.backupPolicy.lookbackDays，再缺省 105。 */
+  lookbackDays?: number;
+  /** 当前时间（测试注入用）；缺省取系统时间。 */
+  now?: Date | number;
+}
+
+interface WalkPolicy {
+  allowedExtensions: Set<string>;
+  /** 修改时间下界（epoch 毫秒）；null 表示不限。 */
+  minMtimeMs: number | null;
+}
+
+interface WalkStats {
+  excluded: number;
+  excludedByExtension: number;
+  excludedByAge: number;
+  failed: ArchiveReport['failed'];
 }
 
 function defaultOpenRead(filePath: string): Promise<ReadHandle> {
@@ -134,7 +157,8 @@ async function walkDirectory(
   dir: string,
   relSegments: string[],
   emit: (candidate: SourceCandidate) => void,
-  stats: { excluded: number; failed: ArchiveReport['failed'] },
+  stats: WalkStats,
+  policy: WalkPolicy,
 ): Promise<void> {
   let entries: import('node:fs').Dirent[];
   try {
@@ -157,13 +181,18 @@ async function walkDirectory(
         stats.excluded += 1;
         continue;
       }
-      await walkDirectory(nextAbs, nextRel, emit, stats);
+      await walkDirectory(nextAbs, nextRel, emit, stats, policy);
       continue;
     }
     if (!entry.isFile()) continue;
     const decision = checkExcluded(nextRel);
     if (decision.excluded) {
       stats.excluded += 1;
+      continue;
+    }
+    // 扩展名白名单在 lstat 之前判定，不符的文件不触碰属性、不参与后续复制。
+    if (!isAllowedExtension(entry.name, policy.allowedExtensions)) {
+      stats.excludedByExtension += 1;
       continue;
     }
     let info: import('node:fs').Stats;
@@ -177,6 +206,11 @@ async function walkDirectory(
       continue;
     }
     if (!info.isFile()) continue;
+    // 回溯窗口按修改时间判定，早于窗口的文件在复制前跳过。
+    if (policy.minMtimeMs !== null && Math.floor(info.mtimeMs) < policy.minMtimeMs) {
+      stats.excludedByAge += 1;
+      continue;
+    }
     emit({
       sourcePath: resolve(nextAbs),
       relSegments: nextRel,
@@ -297,6 +331,8 @@ function createEmptyReport(layout: string): ArchiveReport & { layout: string } {
     skipped: 0,
     duplicates: 0,
     excluded: 0,
+    excludedByExtension: 0,
+    excludedByAge: 0,
     pendingRetry: { count: 0, reasons: { locked: 0, unstable: 0 }, samples: [] },
     failed: { count: 0, samples: [] },
     manifestsWritten: [],
@@ -317,8 +353,24 @@ interface ArchiveResult extends ArchiveReport {
 export async function archiveWechat(
   ctx: ToolCtx,
   hooks: ArchiveHooks = {},
+  options: ArchiveOptions = {},
 ): Promise<ArchiveResult> {
   const layout = ctx.config.wechat.layout;
+  const policyConfig = ctx.config.wechat.backupPolicy;
+  const lookbackDays =
+    options.lookbackDays ?? policyConfig?.lookbackDays ?? DEFAULT_BACKUP_LOOKBACK_DAYS;
+  const allowedExtensionList =
+    policyConfig?.allowedExtensions && policyConfig.allowedExtensions.length > 0
+      ? policyConfig.allowedExtensions
+      : DEFAULT_ALLOWED_EXTENSIONS;
+  const allowedExtensions = normalizeAllowedExtensions(allowedExtensionList);
+  const nowRaw = options.now ?? Date.now();
+  const nowMs = nowRaw instanceof Date ? nowRaw.getTime() : Number(nowRaw);
+  const effectiveNowMs = Number.isFinite(nowMs) ? nowMs : Date.now();
+  const walkPolicy: WalkPolicy = {
+    allowedExtensions,
+    minMtimeMs: lookbackDays === 0 ? null : effectiveNowMs - lookbackDays * 24 * 60 * 60 * 1000,
+  };
   const report = createEmptyReport(layout);
   const paths = wechatPaths(ctx);
   const sourceDirs = resolveSourceDirs(ctx);
@@ -471,7 +523,12 @@ export async function archiveWechat(
   // 2. 枚举源目录候选文件（跳过排除项与符号链接）。
   const candidates: SourceCandidate[] = [];
   const seenSource = new Set<string>();
-  const walkStats = { excluded: 0, failed: result.failed };
+  const walkStats: WalkStats = {
+    excluded: 0,
+    excludedByExtension: 0,
+    excludedByAge: 0,
+    failed: result.failed,
+  };
   for (const sourceDir of sourceDirs) {
     if (!existsSync(sourceDir)) {
       result.messages.push(`微信源目录不存在，已跳过：${sourceDir}`);
@@ -487,9 +544,12 @@ export async function archiveWechat(
         candidates.push(candidate);
       },
       walkStats,
+      walkPolicy,
     );
   }
   result.excluded = walkStats.excluded;
+  result.excludedByExtension = walkStats.excludedByExtension;
+  result.excludedByAge = walkStats.excludedByAge;
 
   // 3. 预筛：manifest 中 size + mtime 未变且归档文件仍存在 → 跳过（不重算 sha1）。
   const toCheck: SourceCandidate[] = [];

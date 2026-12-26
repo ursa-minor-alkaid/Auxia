@@ -33,8 +33,9 @@ const FILTER_PROPERTIES = {
 
 const ARCHIVE_DESCRIPTION = [
   '只读复制 PC 微信已下载文件到原样层 wechat/raw/{3x|4x}/YYYY-MM/{file|video}/，并按月写入 manifest.csv（必需列：原路径 / size / mtime / sha1 / 归档相对路径；附加列：类型 / 文件名 / 状态 / 更新时间）。',
+  '备份范围：只备份最近 105 天内（按文件修改时间）的文档与图片，默认 105 天、0 为不限，视频、安装包、压缩包等不再备份，已归档的文件不会被自动删除。文档类型：.doc / .docx / .xls / .xlsx / .ppt / .pptx / .pdf / .md / .txt；图片：常见图片格式（.jpg / .jpeg / .png / .gif / .bmp / .webp / .tif / .tiff / .heic）；大小写不敏感，可由 config.wechat.backupPolicy 覆盖，或用 lookbackDays 参数覆盖天数。',
   '规则：共享读方式打开源文件 + 流式分块复制；复制前两次采样确认大小稳定，大小仍在变化的文件跳过；文件被独占占用（PermissionError 等价）时跳过并记为待重试，下轮再试，不崩溃；副本清只读位并保留 mtime。',
-  '排除：*_thumb.jpg、cache 下的哈希 blob、.tmp、db_storage、数据库文件（.db / .db-wal / .db-shm 等）与大小仍在变化的文件。',
+  '排除：*_thumb.jpg、cache 下的哈希 blob、.tmp、db_storage、数据库文件（.db / .db-wal / .db-shm 等）、扩展名不在白名单（计入 excludedByExtension）、修改时间超出回溯窗口（计入 excludedByAge）与大小仍在变化的文件；均发生在复制前。',
   '去重：manifest 先按 size + mtime 筛选，仅对新增 / 变化的文件计算 sha1；跨路径同内容按 sha1 去重（只保留一份副本）。分类按年月 + 类型，不推断文件属于哪个聊天。',
   '返回值只给计数与短摘要（不返回文件内容或长清单）；源目录为空或不存在时返回明确提示而不是报错。',
   WECHAT_TOOL_BOUNDARY,
@@ -124,12 +125,26 @@ export const registerWechatTools = (ctx: ToolCtx): ToolDef[] => [
     description: ARCHIVE_DESCRIPTION,
     inputSchema: {
       type: 'object',
-      properties: {},
+      properties: {
+        lookbackDays: {
+          type: 'integer',
+          minimum: 0,
+          description: '可选：按文件修改时间只备份最近多少天内的文档与图片（0 表示不限；默认 105，覆盖配置值）',
+        },
+      },
       additionalProperties: false,
     },
     handler: async (args): Promise<ToolResult> => {
       try {
-        void argObject(args);
+        const input = argObject(args);
+        if (
+          input.lookbackDays !== undefined &&
+          (typeof input.lookbackDays !== 'number' ||
+            !Number.isInteger(input.lookbackDays) ||
+            input.lookbackDays < 0)
+        ) {
+          return errorResult(ctx, 'wechat_archive', 'lookbackDays 必须是大于等于 0 的整数（0 表示不限）');
+        }
         if (!ctx.paths.archive) {
           return errorResult(
             ctx,
@@ -138,7 +153,11 @@ export const registerWechatTools = (ctx: ToolCtx): ToolDef[] => [
           );
         }
         await ctx.paths.ensure();
-        const report = await archiveWechat(ctx);
+        const report = await archiveWechat(
+          ctx,
+          {},
+          typeof input.lookbackDays === 'number' ? { lookbackDays: input.lookbackDays } : {},
+        );
         auditSafe(
           ctx,
           'wechat_archive',
@@ -149,6 +168,8 @@ export const registerWechatTools = (ctx: ToolCtx): ToolDef[] => [
             skipped: report.skipped,
             duplicates: report.duplicates,
             excluded: report.excluded,
+            excludedByExtension: report.excludedByExtension,
+            excludedByAge: report.excludedByAge,
             pendingRetry: report.pendingRetry.count,
             failed: report.failed.count,
           }),
@@ -159,7 +180,7 @@ export const registerWechatTools = (ctx: ToolCtx): ToolDef[] => [
           ...rest,
           pendingRetryCount: report.pendingRetry.count,
           failedCount: report.failed.count,
-          summary: `微信归档完成：新增 ${report.added}，跳过 ${report.skipped}，重复内容 ${report.duplicates}，排除 ${report.excluded}，待重试 ${report.pendingRetry.count}，失败 ${report.failed.count}。`,
+          summary: `微信归档完成：新增 ${report.added}，跳过 ${report.skipped}，重复内容 ${report.duplicates}，排除 ${report.excluded}，扩展名不符 ${report.excludedByExtension}，超出时间窗口 ${report.excludedByAge}，待重试 ${report.pendingRetry.count}，失败 ${report.failed.count}。`,
           manifestsWritten: manifestsWritten.slice(0, 10),
           manifestsWrittenTruncated: manifestsWritten.length > 10,
           rule: WECHAT_READONLY_RULE,
