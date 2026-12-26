@@ -133,6 +133,7 @@ export async function syncMail(ctx: ToolCtx, arg?: unknown, req?: ToolReq): Prom
         added: 0,
         skipped: 0,
         preSkipped: 0,
+        skippedAttachments: 0,
         failed: 0,
         cursor_reset: false,
         window: effectiveWindow,
@@ -254,6 +255,7 @@ export async function syncMail(ctx: ToolCtx, arg?: unknown, req?: ToolReq): Prom
         summary.added = result.added;
         summary.skipped = skipped;
         summary.preSkipped = result.preSkipped;
+        summary.skippedAttachments = result.skippedAttachments ?? 0;
         summary.failed = result.failed;
         summary.cursor_reset = result.reset !== undefined;
         if (result.reset !== undefined) summary.reset_reason = result.reset;
@@ -298,7 +300,7 @@ export async function syncMail(ctx: ToolCtx, arg?: unknown, req?: ToolReq): Prom
             action: 'mail_sync',
             target: account.id,
             result: 'ok',
-            detail: `mode=${result.mode} added=${result.added} skipped=${skipped} preSkipped=${result.preSkipped} failed=0${
+            detail: `mode=${result.mode} added=${result.added} skipped=${skipped} preSkipped=${result.preSkipped} skippedAttachments=${summary.skippedAttachments} failed=0${
               result.reset ? ` reset=${result.reset}` : ''
             }`,
           });
@@ -342,6 +344,7 @@ export async function syncMail(ctx: ToolCtx, arg?: unknown, req?: ToolReq): Prom
   const added = outcomes.reduce((sum, item) => sum + item.added, 0);
   const skipped = outcomes.reduce((sum, item) => sum + item.skipped, 0);
   const preSkipped = outcomes.reduce((sum, item) => sum + item.preSkipped, 0);
+  const skippedAttachments = outcomes.reduce((sum, item) => sum + item.skippedAttachments, 0);
   const failed = outcomes.reduce((sum, item) => sum + item.failed, 0);
   const hasMore = outcomes.some((item) => item.completed === false && item.mode !== 'failed');
 
@@ -350,6 +353,7 @@ export async function syncMail(ctx: ToolCtx, arg?: unknown, req?: ToolReq): Prom
     added,
     skipped,
     preSkipped,
+    skippedAttachments,
     failed,
     hasMore,
     ...(hasMore ? { hint: PARTIAL_SYNC_HINT } : {}),

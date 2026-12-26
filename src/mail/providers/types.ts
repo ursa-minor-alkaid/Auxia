@@ -62,10 +62,11 @@ export interface SyncTally {
   skipped: number;
   failed: number;
   preSkipped: number;
+  skippedAttachments: number;
 }
 
 export function newTally(): SyncTally {
-  return { checked: 0, added: 0, skipped: 0, failed: 0, preSkipped: 0 };
+  return { checked: 0, added: 0, skipped: 0, failed: 0, preSkipped: 0, skippedAttachments: 0 };
 }
 
 /** 逐条拉取并与归档器计数；令牌续期失败立即向上抛出（不得静默跳过）。 */
@@ -86,6 +87,9 @@ export async function ingestOne(
   if (result.status === 'added') tally.added += 1;
   else if (result.status === 'skipped') tally.skipped += 1;
   else tally.failed += 1;
+  if (result.skippedAttachments !== undefined && result.skippedAttachments > 0) {
+    tally.skippedAttachments += result.skippedAttachments;
+  }
 }
 
 /** 服务器收到时间归一化为 ISO 8601；无效值返回 undefined（调用方按“没有”处理）。 */

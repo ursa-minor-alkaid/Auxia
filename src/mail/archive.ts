@@ -3,7 +3,7 @@
 import { createWriteStream, mkdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { Readable } from 'node:stream';
-import { finished, pipeline } from 'node:stream/promises';
+import { finished } from 'node:stream/promises';
 import { MailParser } from 'mailparser';
 import type { AttachmentStream, MessageText } from 'mailparser';
 import type { MailProvider } from '../core/config.js';
@@ -86,6 +86,78 @@ function cleanupFiles(bodyAbsPath: string, attDirAbs: string | null): void {
   }
 }
 
+interface LimitedWriteResult {
+  skipped: boolean;
+  bytesWritten: number;
+}
+
+/**
+ * 流式写出附件并在写入过程中计数：超过上限立即停止写入、删除已写的部分文件，
+ * 之后继续排空源流以免阻塞邮件解析；未配置上限（limitBytes=null）时完整落盘。
+ */
+async function writeAttachmentStream(
+  source: Readable,
+  targetPath: string,
+  limitBytes: number | null,
+): Promise<LimitedWriteResult> {
+  const sink = createWriteStream(targetPath, { mode: 0o600 });
+  let sinkError: Error | null = null;
+  sink.on('error', (err) => {
+    sinkError = sinkError ?? err;
+  });
+  let total = 0;
+  let skipped = false;
+  const closeSink = (): Promise<void> =>
+    new Promise((resolve) => {
+      if (sink.closed) {
+        resolve();
+        return;
+      }
+      sink.once('close', () => resolve());
+      sink.destroy();
+    });
+  try {
+    for await (const chunk of source) {
+      if (skipped) continue;
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk));
+      total += buf.length;
+      if (limitBytes !== null && total > limitBytes) {
+        skipped = true;
+        await closeSink();
+        try {
+          rmSync(targetPath, { force: true });
+        } catch {
+          // 忽略部分文件清理失败
+        }
+        continue;
+      }
+      if (sinkError) throw sinkError;
+      await new Promise<void>((resolve, reject) => {
+        sink.write(buf, (err) => {
+          if (err) reject(err);
+          else resolve();
+        });
+      });
+    }
+    if (skipped) return { skipped: true, bytesWritten: 0 };
+    if (sinkError) throw sinkError;
+    await new Promise<void>((resolve, reject) => {
+      sink.once('error', reject);
+      sink.end(() => resolve());
+    });
+    if (sinkError) throw sinkError;
+    return { skipped: false, bytesWritten: total };
+  } catch (err) {
+    await closeSink().catch(() => undefined);
+    try {
+      rmSync(targetPath, { force: true });
+    } catch {
+      // 忽略部分文件清理失败
+    }
+    throw err;
+  }
+}
+
 export async function archiveRawMessage(options: ArchiveRawOptions): Promise<IngestResult> {
   const { ctx, index, account, provider, providerId, raw, internalDate } = options;
   const archive = ctx.paths.archive;
@@ -108,6 +180,13 @@ export async function archiveRawMessage(options: ArchiveRawOptions): Promise<Ing
   let parsedHtml: string | false | undefined = undefined;
   let parsedText: string | false | undefined = undefined;
   let attachmentIndex = 0;
+  let skippedAttachments = 0;
+  const accountConfig = ctx.config.accounts.find((item) => item.id === account);
+  const maxAttachmentMB = accountConfig?.sync?.maxAttachmentMB;
+  const attachmentLimitBytes =
+    typeof maxAttachmentMB === 'number' && Number.isFinite(maxAttachmentMB) && maxAttachmentMB > 0
+      ? maxAttachmentMB * 1024 * 1024
+      : null;
 
   let parsedHeaders: Parameters<typeof parseHeaderInfo>[0] | null = null;
   let rawHeaderLines: ReadonlyArray<{ key: string; line: string }> | undefined;
@@ -163,8 +242,12 @@ export async function archiveRawMessage(options: ArchiveRawOptions): Promise<Ing
         const desired = safeAttachmentName(att.filename, currentIndex);
         mkdirSync(attDirAbs, { recursive: true });
         const target = uniqueAttachmentPath(attDirAbs, desired);
-        await pipeline(att.content, createWriteStream(target, { mode: 0o600 }));
-        mailMetrics.attachmentBytesWritten += typeof att.size === 'number' ? att.size : 0;
+        const written = await writeAttachmentStream(att.content, target, attachmentLimitBytes);
+        if (written.skipped) {
+          skippedAttachments += 1;
+          return;
+        }
+        mailMetrics.attachmentBytesWritten += written.bytesWritten;
         attachments.push(`${attDirRel}/${basename(target)}`);
       } catch (err) {
         failure = failure ?? (err instanceof Error ? err : new Error(String(err)));
@@ -227,15 +310,23 @@ export async function archiveRawMessage(options: ArchiveRawOptions): Promise<Ing
       status: 'failed',
       msgid: state.header?.msgid,
       error: ctx.guard.redact(failure.message),
+      skippedAttachments,
     };
   }
   const info = state.header;
   if (!info) {
     cleanupFiles(bodyAbs, attDirAbs);
-    return { status: 'failed', error: '邮件头解析失败' };
+    return { status: 'failed', error: '邮件头解析失败', skippedAttachments };
   }
   if (state.skip) {
-    return { status: 'skipped', msgid: info.msgid, relPath: state.existing?.relPath };
+    return { status: 'skipped', msgid: info.msgid, relPath: state.existing?.relPath, skippedAttachments: 0 };
+  }
+  if (attachments.length === 0 && attDirAbs !== null) {
+    try {
+      rmSync(attDirAbs, { recursive: true, force: true });
+    } catch {
+      // 忽略空附件目录清理失败
+    }
   }
 
   const bodyMd = renderBodyMarkdown(parsedHtml, parsedText) || '(无可读正文)';
@@ -258,7 +349,12 @@ export async function archiveRawMessage(options: ArchiveRawOptions): Promise<Ing
   } catch (err) {
     if (tmpPath !== '') rmSync(tmpPath, { force: true });
     cleanupFiles(bodyAbs, attDirAbs);
-    return { status: 'failed', msgid: info.msgid, error: ctx.guard.redact(err instanceof Error ? err.message : err) };
+    return {
+      status: 'failed',
+      msgid: info.msgid,
+      error: ctx.guard.redact(err instanceof Error ? err.message : err),
+      skippedAttachments,
+    };
   }
 
   const record: MailRecord = {
@@ -280,15 +376,20 @@ export async function archiveRawMessage(options: ArchiveRawOptions): Promise<Ing
     index.insertRecord(record, bodyMd);
   } catch (err) {
     cleanupFiles(bodyAbs, attDirAbs);
-    return { status: 'failed', msgid: info.msgid, error: ctx.guard.redact(err instanceof Error ? err.message : err) };
+    return {
+      status: 'failed',
+      msgid: info.msgid,
+      error: ctx.guard.redact(err instanceof Error ? err.message : err),
+      skippedAttachments,
+    };
   }
 
   ctx.audit.record({
     action: 'mail_archive',
     target: bodyRel,
     result: 'added',
-    detail: `account=${account} provider=${provider} attachments=${attachments.length}`,
+    detail: `account=${account} provider=${provider} attachments=${attachments.length} skippedAttachments=${skippedAttachments}`,
   });
 
-  return { status: 'added', msgid: info.msgid, relPath: bodyRel };
+  return { status: 'added', msgid: info.msgid, relPath: bodyRel, skippedAttachments };
 }

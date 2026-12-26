@@ -108,6 +108,8 @@ export interface IngestResult {
   msgid?: string;
   relPath?: string;
   error?: string;
+  /** 因超过账号 sync.maxAttachmentMB 而跳过的附件数（正文照常归档） */
+  skippedAttachments?: number;
 }
 
 export type IngestFn = (ref: RawMailRef) => Promise<IngestResult>;
@@ -140,6 +142,8 @@ export interface ProviderSyncResult {
   failed: number;
   /** 下载前按远端消息 ID 判重直接跳过的数量 */
   preSkipped: number;
+  /** 因超过账号 sync.maxAttachmentMB 而跳过的附件数 */
+  skippedAttachments?: number;
   /** 本轮是否完整跑完（false 表示预算用尽 / 被取消，进度已保存可续传） */
   complete?: boolean;
   /** 本次调用处理的邮件数（含下载前判重跳过） */
@@ -156,6 +160,8 @@ export interface AccountSyncSummary {
   skipped: number;
   /** 下载前按远端消息 ID 判重直接跳过的数量 */
   preSkipped: number;
+  /** 因超过账号 sync.maxAttachmentMB 而跳过的附件数 */
+  skippedAttachments: number;
   failed: number;
   cursor_reset: boolean;
   reset_reason?: string;
@@ -178,6 +184,7 @@ export interface SyncRunSummary {
   added: number;
   skipped: number;
   preSkipped: number;
+  skippedAttachments: number;
   failed: number;
   /** 是否还有未完成的同步（再次调用 mail_sync 继续） */
   hasMore: boolean;
