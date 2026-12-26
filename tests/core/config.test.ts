@@ -119,6 +119,53 @@ describe('config 加载与校验', () => {
     expect(loadConfig({ AA_CONFIG: configPath, AA_HOME: join(dir, 'home') }).error).toContain('secretRef');
   });
 
+  it('代理配置：支持顶层与账号级覆盖，拒绝非法协议与带凭据的代理', () => {
+    const dir = tempDir();
+    const configPath = join(dir, 'config.json');
+    const base = validConfig(join(dir, 'inbox'));
+
+    writeJson(configPath, {
+      ...base,
+      proxy: 'http://127.0.0.1:7890',
+      accounts: [
+        { id: 'gmail', provider: 'imap', proxy: 'socks5://127.0.0.1:1080' },
+        { id: 'outlook', provider: 'outlook' },
+      ],
+    });
+    const config = loadConfig({ AA_CONFIG: configPath, AA_HOME: join(dir, 'home') });
+    expect(config.configured).toBe(true);
+    expect(config.proxy).toBe('http://127.0.0.1:7890');
+    expect(config.accounts[0]).toMatchObject({ proxy: 'socks5://127.0.0.1:1080' });
+    expect(config.accounts[1]).not.toHaveProperty('proxy');
+
+    writeJson(configPath, { ...base, proxy: 'ftp://127.0.0.1:21' });
+    const badScheme = loadConfig({ AA_CONFIG: configPath, AA_HOME: join(dir, 'home') });
+    expect(badScheme.configured).toBe(false);
+    expect(badScheme.error).toContain('协议');
+    expect(badScheme.error).not.toContain('ftp://');
+
+    writeJson(configPath, { ...base, proxy: 'http://user:pass@127.0.0.1:7890' });
+    const withCreds = loadConfig({ AA_CONFIG: configPath, AA_HOME: join(dir, 'home') });
+    expect(withCreds.configured).toBe(false);
+    expect(withCreds.error).toContain('用户名或密码');
+    expect(withCreds.error).not.toContain('user');
+    expect(withCreds.error).not.toContain('pass');
+
+    writeJson(configPath, {
+      ...base,
+      accounts: [{ id: 'gmail', provider: 'imap', proxy: 'http://user:pass@127.0.0.1:7890' }],
+    });
+    const accountCreds = loadConfig({ AA_CONFIG: configPath, AA_HOME: join(dir, 'home') });
+    expect(accountCreds.configured).toBe(false);
+    expect(accountCreds.error).toContain('accounts[0].proxy');
+    expect(accountCreds.error).toContain('用户名或密码');
+
+    writeJson(configPath, { ...base, proxy: 'not a url' });
+    const badUrl = loadConfig({ AA_CONFIG: configPath, AA_HOME: join(dir, 'home') });
+    expect(badUrl.configured).toBe(false);
+    expect(badUrl.error).toContain('URL');
+  });
+
   it('非法 JSON 与非对象根节点都返回未配置', () => {
     const dir = tempDir();
     const configPath = join(dir, 'config.json');

@@ -56,6 +56,31 @@ describe('src/cli/auth.ts 授权 CLI', () => {
     expect(result.stderr).not.toContain(sentinel);
   });
 
+  it('Gmail 主机打印应用专用密码说明，不回显凭据', async () => {
+    const env = makeMailTestEnv(() => [
+      {
+        id: 'gmail-cli',
+        provider: 'imap',
+        address: 'someone@gmail.com',
+        secretRef: { type: 'env', name: 'AA_TEST_GMAIL_APP_PASSWORD' },
+        imap: { host: 'imap.gmail.com', port: 993, secure: true },
+      },
+    ]);
+    envs.push(env);
+    const sentinel = 'GMAIL_APP_PASSWORD_SENTINEL_1234567890';
+    const result = await runCli(['gmail-cli'], {
+      ...process.env,
+      AA_CONFIG: env.env.configPath,
+      AA_HOME: env.env.home,
+      AA_TEST_GMAIL_APP_PASSWORD: sentinel,
+    });
+    expect(result.code).toBe(0);
+    expect(result.stdout).toContain('应用专用密码');
+    expect(result.stdout).toContain('两步验证');
+    expect(result.stdout).not.toContain(sentinel);
+    expect(result.stderr).not.toContain(sentinel);
+  });
+
   it('缺少账号参数或账号不存在时非零退出并给出中文提示', async () => {
     const env = makeMailTestEnv([]);
     envs.push(env);

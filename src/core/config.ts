@@ -44,6 +44,8 @@ export interface AppConfig {
   /** 未配置或校验失败的中文说明（不含任何配置取值）。 */
   error?: string;
   inboxProjectRoot: string;
+  /** 可选本地代理 URL（http / https / socks / socks4 / socks4a / socks5），账号级 proxy 可覆盖。 */
+  proxy?: string;
   accounts: MailAccountConfig[];
   wechat: WechatConfig;
   memory: MemoryConfig;
@@ -106,6 +108,36 @@ function validateSecretRef(raw: unknown, where: string): SecretRef {
   return fail(`${where}.type 必须是 "file" 或 "env"`);
 }
 
+/** 代理 URL 支持的协议（与 imapflow / 本地代理 NetworkClient 实现一致）。 */
+const PROXY_PROTOCOLS = new Set(['http:', 'https:', 'socks:', 'socks4:', 'socks4a:', 'socks5:']);
+
+/**
+ * 校验代理 URL。只允许无认证的本地代理：明文用户名 / 密码不得进入配置与模型上下文，
+ * 错误信息只给字段位置与原因，不回显代理取值。
+ */
+function validateProxy(raw: unknown, where: string): string {
+  if (typeof raw !== 'string' || raw.trim() === '') {
+    fail(`${where} 必须是非空字符串（如 http://127.0.0.1:7890）`);
+  }
+  const value = raw.trim();
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    fail(`${where} 不是合法 URL（应形如 http://127.0.0.1:7890）`);
+  }
+  if (!PROXY_PROTOCOLS.has(url.protocol)) {
+    fail(`${where} 的协议不支持（仅支持 http / https / socks / socks4 / socks4a / socks5）`);
+  }
+  if (url.hostname === '') {
+    fail(`${where} 缺少代理主机名`);
+  }
+  if (url.username !== '' || url.password !== '') {
+    fail(`${where} 不允许包含用户名或密码（明文凭据不得写入配置，请使用无需认证的本地代理）`);
+  }
+  return value;
+}
+
 function validateAccount(raw: unknown, index: number, seenIds: Set<string>): MailAccountConfig {
   const where = `accounts[${index}]`;
   if (!isRecord(raw)) fail(`${where} 必须是对象`);
@@ -132,6 +164,9 @@ function validateAccount(raw: unknown, index: number, seenIds: Set<string>): Mai
   }
   if (raw.displayName !== undefined && typeof raw.displayName !== 'string') {
     fail(`${where}.displayName 必须是字符串`);
+  }
+  if (raw.proxy !== undefined) {
+    account.proxy = validateProxy(raw.proxy, `${where}.proxy`);
   }
   if (raw.imap !== undefined) {
     const imapRaw = raw.imap;
@@ -168,9 +203,17 @@ function validateStringArray(raw: unknown, where: string): string[] {
 
 export interface ValidatedConfig {
   inboxProjectRoot: string;
+  proxy?: string;
   accounts: MailAccountConfig[];
   wechat: WechatConfig;
   memory: MemoryConfig;
+}
+
+/** 生效代理：账号级 proxy 优先，否则用顶层 proxy；都未配置返回 undefined。 */
+export function resolveAccountProxy(account: MailAccountConfig, appProxy?: string): string | undefined {
+  const own = (account as Record<string, unknown>).proxy;
+  if (typeof own === 'string' && own.trim() !== '') return own.trim();
+  return typeof appProxy === 'string' && appProxy.trim() !== '' ? appProxy.trim() : undefined;
 }
 
 export function validateConfig(raw: unknown): ValidatedConfig {
@@ -188,6 +231,7 @@ export function validateConfig(raw: unknown): ValidatedConfig {
     fail('必填字段 "inboxProjectRoot" 缺失或不是非空字符串');
   }
   const inboxProjectRoot = inboxProjectRootRaw.trim();
+  const proxy = raw.proxy !== undefined ? validateProxy(raw.proxy, 'proxy') : undefined;
   const accountsRaw = raw.accounts;
   if (!Array.isArray(accountsRaw)) fail('必填字段 "accounts" 缺失或不是数组');
   const seenIds = new Set<string>();
@@ -219,6 +263,7 @@ export function validateConfig(raw: unknown): ValidatedConfig {
 
   return {
     inboxProjectRoot,
+    ...(proxy !== undefined ? { proxy } : {}),
     accounts,
     wechat: { sourceDirs, layout },
     memory,

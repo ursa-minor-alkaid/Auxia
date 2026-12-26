@@ -2,7 +2,7 @@
 
 为个人行政事务（多邮箱、微信文件、大量网站登录与在线表单）提供一套跑在现有 AI Agent 桌面软件里的助手能力：把邮件与微信文件归档到本地供后续按需查看，把常用密码安全地用于网站登录，并维护一套人和 AI 都能快速定位的记忆。
 
-**当前状态**：M0（骨架与接入）+ M1（归档三件套）**已编码完成**。`npm run typecheck`、`npm test`（87 项通过，1 项真实账号集成测试按设计跳过）、`npm run build`（Node SEA 单文件 `dist/admin-assistant.exe`）、`npm run test:artifact`（产物 stdio 冒烟）全部通过。M2（凭据与登录）与 M3（打磨）**未开始**。
+**当前状态**：M0（骨架与接入）+ M1（归档三件套）**已编码完成**。`npm run typecheck`、`npm test`（92 项通过，1 项真实账号集成测试按设计跳过）、`npm run build`（Node SEA 单文件 `dist/admin-assistant.exe`）、`npm run test:artifact`（产物 stdio 冒烟）全部通过。M2（凭据与登录）与 M3（打磨）**未开始**。
 
 > 真机验收仍有缺口：三邮箱需要真实账号与 OAuth 应用、微信需要真实数据目录、WorkBuddy 桌面端接入未验证。zcode 与 CodeBuddy IDE 已实测连通（CodeBuddy 需对 `command` 多转义一层，见 docs/host-config/）。详见下文「已知问题与未验证项」。
 
@@ -71,14 +71,42 @@ docs/host-config/         三家宿主接入配置示例与字段依据
 | `npm test` | vitest 全量 |
 | `npm run build` | 打包 `dist/admin-assistant.exe`（Node SEA，自包含） |
 | `npm run test:artifact` | 真实 spawn 产物的 stdio 冒烟 |
-| `npm run auth -- <accountId>` | 交互式授权（OAuth 走回环地址；IMAP 输出授权码指引），不回显任何凭据 |
+| `npm run auth -- <accountId>` | 交互式授权（OAuth 走回环地址；IMAP 按 `imap.host` 输出 QQ / Gmail / 通用授权指引），不回显任何凭据 |
 
 ### 配置
 
-`~/.admin-assistant/config.json`（或用 `AA_CONFIG` 指向别处）：`inboxProjectRoot`、`accounts[]`（`id` / `provider` / `secretRef` / `imap` / `oauth` / `rateLimit`）、`wechat.sourceDirs` + `wechat.layout`、`memory.maxLines` / `maxBytes` / `maxEntries`。
+`~/.admin-assistant/config.json`（或用 `AA_CONFIG` 指向别处）：`inboxProjectRoot`、可选顶层 `proxy`、`accounts[]`（`id` / `provider` / `secretRef` / `imap` / `oauth` / `rateLimit` / `proxy`）、`wechat.sourceDirs` + `wechat.layout`、`memory.maxLines` / `maxBytes` / `maxEntries`。
 
 - **凭据只写引用**：`secretRef: { "type": "file" | "env", ... }`。配置文件里出现 `password` / `token` / `授权码` 这类内联键会直接校验失败。
 - OAuth 账号的 token 落 `~/.admin-assistant/tokens/<id>.json`；续期失败会写 `refresh_failed` 标记，`status()` 显式告警。
+- **Gmail 推荐走「应用专用密码 + IMAP」**（不必建 Google Cloud 项目，配置和 QQ 授权码一样简单）：
+  1. 在 Google 账号中开启两步验证；
+  2. 打开 Google 账号页「安全性 → 应用专用密码」生成 16 位应用专用密码；
+  3. 去掉空格后写入 `secretRef` 指向的本地文件（建议权限仅本人可读）或环境变量，**不要写进 `config.json`，也不要发给模型**；
+  4. 配置示例如下（`wechat` 等其它字段按原约定补全）：
+
+  ```json
+  {
+    "inboxProjectRoot": "D:/项目/收件箱",
+    "proxy": "http://127.0.0.1:7890",
+    "accounts": [
+      {
+        "id": "gmail-main",
+        "provider": "imap",
+        "address": "someone@gmail.com",
+        "imap": { "host": "imap.gmail.com", "port": 993, "secure": true, "user": "someone@gmail.com" },
+        "secretRef": { "type": "file", "path": "~/.admin-assistant/tokens/gmail-app-password.txt" }
+      }
+    ],
+    "wechat": { "sourceDirs": [], "layout": "3x" }
+  }
+  ```
+
+- **本地代理**：顶层 `"proxy": "http://127.0.0.1:7890"` 可选，账号级同名字段可覆盖；仅支持 `http` / `https` / `socks` / `socks4` / `socks4a` / `socks5` 的无认证本地代理，带用户名或密码的代理地址会被配置校验拒绝（明文凭据不得写入配置）。
+  - 走代理的流量：`provider: "imap"` 账号的 IMAP 连接；Outlook 的 MSAL 登录与令牌请求。
+  - 不走代理：Microsoft Graph 数据请求（本机可直连，本轮不强制走代理）；Gmail OAuth / API 请求与 Graph 一样保持系统原有网络路径。
+  - 国内直连 `imap.gmail.com` 不通时，配置本地代理即可；同一代理配置也会让 Outlook 的 MSAL 登录经代理（`login.microsoftonline.com` 直连不通时同样受益）。
+- **企业 / 学校 Google 账号**：若管理员禁用了应用专用密码，可改用原有 OAuth provider（`provider: "gmail"`），该路径需要系统级代理。
 
 ### 落盘结构
 
@@ -94,7 +122,7 @@ docs/host-config/         三家宿主接入配置示例与字段依据
 
 ### 已知问题与未验证项
 
-- **三邮箱真机接入未验证**（本机无账号）：Gmail / Outlook / QQ 的授权、token 自动续期、限流与各服务商错误码均未实测；同步、游标回退、编码、检索等逻辑用假 provider 与 MIME 夹具覆盖。
+- **三邮箱真机接入未验证**（本机无账号）：Gmail / Outlook / QQ 的授权、token 自动续期、限流与各服务商错误码均未实测；同步、游标回退、编码、检索等逻辑用假 provider 与 MIME 夹具覆盖。Gmail「应用专用密码 + IMAP」与经本地代理的 MSAL 登录 / 令牌续期同样只验证了配置、连接选项与单元测试，未用真实账号与代理端到端跑通。
 - **微信真实目录形态未实测**（本机无微信数据目录）：用仿真目录验证了只读复制、排除、去重与待重试；未完成标记目前只排除 `.tmp`，若实测出现 `*.part` 等形态需补充。
 - **WorkBuddy 桌面端接入未验证**；其 stdio 配置只写官方 schema 确认的键。
 - **zcode 与 CodeBuddy IDE 已实测连通**：CodeBuddy 侧日志 `fetched 16 tools`、代理工具数 52→68，但 `command` 必须多转义一层反斜杠（IDE worker 会把 `command` 当 shell 字符串解析，单反斜杠被吃掉）；`scope=user blocked by strict MCP config` 日志是设计如此，不是被禁用。旧会话可能缓存不刷新，新开会话确认。WorkBuddy 桌面端仍未配置验证。

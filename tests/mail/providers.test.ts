@@ -1,14 +1,17 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
+import { resolveAccountProxy } from '../../src/core/config.js';
 import { AuthConfigError, CredentialError, MailToolError } from '../../src/mail/errors.js';
 import { normalizeFilter } from '../../src/mail/filter.js';
+import { createProxyNetworkClient } from '../../src/mail/proxy.js';
 import {
+  buildImapConnectOptions,
   isFrequencyLimitedError,
   withFrequencyRetry,
 } from '../../src/mail/providers/imap.js';
 import { clearProviderOverrides, createProvider } from '../../src/mail/providers/index.js';
-import { runAccountAuth } from '../../src/mail/oauth.js';
+import { imapAuthMessage, runAccountAuth } from '../../src/mail/oauth.js';
 import {
   clearRefreshFailed,
   markRefreshFailed,
@@ -104,6 +107,43 @@ describe('邮箱 provider 辅助与边界', () => {
     expect(
       readRateLimitConfig({ id: 'a', provider: 'imap', rateLimit: { minIntervalMs: 0, maxIntervalMs: 10, maxRetries: 1 } }),
     ).toEqual({ minIntervalMs: 0, maxIntervalMs: 10, maxRetries: 1 });
+  });
+
+  it('默认节流只对 imap.qq.com 生效，其它主机默认不等待，显式 rateLimit 仍执行', () => {
+    const qq = { id: 'qq', provider: 'imap' as const, imap: { host: 'imap.qq.com', port: 993, secure: true } };
+    const gmail = { id: 'gmail', provider: 'imap' as const, imap: { host: 'imap.gmail.com', port: 993, secure: true } };
+    expect(readRateLimitConfig(qq)).toEqual({ minIntervalMs: 60_000, maxIntervalMs: 300_000, maxRetries: 3 });
+    expect(readRateLimitConfig(gmail)).toEqual({ minIntervalMs: 0, maxIntervalMs: 0, maxRetries: 0 });
+    expect(readRateLimitConfig({ ...gmail, rateLimit: { minIntervalMs: 5, maxIntervalMs: 10, maxRetries: 2 } })).toEqual({
+      minIntervalMs: 5,
+      maxIntervalMs: 10,
+      maxRetries: 2,
+    });
+  });
+
+  it('IMAP 连接选项：配置代理时带 proxy，未配置时不带；账号级 proxy 覆盖顶层', () => {
+    const account = {
+      id: 'gmail',
+      provider: 'imap' as const,
+      imap: { host: 'imap.gmail.com', port: 993, secure: true },
+    };
+    expect(buildImapConnectOptions(account)).toEqual({ host: 'imap.gmail.com', port: 993, secure: true });
+    expect('proxy' in buildImapConnectOptions(account)).toBe(false);
+    expect(buildImapConnectOptions(account, 'http://127.0.0.1:7890')).toEqual({
+      host: 'imap.gmail.com',
+      port: 993,
+      secure: true,
+      proxy: 'http://127.0.0.1:7890',
+    });
+    expect(resolveAccountProxy(account, 'http://127.0.0.1:7890')).toBe('http://127.0.0.1:7890');
+    expect(resolveAccountProxy({ ...account, proxy: 'socks5://127.0.0.1:1080' }, 'http://127.0.0.1:7890')).toBe(
+      'socks5://127.0.0.1:1080',
+    );
+    expect(resolveAccountProxy(account)).toBeUndefined();
+    // 代理客户端可构造（http / socks），不支持的协议被拒绝
+    expect(typeof createProxyNetworkClient('http://127.0.0.1:7890').sendGetRequestAsync).toBe('function');
+    expect(typeof createProxyNetworkClient('socks5://127.0.0.1:1080').sendPostRequestAsync).toBe('function');
+    expect(() => createProxyNetworkClient('ftp://127.0.0.1:21')).toThrow();
   });
 
   it('凭据引用解析与 token 文件：缺失时只报固定消息，不泄露取值', () => {
@@ -222,6 +262,19 @@ describe('邮箱 provider 辅助与边界', () => {
       expect(result.message).toContain('授权码');
       expect(result.message).not.toContain('AA_TEST_CLI_AUTH_CODE');
     }
+    const gmailMessage = imapAuthMessage({
+      id: 'gmail-cli',
+      provider: 'imap',
+      imap: { host: 'imap.gmail.com', port: 993, secure: true },
+    });
+    expect(gmailMessage).toContain('应用专用密码');
+    expect(gmailMessage).toContain('两步验证');
+    const otherMessage = imapAuthMessage({
+      id: 'other-cli',
+      provider: 'imap',
+      imap: { host: 'imap.example.com', port: 993, secure: true },
+    });
+    expect(otherMessage).toContain('secretRef');
   });
 
   it('token 文件位于 tokens 目录且写入后权限结构可读（不含明文日志）', () => {

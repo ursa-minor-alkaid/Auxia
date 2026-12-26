@@ -4,6 +4,7 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import type { MailAccountConfig, SecretRef } from '../core/config.js';
+import { resolveAccountProxy } from '../core/config.js';
 import { expandHome } from '../core/paths.js';
 import type { ToolCtx } from '../tools/types.js';
 import { AuthConfigError, CredentialError } from './errors.js';
@@ -119,6 +120,8 @@ export interface OAuthSettings {
   clientSecret: string;
   redirectPort: number | undefined;
   authority: string;
+  /** 本地代理 URL（http / https / socks / socks4 / socks4a / socks5）；未配置时不走代理。 */
+  proxy?: string;
 }
 
 /**
@@ -154,6 +157,7 @@ export function resolveOAuthSettings(ctx: ToolCtx, account: MailAccountConfig): 
     clientSecret = tokenData.client_secret;
   }
 
+  const proxy = resolveAccountProxy(account, ctx.config.proxy);
   return {
     tokenPath,
     clientId: clientIdRaw,
@@ -163,8 +167,12 @@ export function resolveOAuthSettings(ctx: ToolCtx, account: MailAccountConfig): 
       typeof oauth.authority === 'string' && oauth.authority.trim() !== ''
         ? oauth.authority.trim()
         : 'https://login.microsoftonline.com/common',
+    ...(proxy !== undefined ? { proxy } : {}),
   };
 }
+
+/** 默认节流 / 退避只针对 QQ 主机（避坑清单 B19：550 限频）。 */
+const QQ_IMAP_HOST = 'imap.qq.com';
 
 export function readRateLimitConfig(account: MailAccountConfig): {
   minIntervalMs: number;
@@ -177,12 +185,17 @@ export function readRateLimitConfig(account: MailAccountConfig): {
     const value = cfg[key];
     return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : fallback;
   };
-  const minIntervalMs = num('minIntervalMs', 60_000);
-  const maxIntervalMs = Math.max(minIntervalMs, num('maxIntervalMs', 300_000));
+  const hostRaw = account.imap?.host;
+  const host = typeof hostRaw === 'string' && hostRaw.trim() !== '' ? hostRaw.trim().toLowerCase() : QQ_IMAP_HOST;
+  const isQq = host === QQ_IMAP_HOST;
+  const minIntervalMs = num('minIntervalMs', isQq ? 60_000 : 0);
+  const maxIntervalMs = Math.max(minIntervalMs, num('maxIntervalMs', isQq ? 300_000 : 0));
   const maxRetriesRaw = cfg.maxRetries;
   const maxRetries =
     typeof maxRetriesRaw === 'number' && Number.isInteger(maxRetriesRaw) && maxRetriesRaw >= 0
       ? maxRetriesRaw
-      : 3;
+      : isQq
+        ? 3
+        : 0;
   return { minIntervalMs, maxIntervalMs, maxRetries };
 }

@@ -8,6 +8,7 @@ import { PublicClientApplication, type AuthenticationResult, type ICachePlugin }
 import type { MailAccountConfig } from '../../core/config.js';
 import type { ToolCtx } from '../../tools/types.js';
 import { CredentialError, ProviderError, ProviderHttpError, RefreshFailedError } from '../errors.js';
+import { createProxyNetworkClient } from '../proxy.js';
 import {
   clearRefreshFailed,
   markRefreshFailed,
@@ -61,6 +62,9 @@ export function createMsalApp(settings: OAuthSettings): PublicClientApplication 
       authority: settings.authority,
     },
     cache: { cachePlugin },
+    ...(settings.proxy !== undefined
+      ? { system: { networkClient: createProxyNetworkClient(settings.proxy) } }
+      : {}),
   });
 }
 

@@ -153,6 +153,33 @@ describe('status 工具', () => {
     expect(summary.pendingIssues.join('\n')).toContain('超过上限');
   });
 
+  it('IMAP 纯文本授权码文件非空视为正常，空文件视为异常', async () => {
+    const env = makeTestEnv();
+    cleanups.push(env.cleanup);
+    const tokensDir = join(env.home, 'tokens');
+    mkdirSync(tokensDir, { recursive: true });
+    const plain = join(tokensDir, 'imap-plain.auth');
+    writeFileSync(plain, 'plain-auth-code-sentinel-value\n', 'utf8');
+    const empty = join(tokensDir, 'imap-empty.auth');
+    writeFileSync(empty, '  \n', 'utf8');
+    writeJson(env.configPath, {
+      inboxProjectRoot: env.inbox,
+      accounts: [
+        { id: 'imap-plain', provider: 'imap', secretRef: { type: 'file', path: plain } },
+        { id: 'imap-empty', provider: 'imap', secretRef: { type: 'file', path: empty } },
+        { id: 'oauth-empty', provider: 'gmail', secretRef: { type: 'file', path: empty } },
+      ],
+      wechat: { sourceDirs: [], layout: '3x' },
+    });
+    const ctx = makeCtx(env.env);
+    const { text, summary } = await callStatus(ctx);
+    const byId = new Map(summary.accounts.map((account) => [account.id, account]));
+    expect(byId.get('imap-plain')?.tokenHealth).toBe('ok');
+    expect(byId.get('imap-empty')?.tokenHealth).toBe('invalid');
+    expect(byId.get('oauth-empty')?.tokenHealth).toBe('invalid');
+    expect(text).not.toContain('plain-auth-code-sentinel-value');
+  });
+
   it('未配置时给出中文提示而非崩溃', async () => {
     const env = makeTestEnv();
     cleanups.push(env.cleanup);

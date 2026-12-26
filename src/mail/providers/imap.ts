@@ -2,6 +2,7 @@
 // 遇 550 Connection frequency limited / Ip frequency limited 退避重试而非崩溃。
 // 增量游标：UIDVALIDITY + UIDNEXT（UIDVALIDITY 变化时回退全量，已存在 msgid 跳过不重复）。
 import { ImapFlow } from 'imapflow';
+import { resolveAccountProxy } from '../../core/config.js';
 import type { MailAccountConfig } from '../../core/config.js';
 import type { ToolCtx } from '../../tools/types.js';
 import { CredentialError, ProviderError, RefreshFailedError } from '../errors.js';
@@ -85,10 +86,30 @@ function isImapAuthError(err: unknown): boolean {
   return false;
 }
 
+export interface ImapConnectOptions {
+  host: string;
+  port: number;
+  secure: boolean;
+  proxy?: string;
+}
+
+/** 连接选项（host / port / secure，以及配置生效的代理）；未配置代理时不带 proxy 字段。 */
+export function buildImapConnectOptions(account: MailAccountConfig, proxy?: string): ImapConnectOptions {
+  const imap = account.imap;
+  const options: ImapConnectOptions = {
+    host: imap?.host ?? 'imap.qq.com',
+    port: imap?.port ?? 993,
+    secure: imap?.secure ?? true,
+  };
+  if (proxy !== undefined) options.proxy = proxy;
+  return options;
+}
+
 export class RealImapApi implements ImapApi {
   private readonly host: string;
   private readonly port: number;
   private readonly secure: boolean;
+  private readonly proxy?: string;
   private readonly user: string;
   private readonly authCode: string;
   private readonly minIntervalMs: number;
@@ -102,9 +123,11 @@ export class RealImapApi implements ImapApi {
 
   constructor(ctx: ToolCtx, account: MailAccountConfig) {
     const imap = account.imap;
-    this.host = imap?.host ?? 'imap.qq.com';
-    this.port = imap?.port ?? 993;
-    this.secure = imap?.secure ?? true;
+    const options = buildImapConnectOptions(account, resolveAccountProxy(account, ctx.config.proxy));
+    this.host = options.host;
+    this.port = options.port;
+    this.secure = options.secure;
+    this.proxy = options.proxy;
     const user = imap?.user ?? account.address ?? '';
     if (user === '') {
       throw new CredentialError('IMAP 账号缺少用户名（请在账号配置中提供 address 或 imap.user）');
@@ -150,6 +173,7 @@ export class RealImapApi implements ImapApi {
       host: this.host,
       port: this.port,
       secure: this.secure,
+      ...(this.proxy !== undefined ? { proxy: this.proxy } : {}),
       auth: { user: this.user, pass: this.authCode },
       logger: false,
     });

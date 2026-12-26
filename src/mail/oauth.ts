@@ -151,12 +151,24 @@ export async function authorizeOutlook(ctx: ToolCtx, account: MailAccountConfig)
   return { tokenPath: settings.tokenPath };
 }
 
+/** IMAP 账号的授权说明：按 imap.host 区分 QQ / Gmail / 其它主机；不读取也不回显任何凭据。 */
+export function imapAuthMessage(account: MailAccountConfig): string {
+  const hostRaw = account.imap?.host;
+  const host = typeof hostRaw === 'string' && hostRaw.trim() !== '' ? hostRaw.trim().toLowerCase() : 'imap.qq.com';
+  if (host === 'imap.qq.com') {
+    return 'IMAP 账号使用授权码，不走交互式 OAuth：请在 QQ 邮箱网页版开启 IMAP 并生成授权码，写入账号 secretRef 指向的文件或环境变量（本工具不读取、不回显授权码）。';
+  }
+  if (host === 'imap.gmail.com') {
+    return 'Gmail 推荐使用「应用专用密码」+ IMAP，不走交互式 OAuth：请先为 Google 账号开启两步验证，再到 Google 账号页的「安全性 → 应用专用密码」生成 16 位应用专用密码（去掉空格），写入账号 secretRef 指向的本地文件或环境变量。不要写进 config.json，也不要发给模型（本工具不读取、不回显应用专用密码）。';
+  }
+  return 'IMAP 账号使用授权码或应用专用密码，不走交互式 OAuth：请在邮箱网页版开启 IMAP 并生成授权码 / 应用专用密码，写入账号 secretRef 指向的文件或环境变量（本工具不读取、不回显凭据）。';
+}
+
 export async function runAccountAuth(ctx: ToolCtx, account: MailAccountConfig): Promise<AccountAuthResult> {
   if (account.provider === 'imap') {
     return {
       kind: 'imap',
-      message:
-        'IMAP 账号使用授权码，不走交互式 OAuth：请在 QQ 邮箱网页版开启 IMAP 并生成授权码，写入账号 secretRef 指向的文件或环境变量（本工具不读取、不回显授权码）。',
+      message: imapAuthMessage(account),
     };
   }
   if (account.provider === 'gmail') {
