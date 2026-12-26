@@ -22,6 +22,8 @@ describe('paths 目录解析与按需创建', () => {
     expect(paths.archive?.root).toBe(archiveRoot);
     expect(paths.home.root).toBe(env.home);
     expect(paths.home.auditLog).toBe(join(env.home, 'audit.log'));
+    expect(paths.home).not.toHaveProperty('memory');
+    expect(paths.archive).not.toHaveProperty('memory');
 
     const first = await paths.ensure();
     for (const dir of [
@@ -30,12 +32,12 @@ describe('paths 目录解析与按需创建', () => {
       join(archiveRoot, 'wechat', 'raw'),
       join(archiveRoot, 'wechat', 'derived'),
       join(archiveRoot, 'wechat', 'derived', 'notes'),
-      join(archiveRoot, 'memory'),
-      join(env.home, 'memory'),
       join(env.home, 'tokens'),
     ]) {
       expect(existsSync(dir), dir).toBe(true);
     }
+    expect(existsSync(join(archiveRoot, 'memory'))).toBe(false);
+    expect(existsSync(join(env.home, 'memory'))).toBe(false);
     expect(first.created).toContain(join(archiveRoot, 'mail'));
     expect(first.failed).toEqual([]);
     expect(existsSync(join(env.home, 'audit.log'))).toBe(false);
@@ -57,7 +59,7 @@ describe('paths 目录解析与按需创建', () => {
     const paths = createPaths(config, env.env);
     expect(paths.archive).toBeNull();
     await paths.ensure();
-    expect(existsSync(join(env.home, 'memory'))).toBe(true);
+    expect(existsSync(join(env.home, 'memory'))).toBe(false);
     expect(existsSync(join(env.home, 'tokens'))).toBe(true);
     expect(existsSync(join(env.inbox, 'resources', '文档汇总'))).toBe(false);
   });

@@ -84,6 +84,9 @@ export interface WechatConfig {
   backupPolicy?: WechatBackupPolicyConfig;
 }
 
+/**
+ * @deprecated 已迁移到独立的记忆 server；保留仅为兼容旧 config.json 的加载与校验，行政助手不再读取。
+ */
 export interface MemoryConfig {
   maxLines?: number;
   maxBytes?: number;
@@ -98,12 +101,17 @@ export interface AppConfig {
   /** 未配置或校验失败的中文说明（不含任何配置取值）。 */
   error?: string;
   inboxProjectRoot: string;
-  /** 可选项目记忆根目录（未配置时沿用原位置）。 */
+  /**
+   * @deprecated 已迁移到独立的记忆 server；保留为已废弃的可选字段，仅为兼容旧 config.json（校验仍接受），行政助手不再读取。
+   */
   memoryProjectRoot?: string;
   /** 可选本地代理 URL（http / https / socks / socks4 / socks4a / socks5），账号级 proxy 可覆盖。 */
   proxy?: string;
   accounts: MailAccountConfig[];
   wechat: WechatConfig;
+  /**
+   * @deprecated 已迁移到独立的记忆 server；保留为已废弃的可选字段（config.json 中可省略，旧配置仍可通过校验），行政助手不再读取。
+   */
   memory: MemoryConfig;
 }
 
@@ -343,10 +351,12 @@ function validateStringArray(raw: unknown, where: string): string[] {
 
 export interface ValidatedConfig {
   inboxProjectRoot: string;
+  /** @deprecated 已迁移到独立的记忆 server；保留仅为兼容旧 config.json 的校验。 */
   memoryProjectRoot?: string;
   proxy?: string;
   accounts: MailAccountConfig[];
   wechat: WechatConfig;
+  /** @deprecated 已迁移到独立的记忆 server；保留仅为兼容旧 config.json 的校验。 */
   memory: MemoryConfig;
 }
 

@@ -85,14 +85,18 @@ describe('denyIfUnattended 无人值守本地拒绝', () => {
     return { audit, guard, logPath };
   }
 
-  it('AA_UNATTENDED=1 时拒绝 memory_commit 并写一条审计', () => {
+  it('AA_UNATTENDED=1 时拒绝 browser_submit 并写一条审计；不再由行政助手拒绝 memory_commit', () => {
     const { guard, logPath } = setup({ AA_UNATTENDED: '1' });
-    expect(() => guard.denyIfUnattended('memory_commit')).toThrow(/无人值守/);
+    expect(isDeniedUnattendedTool('browser_submit')).toBe(true);
+    expect(isDeniedUnattendedTool('memory_commit')).toBe(false);
+    expect(isDeniedUnattendedTool('memory_handoff')).toBe(false);
+    expect(() => guard.denyIfUnattended('browser_submit')).toThrow(/无人值守/);
+    expect(() => guard.denyIfUnattended('memory_commit')).not.toThrow();
     expect(existsSync(logPath)).toBe(true);
     const lines = readFileSync(logPath, 'utf8').trim().split('\n');
     expect(lines).toHaveLength(1);
     const record = JSON.parse(lines[0] ?? '{}') as Record<string, unknown>;
-    expect(record.action).toBe('memory_commit');
+    expect(record.action).toBe('browser_submit');
     expect(record.result).toBe('denied');
     expect(typeof record.ts).toBe('string');
   });
@@ -112,16 +116,16 @@ describe('denyIfUnattended 无人值守本地拒绝', () => {
 
   it('非无人值守时不抛错、不写审计', () => {
     const { guard, logPath } = setup({});
-    expect(() => guard.denyIfUnattended('memory_commit')).not.toThrow();
+    expect(() => guard.denyIfUnattended('browser_submit')).not.toThrow();
     expect(existsSync(logPath)).toBe(false);
     const zero = setup({ AA_UNATTENDED: '0' }).guard;
-    expect(() => zero.denyIfUnattended('memory_commit')).not.toThrow();
+    expect(() => zero.denyIfUnattended('browser_submit')).not.toThrow();
   });
 
   it('审计写入前脱敏且 sanitize 输出不带明文', () => {
     const { audit, guard, logPath } = setup({});
     audit.record({
-      action: 'memory_commit',
+      action: 'mail_export',
       target: 'demo',
       result: 'error',
       detail:

@@ -1,20 +1,9 @@
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { registerStatusTools } from '../../src/tools/status.js';
 import type { ToolCtx } from '../../src/tools/types.js';
 import { makeCtx, makeTestEnv, writeJson } from './helpers.js';
-
-interface MemoryMetrics {
-  indexPath: string | null;
-  exists: boolean;
-  lines: number;
-  bytes: number;
-  entries: number;
-  limits: { lines: number; bytes: number; entries: number };
-  withinLimits: boolean;
-  over: { lines: boolean; bytes: boolean; entries: boolean };
-}
 
 interface StatusSummary {
   configured: boolean;
@@ -33,7 +22,6 @@ interface StatusSummary {
     lastSyncAt: string | null;
     cursorPresent: boolean | null;
   }>;
-  memory: { global: MemoryMetrics; project: MemoryMetrics };
   pendingIssues: string[];
 }
 
@@ -87,8 +75,8 @@ describe('status 工具', () => {
         'wechat/raw': true,
         'wechat/derived': true,
         'wechat/derived/notes': true,
-        memory: true,
       });
+      expect(summary.archive?.dirs).not.toHaveProperty('memory');
       expect(summary.disk).not.toBeNull();
       expect(summary.mailIndex.exists).toBe(false);
 
@@ -107,8 +95,7 @@ describe('status 工具', () => {
         expect(account.lastSyncAt).toBeNull();
       }
 
-      expect(summary.memory.global.exists).toBe(false);
-      expect(summary.memory.project.exists).toBe(false);
+      expect(summary).not.toHaveProperty('memory');
       expect(summary.pendingIssues.join('\n')).toContain('未同步');
       expect(summary.pendingIssues.join('\n')).toContain('missing');
       expect(summary.pendingIssues.join('\n')).toContain('refresh_failed');
@@ -123,39 +110,18 @@ describe('status 工具', () => {
     }
   });
 
-  it('计量全局与项目 INDEX.md 的行数 / 字节数 / 条目数并标注超限', async () => {
+  it('不再输出记忆字段、不创建记忆目录，也不报告记忆超限项', async () => {
     const env = makeTestEnv();
     cleanups.push(env.cleanup);
     const ctx = makeCtx(env.env);
-    await callStatus(ctx);
+    const { summary, text } = await callStatus(ctx);
 
-    const globalIndex = join(env.home, 'memory', 'INDEX.md');
-    const overLimitContent = `${Array.from({ length: 201 }, (_, i) => `- [偏好] 条目 ${i + 1} — topics/t-${i + 1}.md`).join('\n')}\n`;
-    writeFileSync(globalIndex, overLimitContent, 'utf8');
-    const projectIndex = join(env.inbox, 'resources', '文档汇总', 'memory', 'INDEX.md');
-    // 只有带 topics/ 或 sources/ 指针的标准索引行计入条目数；普通备注行不占条目配额
-    writeFileSync(
-      projectIndex,
-      '- [偏好] 条目 A — topics/a.md\n- [联系人] 条目 B — topics/b.md\n- [办事 SOP] 条目 C — topics/c.md\n- 普通备注行（不计条目）\n',
-      'utf8',
-    );
-
-    const { summary } = await callStatus(ctx);
-    expect(summary.memory.global.exists).toBe(true);
-    expect(summary.memory.global.lines).toBe(201);
-    expect(summary.memory.global.entries).toBe(201);
-    expect(summary.memory.global.bytes).toBeGreaterThan(0);
-    expect(summary.memory.global.limits).toEqual({ lines: 200, bytes: 25600, entries: 100 });
-    expect(summary.memory.global.over.lines).toBe(true);
-    expect(summary.memory.global.over.entries).toBe(true);
-    expect(summary.memory.global.withinLimits).toBe(false);
-
-    expect(summary.memory.project.exists).toBe(true);
-    expect(summary.memory.project.lines).toBe(4);
-    expect(summary.memory.project.entries).toBe(3);
-    expect(summary.memory.project.withinLimits).toBe(true);
-
-    expect(summary.pendingIssues.join('\n')).toContain('超过上限');
+    expect(summary).not.toHaveProperty('memory');
+    expect(summary.archive?.dirs).not.toHaveProperty('memory');
+    expect(existsSync(join(env.home, 'memory'))).toBe(false);
+    expect(existsSync(join(env.inbox, 'resources', '文档汇总', 'memory'))).toBe(false);
+    expect(text).not.toContain('记忆');
+    expect(summary.pendingIssues.join('\n')).not.toContain('超过上限');
   });
 
   it('IMAP 授权码：JSON authCode 为空视为 invalid，非空或纯文本视为 ok，空文件视为 invalid', async () => {

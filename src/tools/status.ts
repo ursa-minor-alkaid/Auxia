@@ -1,11 +1,8 @@
 import { existsSync, readFileSync, statfsSync } from 'node:fs';
-import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type { MailAccountConfig } from '../core/config.js';
 import { expandHome } from '../core/paths.js';
 import { readAuthCodeSafe } from '../mail/secret.js';
-import { emptyIndexMetrics, readIndexMetrics, resolveMemoryLimits } from '../memory/metrics.js';
-import type { MemoryIndexMetrics } from '../memory/types.js';
 import type { ToolCtx, ToolDef, ToolResult } from './types.js';
 
 type TokenHealth = 'ok' | 'missing' | 'refresh_failed' | 'invalid';
@@ -59,7 +56,6 @@ interface StatusSummary {
   disk: DiskStatus | null;
   mailIndex: { path: string | null; exists: boolean };
   accounts: AccountStatus[];
-  memory: { global: MemoryIndexMetrics; project: MemoryIndexMetrics };
   pendingIssues: string[];
 }
 
@@ -239,7 +235,6 @@ async function buildStatus(ctx: ToolCtx): Promise<StatusSummary> {
     dirs['wechat/raw'] = existsSync(archive.wechatRaw);
     dirs['wechat/derived'] = existsSync(archive.wechatDerived);
     dirs['wechat/derived/notes'] = existsSync(archive.wechatDerivedNotes);
-    dirs.memory = existsSync(archive.memory);
   }
 
   const mailIndexPath = archive ? archive.mailIndexDb : null;
@@ -280,12 +275,6 @@ async function buildStatus(ctx: ToolCtx): Promise<StatusSummary> {
       })
     : [];
 
-  const memoryLimits = resolveMemoryLimits(config.memory);
-  const globalMemory = readIndexMetrics(join(paths.home.memory, 'INDEX.md'), memoryLimits);
-  const projectMemory = archive
-    ? readIndexMetrics(join(archive.memory, 'INDEX.md'), memoryLimits)
-    : emptyIndexMetrics(null, memoryLimits);
-
   const pendingIssues: string[] = [];
   if (!config.configured) {
     pendingIssues.push(config.error ?? '未配置（缺少 config.json）');
@@ -309,12 +298,6 @@ async function buildStatus(ctx: ToolCtx): Promise<StatusSummary> {
         `账号 ${account.id} 有未完成的同步（mode=${account.incompleteSync.mode}，已处理 ${account.incompleteSync.processed} 封），请再次调用 mail_sync 继续`,
       );
     }
-  }
-  if (globalMemory.exists && !globalMemory.withinLimits) {
-    pendingIssues.push('全局记忆常驻索引超过上限（行 / 字节 / 条目），请整理压缩');
-  }
-  if (projectMemory.exists && !projectMemory.withinLimits) {
-    pendingIssues.push('项目记忆常驻索引超过上限（行 / 字节 / 条目），请整理压缩');
   }
   if (ctx.configState.reloadError) {
     pendingIssues.push(`配置重载失败（沿用上次有效配置）：${guard.redact(ctx.configState.reloadError)}`);
@@ -340,14 +323,13 @@ async function buildStatus(ctx: ToolCtx): Promise<StatusSummary> {
     disk: diskStatus(archive ? archive.root : paths.home.root),
     mailIndex: { path: mailIndexPath, exists: mailIndexExists },
     accounts,
-    memory: { global: globalMemory, project: projectMemory },
     pendingIssues,
   };
   return summary;
 }
 
 const STATUS_DESCRIPTION = [
-  '返回行政助手当前状态短摘要：配置是否就绪（已配置 / 未配置）、配置加载时间与最近一次重载失败原因、归档根目录与各子目录是否存在、磁盘可用空间、各邮箱账号上次同步时间/游标是否存在、token 健康状态（ok / missing / refresh_failed 等状态字）、全局与项目记忆索引计量、未决问题列表。',
+  '返回行政助手当前状态短摘要：配置是否就绪（已配置 / 未配置）、配置加载时间与最近一次重载失败原因、归档根目录与各子目录是否存在、磁盘可用空间、各邮箱账号上次同步时间/游标是否存在、token 健康状态（ok / missing / refresh_failed 等状态字）、未决问题列表。',
   '配置热加载：每次工具调用前按配置文件修改时间与大小检查，改配置后无需重启即可生效；新配置无效时沿用上次有效配置，并在 config.reload_error 报告原因（config 内带 loaded_at / mtime / reload_error）。',
   '边界：只返回路径与状态字，绝不返回密码、token、授权码、会话密钥等任何凭据值；不触发取密、提交表单或发送消息。',
 ].join('\n');

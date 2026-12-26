@@ -18,10 +18,8 @@ export interface GuardOptions {
  * 边界必须由工具自身在本地拒绝，并写审计。
  *
  * 记忆 server 有自己的拒绝策略（见 packages/memory-mcp）。
- *
- * 注：memory_commit 暂时保留在本清单内，行政助手解耦（移除记忆工具）时一并删除。
  */
-const UNATTENDED_DENY_EXACT = new Set(['memory_commit', 'browser_submit']);
+const UNATTENDED_DENY_EXACT = new Set(['browser_submit']);
 const UNATTENDED_DENY_PREFIXES = ['login_'];
 
 export function isDeniedUnattendedTool(toolName: string): boolean {

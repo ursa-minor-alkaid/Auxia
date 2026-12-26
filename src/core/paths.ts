@@ -12,7 +12,7 @@ export function expandHome(input: string, homeDir: string = homedir()): string {
   return isAbsolute(p) ? p : resolve(p);
 }
 
-/** 全局配置与记忆所在目录：默认 `~/.admin-assistant`，可用 AA_HOME 覆盖（主要供测试隔离）。 */
+/** 全局配置与凭据引用所在目录：默认 `~/.admin-assistant`，可用 AA_HOME 覆盖（主要供测试隔离）。 */
 export function resolveAppHome(env: NodeJS.ProcessEnv = process.env): string {
   const override = env.AA_HOME?.trim();
   if (override) return expandHome(override);
@@ -24,7 +24,6 @@ export interface HomePaths {
   root: string;
   configFile: string;
   auditLog: string;
-  memory: string;
   tokens: string;
 }
 
@@ -36,7 +35,6 @@ export interface ArchivePaths {
   wechatRaw: string;
   wechatDerived: string;
   wechatDerivedNotes: string;
-  memory: string;
 }
 
 export interface EnsureDirsResult {
@@ -92,7 +90,6 @@ export function createPaths(config: AppConfig, env: NodeJS.ProcessEnv = process.
     root: homeRoot,
     configFile: config.configPath,
     auditLog: join(homeRoot, 'audit.log'),
-    memory: join(homeRoot, 'memory'),
     tokens: join(homeRoot, 'tokens'),
   };
 
@@ -108,12 +105,11 @@ export function createPaths(config: AppConfig, env: NodeJS.ProcessEnv = process.
       wechatRaw: join(wechat, 'raw'),
       wechatDerived: join(wechat, 'derived'),
       wechatDerivedNotes: join(wechat, 'derived', 'notes'),
-      memory: join(root, 'memory'),
     };
   }
 
   async function ensure(): Promise<EnsureDirsResult> {
-    const targets: string[] = [home.memory, home.tokens];
+    const targets: string[] = [home.tokens];
     if (archive) {
       targets.push(
         archive.root,
@@ -122,7 +118,6 @@ export function createPaths(config: AppConfig, env: NodeJS.ProcessEnv = process.
         archive.wechatRaw,
         archive.wechatDerived,
         archive.wechatDerivedNotes,
-        archive.memory,
       );
     }
     const created: string[] = [];
