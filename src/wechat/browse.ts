@@ -22,15 +22,19 @@ import type { ToolCtx } from '../tools/types.js';
 import { WECHAT_UNTRUSTED_MARK } from './constants.js';
 import { formatLocalDate } from './exclude.js';
 import {
+  listChatManifestLocations,
   listRawManifestLocations,
+  parseChatManifest,
   parseDerivedManifest,
   parseRawManifest,
+  writeChatManifest,
   writeDerivedManifest,
   writeRawManifest,
 } from './manifest.js';
 import { readNoteSourceFromFile } from './notes.js';
 import {
   assertWriteAllowed,
+  chatRawRoot,
   checkWriteTarget,
   isInsideOrEqual,
   resolveArchiveRel,
@@ -93,11 +97,13 @@ export function resolveFilter(
     if (keyword !== '') filter.keyword = keyword;
   }
   if (input.type !== undefined) {
-    if (typeof input.type !== 'string') return { ok: false, error: 'type 必须是 file / video / note / all 之一' };
+    if (typeof input.type !== 'string') {
+      return { ok: false, error: 'type 必须是 file / video / note / chat / all 之一' };
+    }
     const type = input.type.trim().toLowerCase();
     if (type !== '' && type !== 'all') {
-      if (type !== 'file' && type !== 'video' && type !== 'note') {
-        return { ok: false, error: 'type 必须是 file / video / note / all 之一' };
+      if (type !== 'file' && type !== 'video' && type !== 'note' && type !== 'chat') {
+        return { ok: false, error: 'type 必须是 file / video / note / chat / all 之一' };
       }
       filter.type = type;
     }
@@ -220,11 +226,62 @@ async function gatherNoteItems(ctx: ToolCtx): Promise<InternalItem[]> {
   return items;
 }
 
+/** 人工投递聊天记录（wechat/raw/chat/YYYY-MM/）：只读清单行，不读正文，不做全文检索。 */
+async function gatherChatItems(ctx: ToolCtx): Promise<InternalItem[]> {
+  const paths = wechatPaths(ctx);
+  if (!paths) return [];
+  const archive = paths.archive;
+  const chatRoot = chatRawRoot(archive);
+  const items: InternalItem[] = [];
+  for (const location of listChatManifestLocations(archive)) {
+    let rows;
+    try {
+      rows = parseChatManifest(location.filePath);
+    } catch {
+      continue;
+    }
+    for (const row of rows) {
+      if (row.status !== 'archived' || row.sha1 === '') continue;
+      const abs = resolveArchiveRel(archive, row.archiveRelPath);
+      if (!isInsideOrEqual(chatRoot, abs)) continue;
+      if (!existsSync(abs)) continue;
+      const id = toPosix(relative(archive.wechat, abs));
+      const delivered = new Date(row.deliveredAt);
+      const date = Number.isNaN(delivered.getTime())
+        ? `${location.month}-01`
+        : formatLocalDate(delivered);
+      const fileName = row.fileName === '' ? basename(abs) : row.fileName;
+      const summary = `微信人工投递聊天记录（会话「${row.group}」；时间范围：${row.timeRange}；提供人：${row.provider}；月份 ${location.month}；文件名 ${fileName}；字符数 ${row.chars}；行数 ${row.lines}；大小 ${row.size} 字节）｜${WECHAT_UNTRUSTED_MARK}`;
+      items.push({
+        item: {
+          id,
+          type: 'chat',
+          date,
+          path: abs,
+          size: row.size,
+          summary,
+          trusted: false,
+        },
+        filePath: abs,
+        fileName,
+        sha1: row.sha1,
+        rawArchiveRelPath: toPosix(row.archiveRelPath),
+        searchText: `${id}\n${fileName}\n${summary}\nchat`.toLowerCase(),
+      });
+    }
+  }
+  return items;
+}
+
 export async function collectWechatItems(
   ctx: ToolCtx,
   filter: ResolvedFilter,
 ): Promise<InternalItem[]> {
-  const all = [...(await gatherRawItems(ctx)), ...(await gatherNoteItems(ctx))];
+  const all = [
+    ...(await gatherRawItems(ctx)),
+    ...(await gatherNoteItems(ctx)),
+    ...(await gatherChatItems(ctx)),
+  ];
   const filtered = all.filter((entry) => {
     if (filter.type !== 'all' && entry.item.type !== filter.type) return false;
     if (filter.since && entry.item.date < filter.since) return false;
@@ -348,9 +405,12 @@ export async function exportWechat(
     const derivedPath = isInsideOrEqual(archive.root, target)
       ? toPosix(relative(archive.root, target))
       : toPosix(target);
+    let sourceType: import('./types.js').DerivedManifestRow['sourceType'] = 'export';
+    if (entry.item.type === 'note') sourceType = 'export-note';
+    else if (entry.item.type === 'chat') sourceType = 'export-chat';
     newRows.push({
       derivedPath,
-      sourceType: entry.item.type === 'note' ? 'export-note' : 'export',
+      sourceType,
       rawSha1: entry.sha1,
       rawArchiveRelPath: entry.rawArchiveRelPath,
       createdAt,
@@ -400,6 +460,13 @@ interface RawManifestEditState {
   existed: boolean;
 }
 
+interface ChatManifestEditState {
+  filePath: string;
+  rows: import('./types.js').ChatManifestRow[];
+  dirty: boolean;
+  existed: boolean;
+}
+
 export async function deleteWechat(ctx: ToolCtx, rawIds: unknown): Promise<WechatDeleteResult> {
   const paths = wechatPaths(ctx);
   if (!paths) throw new Error('未配置归档根目录（inboxProjectRoot 缺失），无法删除微信归档');
@@ -423,6 +490,17 @@ export async function deleteWechat(ctx: ToolCtx, rawIds: unknown): Promise<Wecha
       continue;
     }
     rawStates.set(location.filePath, { filePath: location.filePath, rows, dirty: false, existed: true });
+  }
+  // 人工投递聊天记录月清单：删除 wechat/raw/chat/ 下的文件时同步清理对应行。
+  const chatStates = new Map<string, ChatManifestEditState>();
+  for (const location of listChatManifestLocations(archive)) {
+    let rows;
+    try {
+      rows = parseChatManifest(location.filePath);
+    } catch {
+      continue;
+    }
+    chatStates.set(location.filePath, { filePath: location.filePath, rows, dirty: false, existed: true });
   }
   let derivedRows = existsSync(paths.derivedManifest) ? parseDerivedManifest(paths.derivedManifest) : [];
   let derivedDirty = false;
@@ -489,8 +567,13 @@ export async function deleteWechat(ctx: ToolCtx, rawIds: unknown): Promise<Wecha
 
     const archiveRel = toPosix(relative(archive.root, abs));
     if (isInsideOrEqual(archive.wechatRaw, abs)) {
-      // 删除 raw 归档文件：移除所有指向它的原样层清单行（含 duplicate 行）与派生清单引用。
+      // 删除 raw 归档文件（含 wechat/raw/chat/ 人工投递聊天记录）：移除所有指向它的原样层清单行（含 duplicate 行）与派生清单引用。
       for (const state of rawStates.values()) {
+        const before = state.rows.length;
+        state.rows = state.rows.filter((row) => row.archiveRelPath !== archiveRel);
+        if (state.rows.length !== before) state.dirty = true;
+      }
+      for (const state of chatStates.values()) {
         const before = state.rows.length;
         state.rows = state.rows.filter((row) => row.archiveRelPath !== archiveRel);
         if (state.rows.length !== before) state.dirty = true;
@@ -519,6 +602,15 @@ export async function deleteWechat(ctx: ToolCtx, rawIds: unknown): Promise<Wecha
       writeRawManifest(state.filePath, state.rows);
     } catch {
       // 清单清理失败不撤销已完成的本地删除；下轮归档/列表会按磁盘为准。
+    }
+  }
+  for (const state of chatStates.values()) {
+    if (!state.dirty) continue;
+    try {
+      // 同上：chat 月清单保留表头，移除被删行。
+      writeChatManifest(state.filePath, state.rows);
+    } catch {
+      // 同上。
     }
   }
   if (derivedDirty) {

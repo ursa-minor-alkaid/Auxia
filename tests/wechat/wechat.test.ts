@@ -879,9 +879,10 @@ describe('微信归档域', () => {
       'wechat_export',
       'wechat_delete',
       'wechat_note',
+      'wechat_chat_import',
     ]);
     const rule =
-      '微信原目录与 wechat/raw 一律只读，任何修改只在 wechat/derived；未下载的文件不在归档范围，不抓取聊天记录、不解密数据库。';
+      '微信原目录与 wechat/raw 一律只读，任何修改只在 wechat/derived；未下载的文件不在归档范围；不自动抓取聊天记录、不解密微信数据库、不 Hook/注入微信进程、不做 UI 自动化、不读取微信数据目录；聊天记录仅归档用户主动投递的内容；不推断文件属于哪个聊天。';
     for (const tool of tools) {
       expect(tool.description).toContain(rule);
       expect(tool.description).toContain('不可信');

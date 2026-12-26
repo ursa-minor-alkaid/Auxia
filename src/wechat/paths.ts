@@ -33,7 +33,8 @@ export interface WriteGuardResult {
 
 /**
  * 越界写入防护（红线）：任何指向微信源目录或 `wechat/raw` 原样层的写入一律拒绝。
- * 仅 wechat_archive 的内部复制流程按计算出的目标路径写入 raw（复制本身即原样层唯一写入者）。
+ * 唯一例外：`wechat/raw/chat/` 子树（用户主动投递聊天记录的原样层）；
+ * 其余 raw 子目录（{3x|4x} 等）一律拒绝，wechat_archive 的内部复制与 chat 投递各自校验目标路径。
  */
 export function checkWriteTarget(ctx: ToolCtx, target: string): WriteGuardResult {
   const resolved = resolve(target);
@@ -44,7 +45,9 @@ export function checkWriteTarget(ctx: ToolCtx, target: string): WriteGuardResult
   }
   const archive = ctx.paths.archive;
   if (archive && isInsideOrEqual(archive.wechatRaw, resolved)) {
-    return { forbidden: true, reason: 'wechat/raw 原样层只读，任何修改只在 wechat/derived' };
+    if (!isInsideOrEqual(chatRawRoot(archive), resolved)) {
+      return { forbidden: true, reason: 'wechat/raw 原样层只读，任何修改只在 wechat/derived' };
+    }
   }
   return { forbidden: false };
 }
@@ -77,6 +80,21 @@ export function rawMonthDir(archive: ArchivePaths, layout: string, month: string
 
 export function rawManifestPath(archive: ArchivePaths, layout: string, month: string): string {
   return join(archive.wechatRaw, layout, month, 'manifest.csv');
+}
+
+/** 人工投递聊天记录原样层根：`<归档根>/wechat/raw/chat`（raw 中唯一放行的写入子树）。 */
+export function chatRawRoot(archive: ArchivePaths): string {
+  return join(archive.wechatRaw, 'chat');
+}
+
+/** `<归档根>/wechat/raw/chat/<YYYY-MM>` */
+export function chatRawMonthDir(archive: ArchivePaths, month: string): string {
+  return join(archive.wechatRaw, 'chat', month);
+}
+
+/** `<归档根>/wechat/raw/chat/<YYYY-MM>/manifest.csv` */
+export function chatRawManifestPath(archive: ArchivePaths, month: string): string {
+  return join(archive.wechatRaw, 'chat', month, 'manifest.csv');
 }
 
 export function wechatPaths(ctx: ToolCtx): WechatPaths | null {
