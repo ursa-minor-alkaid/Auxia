@@ -136,6 +136,9 @@ export function outlookAuthErrorHint(message: string): string | null {
   if (/AADSTS650053|invalid_scope/i.test(message)) {
     return '→ 怎么办：确认应用注册的「API 权限」里有 Mail.Read，然后重新运行授权命令。';
   }
+  if (/AADSTS65001|consent_required|需要管理员批准/i.test(message)) {
+    return '→ 怎么办：学校 / 公司账号可能需要管理员批准：可先按 README「学校 / 公司账号」一节的办法尝试（把邮件客户端应用 ID 填入 oauth.clientId 后用授权命令登录），或联系管理员同意 Mail.Read 权限。';
+  }
   if (/AADSTS65004|user[_ ]?cancel|authentication[_ ]?cancel|window[^.]{0,30}\bclosed|窗口.{0,12}关闭|用户取消|取消授权|授权被拒绝/i.test(message)) {
     return '→ 怎么办：请重新运行授权命令。';
   }
