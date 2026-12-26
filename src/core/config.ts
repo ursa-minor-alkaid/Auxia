@@ -9,11 +9,54 @@ export type SecretRef =
   | { type: 'file'; path: string }
   | { type: 'env'; name: string };
 
+/** 同步窗口与批量的默认常量（供后续步骤读取；配置缺省时由读取方使用）。 */
+export const DEFAULT_SYNC_LOOKBACK_DAYS = 105;
+export const DEFAULT_BATCH_SIZE = 20;
+export const DEFAULT_BACKUP_LOOKBACK_DAYS = 105;
+export const DEFAULT_PROPOSAL_TTL_HOURS = 24;
+export const DEFAULT_ALLOWED_EXTENSIONS = [
+  '.doc',
+  '.docx',
+  '.xls',
+  '.xlsx',
+  '.ppt',
+  '.pptx',
+  '.pdf',
+  '.md',
+  '.txt',
+  '.jpg',
+  '.jpeg',
+  '.png',
+  '.gif',
+  '.bmp',
+  '.webp',
+  '.tif',
+  '.tiff',
+  '.heic',
+] as const;
+
 export interface ImapConfig {
   host: string;
   port: number;
   secure?: boolean;
   user?: string;
+}
+
+export interface MailSyncConfig {
+  /** 首次全量 / 游标失效回退的时间窗口天数；0 表示全量。 */
+  lookbackDays?: number;
+  since?: string;
+  until?: string;
+  maxAttachmentMB?: number;
+  batchSize?: number;
+}
+
+export interface MailRateLimitConfig {
+  minIntervalMs?: number;
+  maxIntervalMs?: number;
+  backoffBaseMs?: number;
+  backoffMaxMs?: number;
+  maxRetries?: number;
 }
 
 export interface MailAccountConfig {
@@ -23,18 +66,29 @@ export interface MailAccountConfig {
   address?: string;
   displayName?: string;
   imap?: ImapConfig;
+  sync?: MailSyncConfig;
+  rateLimit?: MailRateLimitConfig;
   [key: string]: unknown;
+}
+
+export interface WechatBackupPolicyConfig {
+  /** 最近多少天内修改的文件纳入备份；0 表示不限。 */
+  lookbackDays?: number;
+  /** 允许的扩展名白名单（如 .pdf）。 */
+  allowedExtensions?: string[];
 }
 
 export interface WechatConfig {
   sourceDirs: string[];
   layout: '3x' | '4x';
+  backupPolicy?: WechatBackupPolicyConfig;
 }
 
 export interface MemoryConfig {
   maxLines?: number;
   maxBytes?: number;
   maxEntries?: number;
+  proposalTtlHours?: number;
 }
 
 export interface AppConfig {
@@ -44,6 +98,8 @@ export interface AppConfig {
   /** 未配置或校验失败的中文说明（不含任何配置取值）。 */
   error?: string;
   inboxProjectRoot: string;
+  /** 可选项目记忆根目录（未配置时沿用原位置）。 */
+  memoryProjectRoot?: string;
   /** 可选本地代理 URL（http / https / socks / socks4 / socks4a / socks5），账号级 proxy 可覆盖。 */
   proxy?: string;
   accounts: MailAccountConfig[];
@@ -68,6 +124,19 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function fail(message: string): never {
   throw new ConfigValidationError(message);
+}
+
+/** 校验 YYYY-MM-DD 且为真实存在的日期（如拒绝 2026-02-30）。 */
+function isValidDateOnly(value: string): boolean {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value);
+  if (!match) return false;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  if (month < 1 || month > 12 || day < 1) return false;
+  const leap = (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
+  const maxDays = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][month - 1]!;
+  return day <= maxDays;
 }
 
 /** 返回第一个疑似内联凭据字段的路径（只返回键名路径，不返回值）。 */
@@ -190,6 +259,76 @@ function validateAccount(raw: unknown, index: number, seenIds: Set<string>): Mai
     if (userRaw !== undefined) imap.user = userRaw;
     account.imap = imap;
   }
+  if (raw.sync !== undefined) {
+    const syncRaw = raw.sync;
+    if (!isRecord(syncRaw)) fail(`${where}.sync 必须是对象`);
+    const sync: MailSyncConfig = {};
+    if (syncRaw.lookbackDays !== undefined) {
+      const value = syncRaw.lookbackDays;
+      if (typeof value !== 'number' || !Number.isInteger(value) || value < 0) {
+        fail(`${where}.sync.lookbackDays 必须是大于等于 0 的整数（0 表示全量）`);
+      }
+      sync.lookbackDays = value;
+    }
+    for (const key of ['since', 'until'] as const) {
+      const value = syncRaw[key];
+      if (value === undefined) continue;
+      if (typeof value !== 'string' || !isValidDateOnly(value.trim())) {
+        fail(`${where}.sync.${key} 必须是合法日期（YYYY-MM-DD）`);
+      }
+      sync[key] = value.trim();
+    }
+    if (syncRaw.maxAttachmentMB !== undefined) {
+      const value = syncRaw.maxAttachmentMB;
+      if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) {
+        fail(`${where}.sync.maxAttachmentMB 必须是大于 0 的数`);
+      }
+      sync.maxAttachmentMB = value;
+    }
+    if (syncRaw.batchSize !== undefined) {
+      const value = syncRaw.batchSize;
+      if (typeof value !== 'number' || !Number.isInteger(value) || value < 1 || value > 100) {
+        fail(`${where}.sync.batchSize 必须是 1–100 的整数`);
+      }
+      sync.batchSize = value;
+    }
+    account.sync = sync;
+  }
+  if (raw.rateLimit !== undefined) {
+    const rateRaw = raw.rateLimit;
+    if (!isRecord(rateRaw)) fail(`${where}.rateLimit 必须是对象`);
+    const rateLimit: MailRateLimitConfig = {};
+    for (const key of ['minIntervalMs', 'maxIntervalMs', 'backoffBaseMs', 'backoffMaxMs'] as const) {
+      const value = rateRaw[key];
+      if (value === undefined) continue;
+      if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) {
+        fail(`${where}.rateLimit.${key} 必须是大于等于 0 的有限数`);
+      }
+      rateLimit[key] = value;
+    }
+    if (
+      rateLimit.minIntervalMs !== undefined &&
+      rateLimit.maxIntervalMs !== undefined &&
+      rateLimit.maxIntervalMs < rateLimit.minIntervalMs
+    ) {
+      fail(`${where}.rateLimit.maxIntervalMs 不得小于 minIntervalMs`);
+    }
+    if (
+      rateLimit.backoffBaseMs !== undefined &&
+      rateLimit.backoffMaxMs !== undefined &&
+      rateLimit.backoffMaxMs < rateLimit.backoffBaseMs
+    ) {
+      fail(`${where}.rateLimit.backoffMaxMs 不得小于 backoffBaseMs`);
+    }
+    if (rateRaw.maxRetries !== undefined) {
+      const value = rateRaw.maxRetries;
+      if (typeof value !== 'number' || !Number.isInteger(value) || value < 0 || value > 10) {
+        fail(`${where}.rateLimit.maxRetries 必须是 0–10 的整数`);
+      }
+      rateLimit.maxRetries = value;
+    }
+    account.rateLimit = rateLimit;
+  }
   return account as unknown as MailAccountConfig;
 }
 
@@ -203,6 +342,7 @@ function validateStringArray(raw: unknown, where: string): string[] {
 
 export interface ValidatedConfig {
   inboxProjectRoot: string;
+  memoryProjectRoot?: string;
   proxy?: string;
   accounts: MailAccountConfig[];
   wechat: WechatConfig;
@@ -231,6 +371,13 @@ export function validateConfig(raw: unknown): ValidatedConfig {
     fail('必填字段 "inboxProjectRoot" 缺失或不是非空字符串');
   }
   const inboxProjectRoot = inboxProjectRootRaw.trim();
+  let memoryProjectRoot: string | undefined;
+  if (raw.memoryProjectRoot !== undefined) {
+    if (typeof raw.memoryProjectRoot !== 'string' || raw.memoryProjectRoot.trim() === '') {
+      fail('字段 "memoryProjectRoot" 必须是非空字符串');
+    }
+    memoryProjectRoot = raw.memoryProjectRoot.trim();
+  }
   const proxy = raw.proxy !== undefined ? validateProxy(raw.proxy, 'proxy') : undefined;
   const accountsRaw = raw.accounts;
   if (!Array.isArray(accountsRaw)) fail('必填字段 "accounts" 缺失或不是数组');
@@ -248,6 +395,32 @@ export function validateConfig(raw: unknown): ValidatedConfig {
   }
   const layout: '3x' | '4x' = layoutRaw;
 
+  let backupPolicy: WechatBackupPolicyConfig | undefined;
+  if (wechatRaw.backupPolicy !== undefined) {
+    const bpRaw = wechatRaw.backupPolicy;
+    if (!isRecord(bpRaw)) fail('字段 "wechat.backupPolicy" 必须是对象');
+    const policy: WechatBackupPolicyConfig = {};
+    if (bpRaw.lookbackDays !== undefined) {
+      const value = bpRaw.lookbackDays;
+      if (typeof value !== 'number' || !Number.isInteger(value) || value < 0) {
+        fail('wechat.backupPolicy.lookbackDays 必须是大于等于 0 的整数（0 表示不限）');
+      }
+      policy.lookbackDays = value;
+    }
+    if (bpRaw.allowedExtensions !== undefined) {
+      if (!Array.isArray(bpRaw.allowedExtensions) || bpRaw.allowedExtensions.length === 0) {
+        fail('wechat.backupPolicy.allowedExtensions 必须是非空字符串数组');
+      }
+      policy.allowedExtensions = bpRaw.allowedExtensions.map((item, idx) => {
+        if (typeof item !== 'string' || !/^\.[A-Za-z0-9]+$/.test(item.trim())) {
+          fail(`wechat.backupPolicy.allowedExtensions[${idx}] 必须以点开头且后跟字母数字（如 .pdf）`);
+        }
+        return item.trim();
+      });
+    }
+    backupPolicy = policy;
+  }
+
   const memory: MemoryConfig = {};
   if (raw.memory !== undefined) {
     const memoryRaw = raw.memory;
@@ -259,13 +432,21 @@ export function validateConfig(raw: unknown): ValidatedConfig {
       }
       if (typeof value === 'number') memory[key] = value;
     }
+    if (memoryRaw.proposalTtlHours !== undefined) {
+      const value = memoryRaw.proposalTtlHours;
+      if (typeof value !== 'number' || !Number.isFinite(value) || value < 0.5 || value > 720) {
+        fail('memory.proposalTtlHours 必须是 0.5–720 的数');
+      }
+      memory.proposalTtlHours = value;
+    }
   }
 
   return {
     inboxProjectRoot,
+    ...(memoryProjectRoot !== undefined ? { memoryProjectRoot } : {}),
     ...(proxy !== undefined ? { proxy } : {}),
     accounts,
-    wechat: { sourceDirs, layout },
+    wechat: { sourceDirs, layout, ...(backupPolicy !== undefined ? { backupPolicy } : {}) },
     memory,
   };
 }

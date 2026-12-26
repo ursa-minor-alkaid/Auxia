@@ -1,7 +1,15 @@
 import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { loadConfig, resolveConfigPath } from '../../src/core/config.js';
+import {
+  DEFAULT_ALLOWED_EXTENSIONS,
+  DEFAULT_BACKUP_LOOKBACK_DAYS,
+  DEFAULT_BATCH_SIZE,
+  DEFAULT_PROPOSAL_TTL_HOURS,
+  DEFAULT_SYNC_LOOKBACK_DAYS,
+  loadConfig,
+  resolveConfigPath,
+} from '../../src/core/config.js';
 import { cleanupTempDir, makeTempDir, makeTestEnv, validConfig, writeJson } from './helpers.js';
 
 describe('config 加载与校验', () => {
@@ -176,5 +184,233 @@ describe('config 加载与校验', () => {
     const notObject = loadConfig({ AA_CONFIG: configPath, AA_HOME: join(dir, 'home') });
     expect(notObject.configured).toBe(false);
     expect(notObject.error).toContain('JSON 对象');
+  });
+
+  it('默认常量与缺省字段兼容：旧配置没有新增字段仍然通过', () => {
+    expect(DEFAULT_SYNC_LOOKBACK_DAYS).toBe(105);
+    expect(DEFAULT_BATCH_SIZE).toBe(20);
+    expect(DEFAULT_BACKUP_LOOKBACK_DAYS).toBe(105);
+    expect(DEFAULT_PROPOSAL_TTL_HOURS).toBe(24);
+    expect([...DEFAULT_ALLOWED_EXTENSIONS]).toEqual([
+      '.doc',
+      '.docx',
+      '.xls',
+      '.xlsx',
+      '.ppt',
+      '.pptx',
+      '.pdf',
+      '.md',
+      '.txt',
+      '.jpg',
+      '.jpeg',
+      '.png',
+      '.gif',
+      '.bmp',
+      '.webp',
+      '.tif',
+      '.tiff',
+      '.heic',
+    ]);
+
+    const dir = tempDir();
+    const configPath = join(dir, 'config.json');
+    writeJson(configPath, {
+      ...validConfig(join(dir, 'inbox')),
+      accounts: [{ id: 'old-acc', provider: 'gmail' }],
+      wechat: { sourceDirs: [], layout: '3x' },
+      memory: { maxLines: 200 },
+    });
+    const config = loadConfig({ AA_CONFIG: configPath, AA_HOME: join(dir, 'home') });
+    expect(config.configured).toBe(true);
+    expect(config.memoryProjectRoot).toBeUndefined();
+    expect(config.wechat.backupPolicy).toBeUndefined();
+    expect(config.memory.proposalTtlHours).toBeUndefined();
+    expect(config.accounts[0]).not.toHaveProperty('sync');
+    expect(config.accounts[0]).not.toHaveProperty('rateLimit');
+  });
+
+  it('账号级 sync 校验：合法值保留、每类非法值给出中文错误', () => {
+    const dir = tempDir();
+    const configPath = join(dir, 'config.json');
+    const base = validConfig(join(dir, 'inbox'));
+    const withAccount = (extra: Record<string, unknown>) => ({
+      ...base,
+      accounts: [{ id: 'gmail', provider: 'gmail', ...extra }],
+    });
+    const load = () => loadConfig({ AA_CONFIG: configPath, AA_HOME: join(dir, 'home') });
+
+    writeJson(configPath, {
+      ...base,
+      accounts: [
+        {
+          id: 'gmail',
+          provider: 'gmail',
+          sync: {
+            lookbackDays: 0,
+            since: '2026-01-01',
+            until: '2026-02-28',
+            maxAttachmentMB: 12.5,
+            batchSize: 100,
+          },
+        },
+      ],
+    });
+    const ok = load();
+    expect(ok.configured).toBe(true);
+    expect(ok.accounts[0]?.sync).toEqual({
+      lookbackDays: 0,
+      since: '2026-01-01',
+      until: '2026-02-28',
+      maxAttachmentMB: 12.5,
+      batchSize: 100,
+    });
+
+    const invalidCases: Array<[Record<string, unknown>, string]> = [
+      [{ sync: { lookbackDays: -1 } }, 'lookbackDays'],
+      [{ sync: { lookbackDays: 1.5 } }, 'lookbackDays'],
+      [{ sync: { since: '2026-2-3' } }, 'since'],
+      [{ sync: { since: '2026-02-30' } }, 'since'],
+      [{ sync: { until: '2026-13-01' } }, 'until'],
+      [{ sync: { maxAttachmentMB: 0 } }, 'maxAttachmentMB'],
+      [{ sync: { maxAttachmentMB: -5 } }, 'maxAttachmentMB'],
+      [{ sync: { batchSize: 0 } }, 'batchSize'],
+      [{ sync: { batchSize: 101 } }, 'batchSize'],
+      [{ sync: { batchSize: 1.5 } }, 'batchSize'],
+      [{ sync: 'yes' }, 'sync'],
+    ];
+    for (const [extra, keyword] of invalidCases) {
+      writeJson(configPath, withAccount(extra));
+      const bad = load();
+      expect(bad.configured).toBe(false);
+      expect(bad.error).toContain(keyword);
+    }
+  });
+
+  it('账号级 rateLimit 校验：合法值保留、范围/顺序/类型非法拒绝', () => {
+    const dir = tempDir();
+    const configPath = join(dir, 'config.json');
+    const base = validConfig(join(dir, 'inbox'));
+    const withAccount = (extra: Record<string, unknown>) => ({
+      ...base,
+      accounts: [{ id: 'qq', provider: 'imap', ...extra }],
+    });
+    const load = () => loadConfig({ AA_CONFIG: configPath, AA_HOME: join(dir, 'home') });
+
+    writeJson(configPath, {
+      ...base,
+      accounts: [
+        {
+          id: 'qq',
+          provider: 'imap',
+          rateLimit: {
+            minIntervalMs: 0,
+            maxIntervalMs: 0,
+            backoffBaseMs: 1000,
+            backoffMaxMs: 1000,
+            maxRetries: 10,
+          },
+        },
+      ],
+    });
+    const ok = load();
+    expect(ok.configured).toBe(true);
+    expect(ok.accounts[0]?.rateLimit).toEqual({
+      minIntervalMs: 0,
+      maxIntervalMs: 0,
+      backoffBaseMs: 1000,
+      backoffMaxMs: 1000,
+      maxRetries: 10,
+    });
+
+    const invalidCases: Array<[Record<string, unknown>, string]> = [
+      [{ rateLimit: { minIntervalMs: -1 } }, 'minIntervalMs'],
+      [{ rateLimit: { maxIntervalMs: '10' } }, 'maxIntervalMs'],
+      [{ rateLimit: { backoffBaseMs: -1 } }, 'backoffBaseMs'],
+      [{ rateLimit: { backoffMaxMs: -0.1 } }, 'backoffMaxMs'],
+      [{ rateLimit: { minIntervalMs: 100, maxIntervalMs: 50 } }, 'maxIntervalMs 不得小于 minIntervalMs'],
+      [{ rateLimit: { backoffBaseMs: 100, backoffMaxMs: 99 } }, 'backoffMaxMs 不得小于 backoffBaseMs'],
+      [{ rateLimit: { maxRetries: -1 } }, 'maxRetries'],
+      [{ rateLimit: { maxRetries: 11 } }, 'maxRetries'],
+      [{ rateLimit: { maxRetries: 1.5 } }, 'maxRetries'],
+      [{ rateLimit: [] }, 'rateLimit'],
+    ];
+    for (const [extra, keyword] of invalidCases) {
+      writeJson(configPath, withAccount(extra));
+      const bad = load();
+      expect(bad.configured).toBe(false);
+      expect(bad.error).toContain(keyword);
+    }
+  });
+
+  it('wechat.backupPolicy 校验：合法值与非法值', () => {
+    const dir = tempDir();
+    const configPath = join(dir, 'config.json');
+    const base = validConfig(join(dir, 'inbox'));
+    const load = () => loadConfig({ AA_CONFIG: configPath, AA_HOME: join(dir, 'home') });
+
+    writeJson(configPath, {
+      ...base,
+      wechat: {
+        sourceDirs: ['D:/wechat'],
+        layout: '4x',
+        backupPolicy: { lookbackDays: 0, allowedExtensions: ['.pdf', '.JPG'] },
+      },
+    });
+    const ok = load();
+    expect(ok.configured).toBe(true);
+    expect(ok.wechat.backupPolicy).toEqual({ lookbackDays: 0, allowedExtensions: ['.pdf', '.JPG'] });
+
+    const invalidCases: Array<[Record<string, unknown>, string]> = [
+      [{ sourceDirs: [], layout: '3x', backupPolicy: { lookbackDays: -1 } }, 'lookbackDays'],
+      [{ sourceDirs: [], layout: '3x', backupPolicy: { lookbackDays: 1.5 } }, 'lookbackDays'],
+      [{ sourceDirs: [], layout: '3x', backupPolicy: { allowedExtensions: [] } }, 'allowedExtensions'],
+      [{ sourceDirs: [], layout: '3x', backupPolicy: { allowedExtensions: ['pdf'] } }, 'allowedExtensions'],
+      [{ sourceDirs: [], layout: '3x', backupPolicy: { allowedExtensions: ['.'] } }, 'allowedExtensions'],
+      [{ sourceDirs: [], layout: '3x', backupPolicy: { allowedExtensions: ['.p!df'] } }, 'allowedExtensions'],
+      [{ sourceDirs: [], layout: '3x', backupPolicy: { allowedExtensions: [1] } }, 'allowedExtensions'],
+      [{ sourceDirs: [], layout: '3x', backupPolicy: [] }, 'backupPolicy'],
+    ];
+    for (const [wechat, keyword] of invalidCases) {
+      writeJson(configPath, { ...base, wechat });
+      const bad = load();
+      expect(bad.configured).toBe(false);
+      expect(bad.error).toContain(keyword);
+    }
+  });
+
+  it('memoryProjectRoot 与 memory.proposalTtlHours 校验', () => {
+    const dir = tempDir();
+    const configPath = join(dir, 'config.json');
+    const base = validConfig(join(dir, 'inbox'));
+    const load = () => loadConfig({ AA_CONFIG: configPath, AA_HOME: join(dir, 'home') });
+
+    writeJson(configPath, {
+      ...base,
+      memoryProjectRoot: 'D:/项目/记忆',
+      memory: { proposalTtlHours: 0.5 },
+    });
+    const ok = load();
+    expect(ok.configured).toBe(true);
+    expect(ok.memoryProjectRoot).toBe('D:/项目/记忆');
+    expect(ok.memory.proposalTtlHours).toBe(0.5);
+
+    writeJson(configPath, { ...base, memory: { proposalTtlHours: 720 } });
+    expect(load().configured).toBe(true);
+
+    const invalidRoots: unknown[] = ['', '   ', 123, null];
+    for (const root of invalidRoots) {
+      writeJson(configPath, { ...base, memoryProjectRoot: root });
+      const bad = load();
+      expect(bad.configured).toBe(false);
+      expect(bad.error).toContain('memoryProjectRoot');
+    }
+
+    const invalidTtls: unknown[] = [0.4, 721, '24', null];
+    for (const ttl of invalidTtls) {
+      writeJson(configPath, { ...base, memory: { proposalTtlHours: ttl } });
+      const bad = load();
+      expect(bad.configured).toBe(false);
+      expect(bad.error).toContain('proposalTtlHours');
+    }
   });
 });
