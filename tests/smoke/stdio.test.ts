@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 
 const projectRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const entryPath = join(projectRoot, 'src', 'index.ts');
+const memoryEntryPath = join(projectRoot, 'packages', 'memory-mcp', 'src', 'index.ts');
 
 interface RpcMessage {
   jsonrpc?: string;
@@ -127,6 +128,21 @@ function prepareEnv(): { tempRoot: string; env: NodeJS.ProcessEnv } {
   return { tempRoot, env: { ...process.env, AA_HOME: home, AA_CONFIG: configPath, AA_UNATTENDED: '' } };
 }
 
+function prepareMemoryEnv(): { tempRoot: string; env: NodeJS.ProcessEnv } {
+  const tempRoot = mkdtempSync(join(tmpdir(), 'memory-smoke-'));
+  const configPath = join(tempRoot, 'config.json');
+  writeFileSync(
+    configPath,
+    JSON.stringify({
+      globalDir: join(tempRoot, 'memory'),
+      auditFile: join(tempRoot, 'audit.log'),
+      memory: { maxLines: 300, maxBytes: 25600 },
+    }),
+    'utf8',
+  );
+  return { tempRoot, env: { ...process.env, MEMORY_MCP_CONFIG: configPath, AA_UNATTENDED: '' } };
+}
+
 describe('stdio MCP 冒烟（源码经 tsx 启动）', () => {
   let tempRoot = '';
   let client: StdioRpcClient | null = null;
@@ -164,16 +180,25 @@ describe('stdio MCP 冒烟（源码经 tsx 启动）', () => {
       | Array<{ name: string; description?: string; inputSchema?: { type?: string } }>
       | undefined;
     expect(Array.isArray(tools)).toBe(true);
-    // 工具清单 = status + 归档三件套（mail / wechat / memory）已注册的工具；
-    // 不允许出现清单之外的工具，也不允许重名。
+    // 工具清单 = 行政助手 13 个工具（status + mail 5 + wechat 6 + memory_handoff）；
+    // 必须与预期集合完全一致：不允许清单外工具、不允许重名、不允许缺失。
     const names = tools?.map((tool) => tool.name) ?? [];
-    const allowedToolName =
-      /^(?:status|mail_(?:sync|list|search|delete|export)|wechat_(?:archive|list|delete|export|note)|memory_(?:index|propose|commit|read|search|compact))$/;
-    expect(names).toContain('status');
-    expect(new Set(names).size).toBe(names.length);
-    for (const name of names) {
-      expect(name).toMatch(allowedToolName);
-    }
+    const expectedToolNames = [
+      'status',
+      'mail_sync',
+      'mail_list',
+      'mail_search',
+      'mail_delete',
+      'mail_export',
+      'wechat_archive',
+      'wechat_list',
+      'wechat_delete',
+      'wechat_export',
+      'wechat_note',
+      'wechat_chat_import',
+      'memory_handoff',
+    ];
+    expect([...names].sort()).toEqual([...expectedToolNames].sort());
     const statusTool = tools?.find((tool) => tool.name === 'status');
     expect(statusTool?.inputSchema?.type).toBe('object');
     expect(typeof statusTool?.description).toBe('string');
@@ -203,5 +228,46 @@ describe('stdio MCP 冒烟（源码经 tsx 启动）', () => {
     }
     const responses = parsed.filter((message) => message.id !== undefined);
     expect(responses.length).toBe(3);
+  });
+
+  it('记忆 server：initialize → tools/list 为 5 个记忆工具 → memory_index 可调用 → 干净退出', async () => {
+    const prepared = prepareMemoryEnv();
+    tempRoot = prepared.tempRoot;
+    client = new StdioRpcClient(process.execPath, ['--import', 'tsx', memoryEntryPath], {
+      cwd: projectRoot,
+      env: prepared.env,
+    });
+
+    const init = await client.request('initialize', {
+      protocolVersion: '2025-06-18',
+      capabilities: {},
+      clientInfo: { name: 'memory-smoke', version: '0.0.0' },
+    });
+    const serverInfo = init.serverInfo as { name?: string } | undefined;
+    expect(serverInfo?.name).toBe('memory');
+
+    client.notify('notifications/initialized');
+
+    const list = await client.request('tools/list', {});
+    const tools = list.tools as Array<{ name: string }> | undefined;
+    const names = tools?.map((tool) => tool.name) ?? [];
+    expect([...names].sort()).toEqual(
+      ['memory_compact', 'memory_index', 'memory_read', 'memory_search', 'memory_write'].sort(),
+    );
+
+    const call = await client.request('tools/call', { name: 'memory_index', arguments: {} });
+    expect(call.isError).not.toBe(true);
+    const content = call.content as Array<{ type: string; text: string }> | undefined;
+    expect(content?.[0]?.type).toBe('text');
+    JSON.parse(content?.[0]?.text ?? '{}');
+
+    const exitCode = await client.closeAndWait();
+    expect(exitCode).toBe(0);
+
+    const parsed = client.stdoutLines.map((line) => JSON.parse(line) as Record<string, unknown>);
+    for (const message of parsed) {
+      expect(message.jsonrpc).toBe('2.0');
+    }
+    expect(parsed.filter((message) => message.id !== undefined).length).toBe(3);
   });
 });

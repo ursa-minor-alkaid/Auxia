@@ -2,11 +2,12 @@
   "name": "admin-assistant-core",
   "version": "0.1.0",
   "private": true,
-  "description": "行政助手：单个 stdio MCP server（邮箱 / 微信 / 记忆归档）",
+  "description": "行政助手（邮箱 / 微信归档）与独立记忆 server（packages/memory-mcp）",
   "license": "SEE LICENSE IN LICENSE",
   "type": "module",
   "bin": {
-    "admin-assistant-core": "dist/index.cjs"
+    "admin-assistant-core": "dist/index.cjs",
+    "memory-mcp": "dist/index-memory.cjs"
   },
   "engines": {
     "node": ">=22.5.0"
@@ -17,6 +18,7 @@
     "test:artifact": "node tests/smoke/artifact-smoke.mjs",
     "build": "node scripts/build.mjs",
     "start": "node dist/index.cjs",
+    "start:memory": "node dist/index-memory.cjs",
     "auth": "node --import tsx src/cli/auth.ts"
   },
   "dependencies": {
