@@ -98,28 +98,73 @@ describe('邮箱 provider 辅助与边界', () => {
     expect(nonFrequencyAttempts).toBe(1);
   });
 
-  it('限频参数默认 1–5 分钟并允许配置覆盖', () => {
+  it('QQ 默认间隔 1–3 秒、退避 1–5 分钟、批量 20，并允许配置覆盖', () => {
     expect(readRateLimitConfig({ id: 'a', provider: 'imap' })).toEqual({
-      minIntervalMs: 60_000,
-      maxIntervalMs: 300_000,
+      minIntervalMs: 1_000,
+      maxIntervalMs: 3_000,
       maxRetries: 3,
+      backoffBaseMs: 60_000,
+      backoffMaxMs: 300_000,
+      batchSize: 20,
     });
     expect(
-      readRateLimitConfig({ id: 'a', provider: 'imap', rateLimit: { minIntervalMs: 0, maxIntervalMs: 10, maxRetries: 1 } }),
-    ).toEqual({ minIntervalMs: 0, maxIntervalMs: 10, maxRetries: 1 });
+      readRateLimitConfig({
+        id: 'a',
+        provider: 'imap',
+        rateLimit: {
+          minIntervalMs: 0,
+          maxIntervalMs: 10,
+          maxRetries: 1,
+          backoffBaseMs: 100,
+          backoffMaxMs: 200,
+        },
+        sync: { batchSize: 5 },
+      }),
+    ).toEqual({
+      minIntervalMs: 0,
+      maxIntervalMs: 10,
+      maxRetries: 1,
+      backoffBaseMs: 100,
+      backoffMaxMs: 200,
+      batchSize: 5,
+    });
   });
 
-  it('默认节流只对 imap.qq.com 生效，其它主机默认不等待，显式 rateLimit 仍执行', () => {
+  it('默认节流只对 imap.qq.com 生效，其它主机默认不等待但仍有独立退避；显式 rateLimit 仍执行', () => {
     const qq = { id: 'qq', provider: 'imap' as const, imap: { host: 'imap.qq.com', port: 993, secure: true } };
     const gmail = { id: 'gmail', provider: 'imap' as const, imap: { host: 'imap.gmail.com', port: 993, secure: true } };
-    expect(readRateLimitConfig(qq)).toEqual({ minIntervalMs: 60_000, maxIntervalMs: 300_000, maxRetries: 3 });
-    expect(readRateLimitConfig(gmail)).toEqual({ minIntervalMs: 0, maxIntervalMs: 0, maxRetries: 0 });
-    expect(readRateLimitConfig({ ...gmail, rateLimit: { minIntervalMs: 5, maxIntervalMs: 10, maxRetries: 2 } })).toEqual({
+    expect(readRateLimitConfig(qq)).toEqual({
+      minIntervalMs: 1_000,
+      maxIntervalMs: 3_000,
+      maxRetries: 3,
+      backoffBaseMs: 60_000,
+      backoffMaxMs: 300_000,
+      batchSize: 20,
+    });
+    expect(readRateLimitConfig(gmail)).toEqual({
+      minIntervalMs: 0,
+      maxIntervalMs: 0,
+      maxRetries: 3,
+      backoffBaseMs: 1_000,
+      backoffMaxMs: 30_000,
+      batchSize: 20,
+    });
+    expect(
+      readRateLimitConfig({
+        ...gmail,
+        rateLimit: { minIntervalMs: 5, maxIntervalMs: 10, maxRetries: 2, backoffBaseMs: 50, backoffMaxMs: 100 },
+      }),
+    ).toEqual({
       minIntervalMs: 5,
       maxIntervalMs: 10,
       maxRetries: 2,
+      backoffBaseMs: 50,
+      backoffMaxMs: 100,
+      batchSize: 20,
     });
   });
+
+
 
   it('IMAP 连接选项：配置代理时带 proxy，未配置时不带；账号级 proxy 覆盖顶层', () => {
     const account = {

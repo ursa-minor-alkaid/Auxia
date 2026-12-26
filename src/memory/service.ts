@@ -4,8 +4,18 @@
 // - 无人值守上下文 memory_commit 由 ctx.guard.denyIfUnattended 本地拒绝并写审计；
 // - 常驻索引超限时先暂停写入并提示人工整理，不静默丢弃；不实现 M3 的压缩合并。
 import { randomBytes } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  renameSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { isAbsolute, join, resolve, sep } from 'node:path';
+import { DEFAULT_PROPOSAL_TTL_HOURS } from '../core/config.js';
 import type { ToolCtx } from '../tools/types.js';
 import {
   appendIndexLine,
@@ -44,6 +54,7 @@ import {
   type NormalizedMemoryItem,
   type PendingMemoryBatch,
   type PendingMemoryEntry,
+  type PendingMemoryFile,
 } from './types.js';
 
 export class MemoryError extends Error {
@@ -80,16 +91,170 @@ export function resolveMemoryLayers(ctx: ToolCtx): { global: MemoryLayer; projec
 }
 
 // ---------------------------------------------------------------------------
-// 进程内待审存储（仅内存；propose 不写磁盘，commit 才消费）
+// 待审存储：落盘到全局记忆根 pending/<approvalId>.json，内存 Map 作为缓存；
+// 读不到时重新扫描目录，因此进程重启或换进程后仍可提交。
 // ---------------------------------------------------------------------------
 
 const pendingEntries = new Map<string, PendingMemoryEntry>();
 const pendingBatches = new Map<string, PendingMemoryBatch>();
 
-/** 仅供测试隔离使用：清空本进程待审存储。 */
+/** 过期待审文件的清理宽限：超过有效期后再保留 1 小时。 */
+const PENDING_CLEANUP_GRACE_MS = 60 * 60 * 1000;
+const PENDING_SUMMARY_LIMIT = 20;
+
+/** 仅供测试隔离使用：清空本进程待审缓存（磁盘上的 pending 文件保留，模拟进程重启）。 */
 export function resetMemoryPendingStore(): void {
   pendingEntries.clear();
   pendingBatches.clear();
+}
+
+function pendingDirOf(ctx: ToolCtx): string {
+  return join(ctx.paths.home.memory, 'pending');
+}
+
+function pendingFilePathOf(ctx: ToolCtx, approvalId: string): string {
+  return join(pendingDirOf(ctx), `${approvalId}.json`);
+}
+
+function resolveProposalTtlMs(ctx: ToolCtx): number {
+  const hours = ctx.config.memory.proposalTtlHours;
+  if (typeof hours === 'number' && Number.isFinite(hours) && hours > 0) {
+    return Math.round(hours * 60 * 60 * 1000);
+  }
+  const fallbackHours =
+    typeof DEFAULT_PROPOSAL_TTL_HOURS === 'number' && DEFAULT_PROPOSAL_TTL_HOURS > 0
+      ? DEFAULT_PROPOSAL_TTL_HOURS
+      : MEMORY_PROPOSAL_TTL_MS / (60 * 60 * 1000);
+  return Math.round(fallbackHours * 60 * 60 * 1000);
+}
+
+function formatTtlHours(ttlMs: number): string {
+  const hours = ttlMs / (60 * 60 * 1000);
+  return Number.isInteger(hours) ? String(hours) : String(Math.round(hours * 100) / 100);
+}
+
+function isPendingMemoryEntryShape(raw: unknown): raw is PendingMemoryEntry {
+  if (!isRecord(raw)) return false;
+  if (typeof raw.id !== 'string' || raw.id === '') return false;
+  if (typeof raw.approvalId !== 'string' || raw.approvalId === '') return false;
+  if (typeof raw.createdAtMs !== 'number' || !Number.isFinite(raw.createdAtMs)) return false;
+  if (typeof raw.expiresAtMs !== 'number' || !Number.isFinite(raw.expiresAtMs)) return false;
+  if (raw.status !== 'pending' && raw.status !== 'committed' && raw.status !== 'expired') return false;
+  if (!isRecord(raw.item)) return false;
+  const item = raw.item;
+  if (
+    typeof item.title !== 'string' ||
+    typeof item.content !== 'string' ||
+    typeof item.type !== 'string' ||
+    typeof item.source !== 'string' ||
+    typeof item.updatedAt !== 'string' ||
+    typeof item.expiresAt !== 'string' ||
+    (item.scope !== 'global' && item.scope !== 'project')
+  ) {
+    return false;
+  }
+  if (item.sourcePath !== undefined && typeof item.sourcePath !== 'string') return false;
+  if (item.requestedTopic !== undefined && typeof item.requestedTopic !== 'string') return false;
+  return true;
+}
+
+function isPendingMemoryFileShape(raw: unknown): raw is PendingMemoryFile {
+  if (!isRecord(raw)) return false;
+  if (raw.version !== 1) return false;
+  if (typeof raw.approvalId !== 'string' || !/^[A-Za-z0-9_-]+$/.test(raw.approvalId)) return false;
+  if (!isRecord(raw.batch)) return false;
+  const batch = raw.batch;
+  if (batch.approvalId !== raw.approvalId) return false;
+  if (!Array.isArray(batch.itemIds) || batch.itemIds.some((id) => typeof id !== 'string')) return false;
+  if (typeof batch.createdAtMs !== 'number' || !Number.isFinite(batch.createdAtMs)) return false;
+  if (typeof batch.expiresAtMs !== 'number' || !Number.isFinite(batch.expiresAtMs)) return false;
+  if (batch.status !== 'pending' && batch.status !== 'committed' && batch.status !== 'expired') {
+    return false;
+  }
+  if (!Array.isArray(raw.entries) || !raw.entries.every(isPendingMemoryEntryShape)) return false;
+  return true;
+}
+
+/** 原子写入待审批次文件：先写同目录临时文件再改名，权限 0600。 */
+function writePendingBatchFile(ctx: ToolCtx, approvalId: string, batch: PendingMemoryBatch): void {
+  const dir = pendingDirOf(ctx);
+  mkdirSync(dir, { recursive: true });
+  const entries: PendingMemoryEntry[] = [];
+  for (const itemId of batch.itemIds) {
+    const entry = pendingEntries.get(itemId);
+    if (entry) entries.push(entry);
+  }
+  const payload: PendingMemoryFile = { version: 1, approvalId, batch, entries };
+  const targetPath = pendingFilePathOf(ctx, approvalId);
+  const tempPath = join(
+    dir,
+    `.${approvalId}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`,
+  );
+  // 多进程同时写同一批次文件可能丢失更新；与凭据文件一样是已知限制，不加锁。
+  writeFileSync(tempPath, JSON.stringify(payload, null, 2), { encoding: 'utf8', mode: 0o600 });
+  renameSync(tempPath, targetPath);
+  try {
+    chmodSync(targetPath, 0o600);
+  } catch {
+    // Windows 等平台不支持 POSIX 权限位时忽略。
+  }
+}
+
+/** 从磁盘扫描待审文件补进内存缓存；读不到 / 文件损坏时忽略该文件。 */
+function loadPendingFromDisk(ctx: ToolCtx): void {
+  const dir = pendingDirOf(ctx);
+  let names: string[];
+  try {
+    names = readdirSync(dir)
+      .filter((name) => name.toLowerCase().endsWith('.json'))
+      .sort((a, b) => a.localeCompare(b));
+  } catch {
+    return;
+  }
+  for (const name of names) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(readFileSync(join(dir, name), 'utf8'));
+    } catch {
+      continue;
+    }
+    if (!isPendingMemoryFileShape(parsed)) continue;
+    pendingBatches.set(parsed.batch.approvalId, parsed.batch);
+    for (const entry of parsed.entries) {
+      if (entry.approvalId !== parsed.batch.approvalId) continue;
+      pendingEntries.set(entry.id, entry);
+    }
+  }
+}
+
+/** 清理超过有效期 + 1 小时宽限的待审文件；只在 propose / commit 时触发。 */
+function cleanupExpiredPendingFiles(ctx: ToolCtx, nowMs: number): void {
+  const dir = pendingDirOf(ctx);
+  let names: string[];
+  try {
+    names = readdirSync(dir).filter((name) => name.toLowerCase().endsWith('.json'));
+  } catch {
+    return;
+  }
+  for (const name of names) {
+    const filePath = join(dir, name);
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(readFileSync(filePath, 'utf8'));
+    } catch {
+      continue;
+    }
+    if (!isPendingMemoryFileShape(parsed)) continue;
+    const deadlines = [parsed.batch.expiresAtMs, ...parsed.entries.map((entry) => entry.expiresAtMs)];
+    const latestExpiry = Math.max(...deadlines);
+    if (nowMs > latestExpiry + PENDING_CLEANUP_GRACE_MS) {
+      try {
+        unlinkSync(filePath);
+      } catch {
+        // 已被其他进程清理或正在使用：忽略，下轮再试。
+      }
+    }
+  }
 }
 
 function newId(prefix: string, taken: (id: string) => boolean): string {
@@ -422,26 +587,32 @@ export function proposeMemory(ctx: ToolCtx, args: ProposeInput): Record<string, 
 
   const normalizedItems = rawItems.map((raw, index) => normalizeMemoryItem(ctx, raw, index));
   const nowMs = Date.now();
+  const ttlMs = resolveProposalTtlMs(ctx);
+  loadPendingFromDisk(ctx);
+  cleanupExpiredPendingFiles(ctx, nowMs);
   prunePendingStore(nowMs);
 
-  const approvalId = newId('apr', (id) => pendingBatches.has(id));
+  const approvalId = newId('apr', (id) => pendingBatches.has(id) || existsSync(pendingFilePathOf(ctx, id)));
   const batch: PendingMemoryBatch = {
     approvalId,
     itemIds: [],
     createdAtMs: nowMs,
-    expiresAtMs: nowMs + MEMORY_PROPOSAL_TTL_MS,
+    expiresAtMs: nowMs + ttlMs,
     status: 'pending',
   };
 
   const items: Array<Record<string, unknown>> = [];
   for (const item of normalizedItems) {
-    const id = newId('mem', (candidate) => pendingEntries.has(candidate));
+    const id = newId(
+      'mem',
+      (candidate) => pendingEntries.has(candidate) || existsSync(pendingFilePathOf(ctx, candidate)),
+    );
     const record: PendingMemoryEntry = {
       id,
       approvalId,
       item,
       createdAtMs: nowMs,
-      expiresAtMs: nowMs + MEMORY_PROPOSAL_TTL_MS,
+      expiresAtMs: nowMs + ttlMs,
       status: 'pending',
     };
     pendingEntries.set(id, record);
@@ -462,17 +633,28 @@ export function proposeMemory(ctx: ToolCtx, args: ProposeInput): Record<string, 
     items.push(view);
   }
   pendingBatches.set(approvalId, batch);
+  try {
+    writePendingBatchFile(ctx, approvalId, batch);
+  } catch (err) {
+    pendingBatches.delete(approvalId);
+    for (const itemId of batch.itemIds) pendingEntries.delete(itemId);
+    const message = ctx.guard.redact(err instanceof Error ? err.message : String(err));
+    throw new MemoryError(`待审条目保存到本地磁盘失败：${message}`, 'write_failed');
+  }
 
+  const ttlHours = formatTtlHours(ttlMs);
   return {
     status: 'pending',
     approvalId,
     count: items.length,
     createdAt: new Date(nowMs).toISOString(),
     expiresAt: new Date(batch.expiresAtMs).toISOString(),
-    expiresInMinutes: Math.round(MEMORY_PROPOSAL_TTL_MS / 60000),
+    expiresInMinutes: Math.round(ttlMs / 60000),
+    expiresInHours: Number(ttlHours),
     items,
     note:
-      '待审条目仅保存在进程内存，尚未落盘。请先将清单交人工确认；确认后调用 memory_commit(id) 落盘（可按单条 id 或 approvalId 整批提交）。',
+      `待审条目保存在本地磁盘，重启后仍可提交，有效期 ${ttlHours} 小时（文件：${pendingFilePathOf(ctx, approvalId)}）。` +
+      '请先将清单交人工确认；确认后调用 memory_commit(id) 落盘（可按单条 id 或 approvalId 整批提交）。',
   };
 }
 
@@ -574,6 +756,10 @@ export function commitMemory(ctx: ToolCtx, rawId: unknown): Record<string, unkno
   }
   const id = rawId.trim();
   const nowMs = Date.now();
+  // 先扫描磁盘上的待审文件补进缓存，再清理超过有效期 + 宽限的文件；
+  // 缓存保留已加载的过期记录，使过期 id 仍能给出“已过期”而不是“未知 id”。
+  loadPendingFromDisk(ctx);
+  cleanupExpiredPendingFiles(ctx, nowMs);
 
   const entriesToCommit: PendingMemoryEntry[] = [];
   let batchRecord: PendingMemoryBatch | undefined;
@@ -610,7 +796,7 @@ export function commitMemory(ctx: ToolCtx, rawId: unknown): Record<string, unkno
         detail: '未知待审 id（未经 memory_propose 生成）',
       });
       throw new MemoryError(
-        `未知的待审 id：${id}；只能提交本进程 memory_propose 生成的待审条目（不存在绕过 propose 的写入路径）`,
+        `未知的待审 id：${id}；只能提交 memory_propose 生成并保存到本地 pending 的待审条目（不存在绕过 propose 的写入路径）`,
       );
     }
     if (batch.status === 'committed') {
@@ -840,6 +1026,22 @@ export function commitMemory(ctx: ToolCtx, rawId: unknown): Record<string, unkno
   }
 
   const warnings: string[] = [];
+  // 同步更新磁盘上的待审批次文件，使重启后仍能识别“已提交”而不是回到待审状态。
+  const affectedApprovals = new Set<string>();
+  if (batchRecord) affectedApprovals.add(batchRecord.approvalId);
+  for (const entry of entriesToCommit) affectedApprovals.add(entry.approvalId);
+  for (const approvalId of affectedApprovals) {
+    const batch = pendingBatches.get(approvalId);
+    if (!batch) continue;
+    try {
+      writePendingBatchFile(ctx, approvalId, batch);
+    } catch (err) {
+      const message = ctx.guard.redact(err instanceof Error ? err.message : String(err));
+      warnings.push(`待审文件状态更新失败（不影响已落盘记忆）：${message}`);
+    }
+  }
+  cleanupExpiredPendingFiles(ctx, nowMs);
+
   const expired = collectExpiredEntries(layers, new Date(nowMs));
   if (expired.length > 0) {
     warnings.push(`检测到 ${expired.length} 条已过期条目，建议整理（压缩合并 / 清理请人工处理）`);
@@ -1014,6 +1216,9 @@ function combinedLimitReason(metrics: MemoryIndexMetrics): string {
 export function getMemoryIndex(ctx: ToolCtx): Record<string, unknown> {
   const layers = resolveMemoryLayers(ctx);
   const limits = resolveMemoryLimits(ctx.config.memory);
+  const now = new Date();
+  // 只读扫描磁盘上的待审文件，使重启 / 换进程后 memory_index 也能列出待审条目。
+  loadPendingFromDisk(ctx);
   const evaluation = evaluateMemoryLimits(layers, limits);
   const globalContent = readIndexContent(layers.global.indexPath);
   const projectContent = layers.project ? readIndexContent(layers.project.indexPath) : null;
@@ -1040,7 +1245,22 @@ export function getMemoryIndex(ctx: ToolCtx): Record<string, unknown> {
         content: '',
         ...emptyIndexMetrics(null, limits),
       };
-  const expired = collectExpiredEntries(layers, new Date());
+  const expired = collectExpiredEntries(layers, now);
+  const pendingRecords = [...pendingEntries.values()]
+    .filter((entry) => entry.status === 'pending' && now.getTime() < entry.expiresAtMs)
+    .sort((a, b) => b.createdAtMs - a.createdAtMs || a.id.localeCompare(b.id));
+  const pending = {
+    count: pendingRecords.length,
+    truncated: pendingRecords.length > PENDING_SUMMARY_LIMIT,
+    items: pendingRecords.slice(0, PENDING_SUMMARY_LIMIT).map((entry) => ({
+      id: entry.id,
+      approvalId: entry.approvalId,
+      scope: entry.item.scope,
+      topic: entry.item.requestedTopic ?? entry.topic ?? null,
+      title: entry.item.title,
+      expiresAt: new Date(entry.expiresAtMs).toISOString(),
+    })),
+  };
 
   const reasons: string[] = [];
   if (!evaluation.global.withinLimits) reasons.push('全局记忆常驻索引超过硬上限（行 / 字节 / 条目）');
@@ -1064,6 +1284,7 @@ export function getMemoryIndex(ctx: ToolCtx): Record<string, unknown> {
     compactionReasons: reasons,
     expiredCount: expired.length,
     expired: expired.slice(0, 20),
+    pending,
     warnings,
     note: '常驻索引层只含索引与指针；详情请用 memory_read(topic)，检索请用 memory_search(query)。',
   };

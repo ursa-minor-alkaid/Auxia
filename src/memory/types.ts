@@ -68,6 +68,14 @@ export interface PendingMemoryBatch {
   status: 'pending' | 'committed' | 'expired';
 }
 
+/** 落盘到全局记忆根 pending/<approvalId>.json 的待审批次文件（只含归一化后的待审条目，不含凭据明文）。 */
+export interface PendingMemoryFile {
+  version: 1;
+  approvalId: string;
+  batch: PendingMemoryBatch;
+  entries: PendingMemoryEntry[];
+}
+
 export interface MemoryIndexOver {
   lines: boolean;
   bytes: boolean;

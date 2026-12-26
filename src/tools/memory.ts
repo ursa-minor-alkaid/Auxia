@@ -44,15 +44,15 @@ function describeFailure(toolName: string, err: unknown): string {
 }
 
 const MEMORY_INDEX_DESCRIPTION = [
-  '会话开始先调用本工具！返回全局（~/.admin-assistant/memory/INDEX.md）与项目（<收件箱项目根>/resources/文档汇总/memory/INDEX.md）两份常驻索引层内容，以及计量（行数 / 字节 / 条数 / 硬上限 200 行、25KB、约 100 条）、是否需要整理提示（needsCompaction）与过期条目提示。',
-  '边界：只读取 INDEX.md（只放索引与指针，每条 1–2 行），不写入磁盘；WorkBuddy 无自动上下文注入，靠本工具 description 引导首轮调用。',
+  '会话开始先调用本工具！返回全局（~/.admin-assistant/memory/INDEX.md）与项目（<收件箱项目根>/resources/文档汇总/memory/INDEX.md）两份常驻索引层内容，以及计量（行数 / 字节 / 条数 / 硬上限 200 行、25KB、约 100 条）、是否需要整理提示（needsCompaction）、过期条目提示与当前待审条目摘要（pending：数量与至多 20 条）。',
+  '边界：只读取 INDEX.md 与待审文件（只放索引与指针，每条 1–2 行），不写入磁盘；WorkBuddy 无自动上下文注入，靠本工具 description 引导首轮调用。',
   MEMORY_SAFETY_RULE,
   WECHAT_READONLY_RULE,
   MEMORY_REVIEW_RULE,
 ].join('\n');
 
 const MEMORY_PROPOSE_DESCRIPTION = [
-  `提交待审记忆条目（1–${MEMORY_PROPOSE_MAX_ITEMS} 条），只生成待审清单 + 审批号（approvalId）与每条 id，绝不落盘；须经人工确认后再调用 memory_commit(id) 才写入记忆。`,
+  `提交待审记忆条目（1–${MEMORY_PROPOSE_MAX_ITEMS} 条），生成待审清单 + 审批号（approvalId）与每条 id，并保存到本地 pending 文件（不写 INDEX / topics）；须经人工确认后再调用 memory_commit(id) 才写入记忆。待审条目保存在本地磁盘，重启后仍可提交，有效期取 config.memory.proposalTtlHours（默认 24 小时）。`,
   '每个条目必须带齐 E3 四字段：type（偏好 / 联系人 / 常用站点 / 办事 SOP / 索引指针）、source（人工 / 邮件 / 微信 / 网页；外部来源必须给出归档文件路径 source_path）、updated_at（ISO 日期）、expires_at（ISO 日期或 never），缺一直接拒绝；另需 content（提炼后的内容，单条上限 400 字符，超限拒绝）。',
   'scope 可选 global（默认）或 project；topic 可选（主题文件名基）。',
   MEMORY_SAFETY_RULE,
@@ -60,7 +60,7 @@ const MEMORY_PROPOSE_DESCRIPTION = [
 ].join('\n');
 
 const MEMORY_COMMIT_DESCRIPTION = [
-  '人工确认待审清单后调用：只接受本进程 memory_propose 生成的待审条目 id（或 approvalId 整批提交），未 propose 的未知 id、已过期 id、已提交 id 一律拒绝；不存在绕过 propose 的直接写入路径。',
+  '人工确认待审清单后调用：只接受 memory_propose 生成并保存到本地 pending 文件的待审条目 id（或 approvalId 整批提交），未 propose 的未知 id、已过期 id、已提交 id 一律拒绝；不存在绕过 propose 的直接写入路径（进程重启或换进程后仍可提交）。',
   '先由无人值守上下文守卫本地拒绝（AA_UNATTENDED 非空时 memory_commit 会被拒绝并写审计）；落盘后写入 topics/<主题>.md（frontmatter 含 type / source / updated_at / expires_at 四字段）与 INDEX.md 索引行，外部来源另在 sources/ 写只含路径指针的文件（不含原文），并写审计日志。',
   '存在过期条目只告警、不拦截写入；仅当追加索引后超过常驻层硬上限（默认 200 行 / 25KB / 约 100 条，config.memory 可覆盖；按层与全局+项目合计判断，与 memory_index 口径一致）时才暂停写入并明确提示需要人工整理，不静默丢弃任何条目。',
   MEMORY_SAFETY_RULE,

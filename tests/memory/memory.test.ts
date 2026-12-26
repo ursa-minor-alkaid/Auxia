@@ -97,7 +97,7 @@ describe('记忆管理域', () => {
     return { env, ctx, tools: buildTools(ctx) };
   }
 
-  it('memory_propose 后磁盘零变化，待审条目带审批号与清单', async () => {
+  it('memory_propose 只写本地待审文件，不写 INDEX / topics / 审计，待审条目带审批号与清单', async () => {
     const { env, tools } = setup();
     const before = snapshotTree(env.root);
 
@@ -124,12 +124,35 @@ describe('记忆管理域', () => {
     expect(res.json?.items?.[0]?.source).toBe('人工');
     expect(res.json?.items?.[0]?.updated_at).toBe('2026-12-25');
     expect(res.json?.items?.[0]?.expires_at).toBe('never');
-    expect(res.json?.note).toContain('尚未落盘');
+    expect(res.json?.note).toContain('待审条目保存在本地磁盘，重启后仍可提交，有效期 24 小时');
 
-    // 关键断言：propose 不创建任何目录、文件、审计日志。
-    expect(snapshotTree(env.root)).toEqual(before);
+    // 关键断言：propose 只创建 pending 文件，不写 INDEX / topics / sources / 审计日志。
+    const approvalId = res.json?.approvalId as string;
+    const after = snapshotTree(env.root);
+    const added = Object.keys(after).filter((key) => !(key in before)).sort();
+    expect(added).toEqual(
+      [
+        'admin-home/',
+        'admin-home/memory/',
+        'admin-home/memory/pending/',
+        `admin-home/memory/pending/${approvalId}.json`,
+      ].sort(),
+    );
     expect(existsSync(join(env.home, 'memory', 'INDEX.md'))).toBe(false);
+    expect(existsSync(join(env.home, 'memory', 'topics'))).toBe(false);
+    expect(existsSync(join(env.home, 'memory', 'sources'))).toBe(false);
     expect(existsSync(join(env.home, 'audit.log'))).toBe(false);
+
+    // 待审文件只含归一化后的条目（E3 四字段 + 审批号），不含任何凭据明文。
+    const pendingFile = join(env.home, 'memory', 'pending', `${approvalId}.json`);
+    const stored = JSON.parse(readFileSync(pendingFile, 'utf8')) as Record<string, any>;
+    expect(stored.approvalId).toBe(approvalId);
+    expect(stored.batch.approvalId).toBe(approvalId);
+    expect(stored.batch.status).toBe('pending');
+    expect(stored.entries).toHaveLength(2);
+    expect(stored.entries[0].item.title).toBe('报销习惯');
+    expect(stored.entries[0].item.type).toBe('偏好');
+    expect(stored.entries[0].item.scope).toBe('global');
   });
 
   it('缺任一 E3 字段、外部来源缺归档路径、超长或含明文凭据一律拒绝', async () => {
@@ -243,12 +266,21 @@ describe('记忆管理域', () => {
     vi.setSystemTime(new Date('2026-12-25T10:00:00Z'));
     const proposed = await call(tools, 'memory_propose', { items: [validItem()] });
     const id = proposed.json?.items?.[0]?.id as string;
-    vi.advanceTimersByTime(31 * 60 * 1000);
+    const pendingFile = join(
+      env.home,
+      'memory',
+      'pending',
+      `${proposed.json?.approvalId as string}.json`,
+    );
+    expect(existsSync(pendingFile)).toBe(true);
+    vi.advanceTimersByTime(26 * 60 * 60 * 1000);
     const expired = await call(tools, 'memory_commit', { id });
     vi.useRealTimers();
 
     expect(expired.isError).toBe(true);
     expect(expired.text).toContain('过期');
+    // 超过有效期 + 1 小时宽限的待审文件在提交时被清理。
+    expect(existsSync(pendingFile)).toBe(false);
     expect(existsSync(join(env.home, 'memory', 'INDEX.md'))).toBe(false);
     expect(readAudit(env).some((r) => r.action === 'memory_commit' && r.result === 'rejected')).toBe(true);
   });
@@ -263,6 +295,13 @@ describe('记忆管理域', () => {
     const proposed = await call(tools, 'memory_propose', { items: [validItem()] });
     expect(proposed.isError).toBe(false);
     const id = proposed.json?.items?.[0]?.id as string;
+    const pendingFile = join(
+      env.home,
+      'memory',
+      'pending',
+      `${proposed.json?.approvalId as string}.json`,
+    );
+    expect(existsSync(pendingFile)).toBe(true);
 
     const committed = await call(tools, 'memory_commit', { id });
     expect(committed.isError).toBe(true);
@@ -279,6 +318,8 @@ describe('记忆管理域', () => {
     ).toBe(true);
     expect(existsSync(join(env.home, 'memory', 'INDEX.md'))).toBe(false);
     expect(existsSync(join(env.home, 'memory', 'topics'))).toBe(false);
+    // 被拒绝后待审文件仍保留，可在人工值守时再提交。
+    expect(existsSync(pendingFile)).toBe(true);
   });
 
   it('超限时暂停写入、不静默丢弃、不改写 INDEX，并提示人工整理', async () => {
@@ -739,6 +780,140 @@ describe('记忆管理域', () => {
     expect(indexRes.json?.global?.entries).toBe(1);
     expect(indexRes.json?.project?.entries).toBe(1);
     expect(indexRes.json?.combined?.entries).toBe(2);
+  });
+
+  it('提议后模拟重启仍可提交，memory_index.pending 列出待审条目摘要', async () => {
+    const { tools } = setup();
+    const proposed = await call(tools, 'memory_propose', {
+      items: [
+        validItem({ title: '待审一', content: '待审内容一', topic: '待审主题' }),
+        validItem({ title: '待审二', content: '待审内容二', scope: 'project' }),
+      ],
+    });
+    expect(proposed.isError).toBe(false);
+    const approvalId = proposed.json?.approvalId as string;
+    const firstId = proposed.json?.items?.[0]?.id as string;
+    const secondId = proposed.json?.items?.[1]?.id as string;
+
+    // 模拟进程重启：清空内存缓存，只靠磁盘待审文件恢复。
+    resetMemoryPendingStore();
+
+    const indexAfterReset = await call(tools, 'memory_index', {});
+    expect(indexAfterReset.isError).toBe(false);
+    expect(indexAfterReset.json?.pending?.count).toBe(2);
+    expect(indexAfterReset.json?.pending?.truncated).toBe(false);
+    const summaries = indexAfterReset.json?.pending?.items as Array<Record<string, unknown>>;
+    expect(summaries).toHaveLength(2);
+    const firstSummary = summaries.find((item) => item.id === firstId);
+    expect(firstSummary).toMatchObject({
+      id: firstId,
+      approvalId,
+      scope: 'global',
+      topic: '待审主题',
+      title: '待审一',
+    });
+    expect(typeof firstSummary?.expiresAt).toBe('string');
+    expect(Number.isFinite(Date.parse(firstSummary?.expiresAt as string))).toBe(true);
+    const secondSummary = summaries.find((item) => item.id === secondId);
+    expect(secondSummary).toMatchObject({
+      id: secondId,
+      approvalId,
+      scope: 'project',
+      topic: null,
+      title: '待审二',
+    });
+
+    // 重启后按单条 id 提交仍成功。
+    const committed = await call(tools, 'memory_commit', { id: firstId });
+    expect(committed.isError).toBe(false);
+    expect(committed.json?.topic).toBe('待审主题');
+
+    resetMemoryPendingStore();
+    const remaining = await call(tools, 'memory_index', {});
+    expect(remaining.json?.pending?.count).toBe(1);
+    expect(remaining.json?.pending?.items?.[0]?.id).toBe(secondId);
+
+    // 重启后按 approvalId 提交剩余条目成功。
+    resetMemoryPendingStore();
+    const committedRest = await call(tools, 'memory_commit', { id: approvalId });
+    expect(committedRest.isError).toBe(false);
+    expect(committedRest.json?.committedCount).toBe(1);
+
+    // 重启后重复提交仍被识别为“已提交”（状态已写回 pending 文件）。
+    resetMemoryPendingStore();
+    const duplicateEntry = await call(tools, 'memory_commit', { id: firstId });
+    expect(duplicateEntry.isError).toBe(true);
+    expect(duplicateEntry.text).toContain('已提交');
+    const duplicateBatch = await call(tools, 'memory_commit', { id: approvalId });
+    expect(duplicateBatch.isError).toBe(true);
+    expect(duplicateBatch.text).toContain('已提交');
+
+    const done = await call(tools, 'memory_index', {});
+    expect(done.json?.pending?.count).toBe(0);
+  });
+
+  it('配置 memory.proposalTtlHours 生效：过期的待审文件被拒绝并在清理宽限后被移除', async () => {
+    const env = makeTestEnv();
+    cleanups.push(env.cleanup);
+    writeJson(env.configPath, {
+      inboxProjectRoot: env.inbox,
+      accounts: [],
+      wechat: { sourceDirs: [], layout: '3x' },
+      memory: { proposalTtlHours: 1 },
+    });
+    const ctx = makeCtx(env.env);
+    const tools = buildTools(ctx);
+
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-25T10:00:00Z'));
+    const proposed = await call(tools, 'memory_propose', { items: [validItem()] });
+    expect(proposed.isError).toBe(false);
+    expect(proposed.json?.note).toContain('有效期 1 小时');
+    const createdAt = Date.parse(proposed.json?.createdAt as string);
+    const expiresAt = Date.parse(proposed.json?.expiresAt as string);
+    expect(expiresAt - createdAt).toBe(60 * 60 * 1000);
+    expect(proposed.json?.expiresInMinutes).toBe(60);
+    const approvalId = proposed.json?.approvalId as string;
+    const pendingFile = join(env.home, 'memory', 'pending', `${approvalId}.json`);
+
+    // 1.5 小时后：超过配置的 1 小时有效期（默认 24 小时则不会过期），提交被拒绝。
+    resetMemoryPendingStore();
+    vi.advanceTimersByTime(90 * 60 * 1000);
+    const expired = await call(tools, 'memory_commit', { id: approvalId });
+    expect(expired.isError).toBe(true);
+    expect(expired.text).toContain('过期');
+    expect(existsSync(pendingFile)).toBe(true); // 仍在 1 小时清理宽限内
+    expect(existsSync(join(env.home, 'memory', 'INDEX.md'))).toBe(false);
+
+    // 再过 1 小时（超过有效期 + 1 小时宽限），下一次 propose 时清理旧文件。
+    vi.advanceTimersByTime(60 * 60 * 1000);
+    resetMemoryPendingStore();
+    const another = await call(tools, 'memory_propose', {
+      items: [validItem({ title: '新条目', content: '新条目内容' })],
+    });
+    expect(another.isError).toBe(false);
+    expect(existsSync(pendingFile)).toBe(false);
+    vi.useRealTimers();
+  });
+
+  it('memory_index.pending 至多返回 20 条摘要并标记 truncated', async () => {
+    const { tools } = setup();
+    for (let batch = 0; batch < 2; batch += 1) {
+      const count = batch === 0 ? 20 : 2;
+      const items = Array.from({ length: count }, (_, index) =>
+        validItem({
+          title: `待审-${batch}-${index}`,
+          content: `待审内容-${batch}-${index}`,
+        }),
+      );
+      const res = await call(tools, 'memory_propose', { items });
+      expect(res.isError).toBe(false);
+    }
+    resetMemoryPendingStore();
+    const indexRes = await call(tools, 'memory_index', {});
+    expect(indexRes.json?.pending?.count).toBe(22);
+    expect(indexRes.json?.pending?.items).toHaveLength(20);
+    expect(indexRes.json?.pending?.truncated).toBe(true);
   });
 
   it('对话式外部内容条目只能经 propose 进入待审，不存在绕过 propose 的写入路径', async () => {
