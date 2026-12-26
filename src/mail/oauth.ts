@@ -4,18 +4,44 @@
 // 绝不打印任何 token / 授权码；只输出授权 URL 与最终 token 文件路径。
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
-import { dirname } from 'node:path';
 import { CodeChallengeMethod, OAuth2Client } from 'google-auth-library';
 import type { MailAccountConfig } from '../core/config.js';
 import type { ToolCtx } from '../tools/types.js';
 import { AuthConfigError } from './errors.js';
-import { OUTLOOK_SCOPES, createMsalApp } from './providers/outlook.js';
+import {
+  normalizeOutlookClientId,
+  promptOutlookClientId,
+  renderOutlookRegistrationSteps,
+} from './outlook-setup.js';
+import { OUTLOOK_SCOPES, createMsalApp, writeMsalCacheWithClientId } from './providers/outlook.js';
 import { GMAIL_READONLY_SCOPE } from './providers/gmail.js';
-import { clearRefreshFailed, resolveOAuthSettings, writeTokenFile } from './secret.js';
+import {
+  clearRefreshFailed,
+  readConfiguredClientId,
+  resolveOAuthSettings,
+  resolveTokenPath,
+  saveOAuthClientId,
+  writeTokenFile,
+} from './secret.js';
 
-export type AccountAuthResult = { kind: 'gmail' | 'outlook'; tokenPath: string } | { kind: 'imap'; message: string };
+export type AccountAuthResult =
+  | { kind: 'gmail' | 'outlook'; tokenPath: string }
+  | { kind: 'imap'; message: string }
+  | { kind: 'cancelled' };
+
+export interface AccountAuthOptions {
+  /** 命令行 `--client-id` 传入的客户端 ID（Outlook 非交互场景使用）。 */
+  clientIdFlag?: string;
+  /** stdin 是否交互终端；默认取 process.stdin.isTTY。 */
+  isTTY?: boolean;
+  input?: NodeJS.ReadableStream;
+  output?: NodeJS.WritableStream;
+  /** 打印注册步骤 / 提示；默认写 stdout。 */
+  print?: (text: string) => void;
+  /** 可注入授权函数，便于测试 mock。 */
+  authorizeOutlook?: (ctx: ToolCtx, account: MailAccountConfig) => Promise<{ tokenPath: string }>;
+}
 
 function launchBrowser(command: string, args: string[]): void {
   try {
@@ -143,12 +169,55 @@ export async function authorizeOutlook(ctx: ToolCtx, account: MailAccountConfig)
     errorTemplate: '<h1>授权失败，请回到终端查看。</h1>',
   });
   if (!result?.accessToken) throw new AuthConfigError('授权未返回访问令牌');
-  if (!existsSync(settings.tokenPath)) {
-    mkdirSync(dirname(settings.tokenPath), { recursive: true });
-    writeFileSync(settings.tokenPath, pca.getTokenCache().serialize(), { encoding: 'utf8', mode: 0o600 });
-  }
+  // 首次授权时 token 文件里可能只有刚保存的 client_id，这里把 MSAL 缓存合并进去而不是跳过写入
+  writeMsalCacheWithClientId(settings.tokenPath, pca.getTokenCache().serialize());
   clearRefreshFailed(settings.tokenPath);
   return { tokenPath: settings.tokenPath };
+}
+
+/**
+ * Outlook 缺客户端 ID 时的准备步骤：
+ * --client-id 优先校验并保存；否则打印注册步骤，交互终端里提示粘贴 GUID 并保存到 token 文件。
+ * 非交互终端只打印指引并抛错，不阻塞等待输入；用户直接回车返回 cancelled。
+ */
+export async function ensureOutlookClientId(
+  ctx: ToolCtx,
+  account: MailAccountConfig,
+  options: AccountAuthOptions = {},
+): Promise<{ kind: 'ready' } | { kind: 'cancelled' }> {
+  const print = options.print ?? ((text: string) => process.stdout.write(`${text}\n`));
+  const tokenPath = resolveTokenPath(ctx, account);
+
+  if (options.clientIdFlag !== undefined) {
+    const normalized = normalizeOutlookClientId(options.clientIdFlag);
+    if (normalized === null) {
+      print(renderOutlookRegistrationSteps());
+      throw new AuthConfigError('--client-id 不是合法的「应用程序(客户端) ID」（应为 8-4-4-4-12 的 GUID）');
+    }
+    saveOAuthClientId(tokenPath, normalized);
+    return { kind: 'ready' };
+  }
+
+  if (readConfiguredClientId(ctx, account) !== '') return { kind: 'ready' };
+
+  print(renderOutlookRegistrationSteps());
+  const isTTY = options.isTTY ?? Boolean(process.stdin.isTTY);
+  if (!isTTY) {
+    throw new AuthConfigError(
+      '当前不是交互终端，无法读取「应用程序(客户端) ID」：请在终端重新运行授权命令，或使用 --client-id <GUID> 参数',
+    );
+  }
+  const prompted = await promptOutlookClientId({
+    input: options.input ?? process.stdin,
+    output: options.output ?? process.stdout,
+  });
+  if (prompted.kind === 'cancelled') {
+    print('已取消授权。');
+    return { kind: 'cancelled' };
+  }
+  saveOAuthClientId(tokenPath, prompted.clientId);
+  print(`已保存客户端 ID 到：${tokenPath}`);
+  return { kind: 'ready' };
 }
 
 /** IMAP 账号的授权说明：按 imap.host 区分 QQ / Gmail / 其它主机；不读取也不回显任何凭据。 */
@@ -164,7 +233,11 @@ export function imapAuthMessage(account: MailAccountConfig): string {
   return 'IMAP 账号使用授权码或应用专用密码，不走交互式 OAuth：请在邮箱网页版开启 IMAP 并生成授权码 / 应用专用密码，写入账号 secretRef 指向的文件或环境变量（本工具不读取、不回显凭据）。';
 }
 
-export async function runAccountAuth(ctx: ToolCtx, account: MailAccountConfig): Promise<AccountAuthResult> {
+export async function runAccountAuth(
+  ctx: ToolCtx,
+  account: MailAccountConfig,
+  options: AccountAuthOptions = {},
+): Promise<AccountAuthResult> {
   if (account.provider === 'imap') {
     return {
       kind: 'imap',
@@ -175,6 +248,9 @@ export async function runAccountAuth(ctx: ToolCtx, account: MailAccountConfig): 
     const { tokenPath } = await authorizeGmail(ctx, account);
     return { kind: 'gmail', tokenPath };
   }
-  const { tokenPath } = await authorizeOutlook(ctx, account);
+  const prepared = await ensureOutlookClientId(ctx, account, options);
+  if (prepared.kind === 'cancelled') return { kind: 'cancelled' };
+  const authorize = options.authorizeOutlook ?? authorizeOutlook;
+  const { tokenPath } = await authorize(ctx, account);
   return { kind: 'outlook', tokenPath };
 }

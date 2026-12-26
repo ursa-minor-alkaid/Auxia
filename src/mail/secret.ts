@@ -114,6 +114,29 @@ function readOAuthConfig(account: MailAccountConfig): MailOAuthConfig {
   return {};
 }
 
+function pickClientId(oauth: MailOAuthConfig, tokenData: Record<string, unknown>): string {
+  return typeof oauth.clientId === 'string' && oauth.clientId.trim() !== ''
+    ? oauth.clientId.trim()
+    : typeof tokenData.client_id === 'string'
+      ? tokenData.client_id.trim()
+      : '';
+}
+
+/** 读取账号已配置或已保存到 token 文件的 clientId；都没有时返回空字符串（不抛错）。 */
+export function readConfiguredClientId(ctx: ToolCtx, account: MailAccountConfig): string {
+  const oauth = readOAuthConfig(account);
+  const tokenData = readTokenFile(resolveTokenPath(ctx, account)) ?? {};
+  return pickClientId(oauth, tokenData);
+}
+
+/** 把 client_id 合并写入账号 token 文件（原子写、权限 0600；已有 JSON 对象时保留其它字段）。 */
+export function saveOAuthClientId(tokenPath: string, clientId: string): void {
+  const existing = readTokenFile(tokenPath);
+  const next: Record<string, unknown> = existing ? { ...existing } : {};
+  next.client_id = clientId;
+  writeTokenFile(tokenPath, next);
+}
+
 export interface OAuthSettings {
   tokenPath: string;
   clientId: string;
@@ -138,12 +161,7 @@ export function resolveOAuthSettings(ctx: ToolCtx, account: MailAccountConfig): 
   const tokenPath = resolveTokenPath(ctx, account);
   const tokenData = readTokenFile(tokenPath) ?? {};
 
-  const clientIdRaw =
-    typeof oauth.clientId === 'string' && oauth.clientId.trim() !== ''
-      ? oauth.clientId.trim()
-      : typeof tokenData.client_id === 'string'
-        ? tokenData.client_id.trim()
-        : '';
+  const clientIdRaw = pickClientId(oauth, tokenData);
   if (clientIdRaw === '') {
     throw new AuthConfigError(
       '缺少 OAuth 客户端配置：请在账号配置中提供 oauth.clientId（Gmail 另需 oauth.clientSecretRef）',

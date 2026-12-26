@@ -206,7 +206,7 @@ export class RealImapApi implements ImapApi {
       );
     } catch (err) {
       if (isFrequencyLimitedError(err)) {
-        throw new ProviderError('QQ 邮箱频率限制（550），退避重试后仍失败，请稍后再试');
+        throw new ProviderError(`${this.host} 频率限制（550），退避重试后仍失败，请稍后再试`);
       }
       if (isImapAuthError(err)) {
         throw new CredentialError('IMAP 认证失败（请检查授权码，或重新生成授权码后重试）');

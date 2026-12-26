@@ -2,7 +2,7 @@
 
 为个人行政事务（多邮箱、微信文件、大量网站登录与在线表单）提供一套跑在现有 AI Agent 桌面软件里的助手能力：把邮件与微信文件归档到本地供后续按需查看，把常用密码安全地用于网站登录，并维护一套人和 AI 都能快速定位的记忆。
 
-**当前状态**：M0（骨架与接入）+ M1（归档三件套）**已编码完成**。`npm run typecheck`、`npm test`（92 项通过，1 项真实账号集成测试按设计跳过）、`npm run build`（Node SEA 单文件 `dist/admin-assistant.exe`）、`npm run test:artifact`（产物 stdio 冒烟）全部通过。M2（凭据与登录）与 M3（打磨）**未开始**。
+**当前状态**：M0（骨架与接入）+ M1（归档三件套）**已编码完成**。`npm run typecheck`、`npm test`（103 项通过，1 项真实账号集成测试按设计跳过）、`npm run build`（Node SEA 单文件 `dist/admin-assistant.exe`）、`npm run test:artifact`（产物 stdio 冒烟）全部通过。M2（凭据与登录）与 M3（打磨）**未开始**。
 
 > 真机验收仍有缺口：三邮箱需要真实账号与 OAuth 应用、微信需要真实数据目录、WorkBuddy 桌面端接入未验证。zcode 与 CodeBuddy IDE 已实测连通（CodeBuddy 需对 `command` 多转义一层，见 docs/host-config/）。详见下文「已知问题与未验证项」。
 
@@ -71,7 +71,7 @@ docs/host-config/         三家宿主接入配置示例与字段依据
 | `npm test` | vitest 全量 |
 | `npm run build` | 打包 `dist/admin-assistant.exe`（Node SEA，自包含） |
 | `npm run test:artifact` | 真实 spawn 产物的 stdio 冒烟 |
-| `npm run auth -- <accountId>` | 交互式授权（OAuth 走回环地址；IMAP 按 `imap.host` 输出 QQ / Gmail / 通用授权指引），不回显任何凭据 |
+| `npm run auth -- <accountId> [--client-id <GUID>]` | 交互式授权（OAuth 走回环地址；Outlook 缺客户端 ID 时打印注册步骤并提示粘贴 GUID，非交互可用 `--client-id`；IMAP 按 `imap.host` 输出 QQ / Gmail / 通用授权指引），不回显任何凭据 |
 
 ### 配置
 
@@ -102,6 +102,35 @@ docs/host-config/         三家宿主接入配置示例与字段依据
   }
   ```
 
+- **Outlook 只能走 OAuth**：个人 Outlook.com / Hotmail / Live 账号与 Microsoft 365 工作 / 学校账号都已强制关闭 IMAP 的密码登录（账号密码和应用密码都登不上），因此必须一次性注册一个微软应用并用 `provider: "outlook"` 授权。授权后令牌有效期 90 天，每次使用会自动换发新令牌；只要 90 天内用过一次就不必重新登录。
+  - 注册步骤（与 CLI 打印的文案共用 `src/mail/outlook-setup.ts` 中的同一个导出常量）：
+    1. 浏览器打开 https://entra.microsoft.com ，用要归档的微软账号登录（个人 Outlook / Hotmail / Live 账号，或公司 / 学校账号都可以）。个人账号如果提示没有目录 / 租户，按页面引导创建一个（免费）。
+    2. 左侧「应用注册」→「新注册」。名称随意；「支持的帐户类型」选「任何组织目录中的帐户和个人 Microsoft 帐户」；点「注册」。
+    3. 左侧「身份验证」→「添加平台」→ 选「移动和桌面应用程序」→ 在重定向 URI 里勾选 `http://localhost` →「配置」。
+    4. 同一页往下，「高级设置」→「允许公共客户端流」选「是」→「保存」。
+    5. （建议）左侧「API 权限」→「添加权限」→ Microsoft Graph →「委托的权限」→ 勾选 `Mail.Read`、`User.Read`、`offline_access`。
+    6. 左侧「概述」，复制「应用程序(客户端) ID」。
+  - 配置示例（`clientId` 也可留空，首次运行授权命令时按提示粘贴并保存到 token 文件）：
+    ```json
+    {
+      "inboxProjectRoot": "D:/项目/收件箱",
+      "proxy": "http://127.0.0.1:7890",
+      "accounts": [
+        {
+          "id": "outlook-main",
+          "provider": "outlook",
+          "address": "someone@outlook.com",
+          "secretRef": { "type": "file", "path": "~/.admin-assistant/tokens/outlook-main.json" },
+          "oauth": { "clientId": "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx" }
+        }
+      ],
+      "wechat": { "sourceDirs": [], "layout": "3x" }
+    }
+    ```
+  - 运行 `npm run auth -- outlook-main` 完成浏览器登录；缺客户端 ID 时会打印注册步骤并提示粘贴（直接回车退出）。非交互场景可用 `npm run auth -- outlook-main --client-id <应用程序(客户端) ID>`。
+  - 个人账号登录 entra.microsoft.com 时若提示没有目录 / 租户，按页面引导创建一个（免费）；创建时是否需要额外验证（如手机号）没查到确切说法，以页面为准。
+  - 浏览器登录页本身也必须能访问 `login.microsoftonline.com`：本机直连不通时，除了在配置里加 `"proxy"`，还要确认浏览器的系统代理已开启（否则终端请求能走代理，浏览器仍打不开登录页）。
+
 - **本地代理**：顶层 `"proxy": "http://127.0.0.1:7890"` 可选，账号级同名字段可覆盖；仅支持 `http` / `https` / `socks` / `socks4` / `socks4a` / `socks5` 的无认证本地代理，带用户名或密码的代理地址会被配置校验拒绝（明文凭据不得写入配置）。
   - 走代理的流量：`provider: "imap"` 账号的 IMAP 连接；Outlook 的 MSAL 登录与令牌请求。
   - 不走代理：Microsoft Graph 数据请求（本机可直连，本轮不强制走代理）；Gmail OAuth / API 请求与 Graph 一样保持系统原有网络路径。
@@ -122,7 +151,7 @@ docs/host-config/         三家宿主接入配置示例与字段依据
 
 ### 已知问题与未验证项
 
-- **三邮箱真机接入未验证**（本机无账号）：Gmail / Outlook / QQ 的授权、token 自动续期、限流与各服务商错误码均未实测；同步、游标回退、编码、检索等逻辑用假 provider 与 MIME 夹具覆盖。Gmail「应用专用密码 + IMAP」与经本地代理的 MSAL 登录 / 令牌续期同样只验证了配置、连接选项与单元测试，未用真实账号与代理端到端跑通。
+- **三邮箱真机接入未验证**（本机无账号）：Gmail / Outlook / QQ 的授权、token 自动续期、限流与各服务商错误码均未实测；同步、游标回退、编码、检索等逻辑用假 provider 与 MIME 夹具覆盖。Gmail「应用专用密码 + IMAP」与经本地代理的 MSAL 登录 / 令牌续期同样只验证了配置、连接选项与单元测试，未用真实账号与代理端到端跑通。Outlook 的 client ID 引导、注册步骤打印与常见报错中文提示只做了单元测试（mocked 授权函数），未用真实账号端到端登录。
 - **微信真实目录形态未实测**（本机无微信数据目录）：用仿真目录验证了只读复制、排除、去重与待重试；未完成标记目前只排除 `.tmp`，若实测出现 `*.part` 等形态需补充。
 - **WorkBuddy 桌面端接入未验证**；其 stdio 配置只写官方 schema 确认的键。
 - **zcode 与 CodeBuddy IDE 已实测连通**：CodeBuddy 侧日志 `fetched 16 tools`、代理工具数 52→68，但 `command` 必须多转义一层反斜杠（IDE worker 会把 `command` 当 shell 字符串解析，单反斜杠被吃掉）；`scope=user blocked by strict MCP config` 日志是设计如此，不是被禁用。旧会话可能缓存不刷新，新开会话确认。WorkBuddy 桌面端仍未配置验证。

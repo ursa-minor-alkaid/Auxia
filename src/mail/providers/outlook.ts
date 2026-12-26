@@ -2,8 +2,7 @@
 // 同步逻辑基于 Graph deltaLink 增量 / 410（syncStateNotFound）回退全量。
 // 仅收件箱：delta 走 /me/mailFolders/inbox/messages/delta（Graph 官方按文件夹 delta 的 well-known 名 inbox）。
 // 注意：msal-node 没有 SerializableTokenCache 类（那是 MSAL Python 的），这里用 TokenCache serializer + cachePlugin。
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { dirname } from 'node:path';
+import { existsSync, readFileSync } from 'node:fs';
 import { PublicClientApplication, type AuthenticationResult, type ICachePlugin } from '@azure/msal-node';
 import type { MailAccountConfig } from '../../core/config.js';
 import type { ToolCtx } from '../../tools/types.js';
@@ -12,7 +11,9 @@ import { createProxyNetworkClient } from '../proxy.js';
 import {
   clearRefreshFailed,
   markRefreshFailed,
+  readTokenFile,
   resolveOAuthSettings,
+  writeTokenFile,
   type OAuthSettings,
 } from '../secret.js';
 import type { ProviderSyncResult } from '../types.js';
@@ -37,6 +38,26 @@ export function isLegacyFullMailboxDeltaLink(deltaLink: string): boolean {
   }
 }
 
+/**
+ * 写入 MSAL token 缓存（原子写、权限 0600），并保留同一文件里已有的 client_id：
+ * CLI 首次授权的交互引导会把 client_id 存在这个 token 文件里，缓存写回时不能把它覆盖掉。
+ */
+export function writeMsalCacheWithClientId(tokenPath: string, serialized: string): void {
+  const existing = readTokenFile(tokenPath);
+  const existingClientId = typeof existing?.client_id === 'string' ? existing.client_id.trim() : '';
+  let record: Record<string, unknown> = {};
+  try {
+    const parsed: unknown = JSON.parse(serialized);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      record = parsed as Record<string, unknown>;
+    }
+  } catch {
+    record = {};
+  }
+  if (existingClientId !== '') record.client_id = existingClientId;
+  writeTokenFile(tokenPath, record);
+}
+
 export function createMsalApp(settings: OAuthSettings): PublicClientApplication {
   const cachePlugin: ICachePlugin = {
     beforeCacheAccess: async (cacheContext) => {
@@ -51,8 +72,7 @@ export function createMsalApp(settings: OAuthSettings): PublicClientApplication 
     },
     afterCacheAccess: async (cacheContext) => {
       if (cacheContext.cacheHasChanged) {
-        mkdirSync(dirname(settings.tokenPath), { recursive: true });
-        writeFileSync(settings.tokenPath, cacheContext.tokenCache.serialize(), { encoding: 'utf8', mode: 0o600 });
+        writeMsalCacheWithClientId(settings.tokenPath, cacheContext.tokenCache.serialize());
       }
     },
   };

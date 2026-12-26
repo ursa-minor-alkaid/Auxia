@@ -1,5 +1,6 @@
 // CLI 授权入口形态验证：IMAP 只给授权码指引、不读取/不回显凭据；缺账号参数给出用法。
 import { execFile } from 'node:child_process';
+import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { afterEach, describe, expect, it } from 'vitest';
 import { makeMailTestEnv, type MailTestEnv } from './fixtures.js';
@@ -91,5 +92,47 @@ describe('src/cli/auth.ts 授权 CLI', () => {
     const missing = await runCli(['nope'], { ...process.env, AA_CONFIG: env.env.configPath, AA_HOME: env.env.home });
     expect(missing.code).not.toBe(0);
     expect(missing.stderr).toContain('未找到账号');
+  });
+
+  it('Outlook 缺客户端 ID 且非交互终端：打印注册步骤并报错，不阻塞等待输入', async () => {
+    const env = makeMailTestEnv((testEnv) => [
+      {
+        id: 'outlook-cli',
+        provider: 'outlook',
+        address: 'someone@outlook.com',
+        secretRef: { type: 'file', path: join(testEnv.home, 'tokens', 'outlook-cli.json') },
+      },
+    ]);
+    envs.push(env);
+    const result = await runCli(['outlook-cli'], {
+      ...process.env,
+      AA_CONFIG: env.env.configPath,
+      AA_HOME: env.env.home,
+    });
+    expect(result.code).not.toBe(0);
+    expect(result.stdout).toContain('entra.microsoft.com');
+    expect(result.stdout).toContain('允许公共客户端流');
+    expect(result.stderr).toContain('--client-id');
+    expect(result.stderr).not.toContain('授权完成');
+  });
+
+  it('Outlook --client-id 不是合法 GUID 时打印步骤并以中文错误退出', async () => {
+    const env = makeMailTestEnv((testEnv) => [
+      {
+        id: 'outlook-cli',
+        provider: 'outlook',
+        address: 'someone@outlook.com',
+        secretRef: { type: 'file', path: join(testEnv.home, 'tokens', 'outlook-cli.json') },
+      },
+    ]);
+    envs.push(env);
+    const result = await runCli(['outlook-cli', '--client-id', 'not-a-guid'], {
+      ...process.env,
+      AA_CONFIG: env.env.configPath,
+      AA_HOME: env.env.home,
+    });
+    expect(result.code).not.toBe(0);
+    expect(result.stdout).toContain('entra.microsoft.com');
+    expect(result.stderr).toContain('--client-id');
   });
 });
