@@ -93,7 +93,7 @@ Auxia/
 ## 快速开始
 
 1. **环境**：Node.js ≥ 22.5.0 与 npm。项目按 Windows 设计，在 Windows 10 上开发与测试；微信归档面向 PC 微信的目录结构。
-2. **构建**：`npm install` → `npm run build`，得到两个自包含的单文件可执行 `dist/admin-assistant.exe` 与 `dist/memory-mcp.exe`（Node SEA，运行时不依赖本机是否装了 Node）；SEA 不可用时退化为 `dist/index.cjs` + `admin-assistant.cmd`、`dist/index-memory.cjs` + `memory-mcp.cmd`。`dist/` 不入库。
+2. **构建**：`npm install` → `npm run build`，得到两个自包含的单文件可执行 `dist/admin-assistant.exe` 与 `dist/memory-mcp.exe`（Node SEA，运行时不依赖本机是否装了 Node）；SEA 不可用时退化为 `dist/index.cjs` + `admin-assistant.cmd`、`dist/index-memory.cjs` + `memory-mcp.cmd`。`dist/` 不入库。把产物复制到固定目录（如 `D:\tools\admin-assistant\`）再接入宿主时，**两个 exe 要一并复制**：只放旧的 `admin-assistant.exe` 会让 `memory` server 连不上（报错的鉴别见 [host-config/README.md](host-config/README.md) 与 [04-经验与避坑清单.md](04-经验与避坑清单.md) B30）。
 3. **检查**：`npm run typecheck`、`npm test`、`npm run test:artifact`（真实拉起两个产物做 stdio 冒烟）。
 4. **配置行政助手**：写 `~/.admin-assistant/config.json`（或用环境变量 `AA_CONFIG` 指向别处）。凭据不写进配置，只写引用：
 
@@ -135,7 +135,7 @@ Auxia/
 | [01-需求基线.md](01-需求基线.md) | 决策台账 D1–D31、五项需求的验收要点、能力契约 C1–C8、明确不做清单 | **开发前必读**，是唯一事实来源 |
 | [02-架构方案.md](02-架构方案.md) | 目录布局（两个 server / 双产物）、工具清单（13 + 5）、三家宿主接入配置、技术选型、里程碑、待实测清单 | **开发前必读** |
 | [03-开发任务书.md](03-开发任务书.md) | 本阶段范围、硬约束、验收标准、禁止事项、回报方式 | 接手开发时先读这份 |
-| [04-经验与避坑清单.md](04-经验与避坑清单.md) | 调研踩过的坑、B1–B29 共 29 条技术踩坑、流程经验 | **动手前扫一遍**，能省掉大量返工 |
+| [04-经验与避坑清单.md](04-经验与避坑清单.md) | 调研踩过的坑、B1–B30 共 30 条技术踩坑、流程经验 | **动手前扫一遍**，能省掉大量返工 |
 | [05-1.5阶段方案.md](05-1.5阶段方案.md) | 1.5 阶段方案（独立记忆 server、记忆直接写入、微信聊天人工投递） | 本阶段实现与验收依据 |
 | [05-MVP修订方案.md](05-MVP修订方案.md) | 历史方案记录（2026-12-26 MVP 修订） | 与当前基线冲突处，以 01–04 与 05-1.5阶段方案 为准 |
 | [99-变更记录.md](99-变更记录.md) | 需求 / 架构文档的每次修改记录 | 想知道“为什么是这样”时读 |
@@ -392,6 +392,7 @@ docs/host-config/        三家宿主接入配置示例与字段依据（两个 
 - **微信真实目录未实测**（本机无微信数据目录）：用仿真目录验证了只读复制、排除、近 105 天 + 类型白名单过滤、去重与待重试；未完成标记目前只排除 `.tmp`，若实测出现 `*.part` 等形态需补充。37.6 GB 实测目录上的过滤结果与耗时待真机验证。
 - **WorkBuddy 桌面端接入未验证**；其 stdio 配置只写官方 schema 确认的键；两个 server（`admin-assistant` + `memory`）的同时挂载也待手工验证。
 - **zcode 与 CodeBuddy IDE 已实测连通**（M0/M1 单 server 时期）：CodeBuddy 侧（2026-12-25，当时 16 个工具）日志 `fetched 16 tools`、代理工具数 52→68（后增至 17 个工具）；1.5 阶段拆为 `admin-assistant`（13 工具）+ `memory`（5 工具）后两个 server 的同时挂载与工具清单**待重新手工验证**。但 `command` 必须多转义一层反斜杠（IDE worker 会把 `command` 当 shell 字符串解析，单反斜杠被吃掉）；`scope=user blocked by strict MCP config` 日志是设计如此，不是被禁用。旧会话可能缓存不刷新，新开会话确认。
+- **CodeBuddy 报"不是内部或外部命令"有两种成因**（鉴别表见 [host-config/README.md](host-config/README.md) 与 [04-经验与避坑清单.md](04-经验与避坑清单.md) B30）：引号里的路径不带反斜杠，是 `command` 转义层级不对；引号里的路径反斜杠完整，则是**文件不在该位置**。2026-12-27 另一台电脑的 `memory` server 即属后者（`'D:\tools\admin-assistant\memory-mcp.exe' 不是内部或外部命令`：1.5 阶段新增的 `memory-mcp.exe` 没有复制到安装目录），复制两个产物后是否连通待该机确认。
 - **实测结论（已同步回填 `docs/02`、`docs/03`、`docs/04`）**：
   - FTS5 必须用默认 `detail=full`——`detail=none` 会让 ≥4 字中文查询直接报 `phrase queries are not supported`；
   - `@azure/msal-node` 没有 `SerializableTokenCache`（那是 MSAL Python 的类名），实际用 `cachePlugin`；
@@ -431,7 +432,7 @@ docs/host-config/        三家宿主接入配置示例与字段依据（两个 
 ## 如何交接给开发智能体
 
 1. 让它先读 `docs/03-开发任务书.md`（范围、硬约束、验收标准、禁止事项）
-2. 再读 `docs/04-经验与避坑清单.md`（**B 部分技术踩坑是实现时必看**，包含中文分词、React 受控字段、工具超时、微信复制等 29 条）
+2. 再读 `docs/04-经验与避坑清单.md`（**B 部分技术踩坑是实现时必看**，包含中文分词、React 受控字段、工具超时、微信复制等 30 条）
 3. 再读 `docs/01-需求基线.md` 的决策台账与验收要点
 4. 然后读 `docs/02-架构方案.md` 全文
 5. 遇到"待实测项"：**先实测并记录结论**再继续，不要凭猜测实现

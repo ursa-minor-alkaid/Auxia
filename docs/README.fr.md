@@ -93,7 +93,7 @@ Auxia/
 ## Démarrage rapide
 
 1. **Prérequis.** Node.js ≥ 22.5.0 et npm. Le projet est conçu pour Windows et développé et testé sur Windows 10 ; l'archivage WeChat cible l'arborescence de PC WeChat.
-2. **Construire.** `npm install`, puis `npm run build`. Cela produit deux exécutables autonomes à fichier unique, `dist/admin-assistant.exe` et `dist/memory-mcp.exe` (Node SEA, donc aucun Node local n'est nécessaire à l'exécution) ; si SEA n'est pas disponible, la construction se rabat sur `dist/index.cjs` + `admin-assistant.cmd` et `dist/index-memory.cjs` + `memory-mcp.cmd`. `dist/` n'est pas suivi par git.
+2. **Construire.** `npm install`, puis `npm run build`. Cela produit deux exécutables autonomes à fichier unique, `dist/admin-assistant.exe` et `dist/memory-mcp.exe` (Node SEA, donc aucun Node local n'est nécessaire à l'exécution) ; si SEA n'est pas disponible, la construction se rabat sur `dist/index.cjs` + `admin-assistant.cmd` et `dist/index-memory.cjs` + `memory-mcp.cmd`. `dist/` n'est pas suivi par git. Lorsque vous les copiez dans un dossier fixe (par exemple `D:\tools\admin-assistant\`) pour le montage dans l'hôte, copiez **les deux** exécutables : un dossier qui ne contient que l'ancien `admin-assistant.exe` empêche le serveur `memory` de démarrer.
 3. **Vérifier.** `npm run typecheck`, `npm test` et `npm run test:artifact` (lance les deux artefacts construits via stdio).
 4. **Configurer l'assistant.** Écrire `~/.admin-assistant/config.json` (ou pointer `AA_CONFIG` ailleurs). Les identifiants n'entrent jamais dans ce fichier — uniquement des références :
 
@@ -135,7 +135,7 @@ Le journal de progression détaillé, la liste de contrôle d'acceptation sur ma
 | [01-需求基线.md](01-需求基线.md) | Registre des décisions D1–D31, points d'acceptation des cinq exigences, contrats de capacité C1–C8, non-objectifs explicites | **Avant le développement** ; la source de vérité unique |
 | [02-架构方案.md](02-架构方案.md) | Arborescence (deux serveurs / deux artefacts), liste des outils (13 + 5), configuration d'accès des hôtes, choix technologiques, jalons, questions ouvertes | **Avant le développement** |
 | [03-开发任务书.md](03-开发任务书.md) | Périmètre, contraintes strictes, critères d'acceptation, interdictions, format de compte rendu | En premier lors de la reprise du développement |
-| [04-经验与避坑清单.md](04-经验与避坑清单.md) | Pièges de la recherche, pièges techniques B1–B29, enseignements de processus | **À parcourir avant d'écrire du code** |
+| [04-经验与避坑清单.md](04-经验与避坑清单.md) | Pièges de la recherche, pièges techniques B1–B30, enseignements de processus | **À parcourir avant d'écrire du code** |
 | [05-1.5阶段方案.md](05-1.5阶段方案.md) | Plan de la phase 1.5 (serveur mémoire autonome, écriture directe en mémoire, extraits de conversation remis manuellement) | Base d'implémentation et d'acceptation de cette phase |
 | [05-MVP修订方案.md](05-MVP修订方案.md) | Enregistrement historique du plan (révision MVP du 2026-12-26) | En cas de conflit avec la base de référence, 01–04 et 05-1.5 l'emportent |
 | [99-变更记录.md](99-变更记录.md) | Journal des modifications des documents d'exigences et d'architecture | Quand vous vous demandez « pourquoi c'est ainsi » |

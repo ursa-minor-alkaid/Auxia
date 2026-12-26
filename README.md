@@ -93,7 +93,7 @@ Auxia/
 ## Quick start
 
 1. **Requirements.** Node.js ≥ 22.5.0 and npm. The project is designed for Windows and developed and tested on Windows 10; WeChat archiving targets PC WeChat's directory layout.
-2. **Build.** `npm install`, then `npm run build`. This produces two self-contained single-file executables, `dist/admin-assistant.exe` and `dist/memory-mcp.exe` (Node SEA, so no local Node is needed at run time); when SEA is unavailable it falls back to `dist/index.cjs` + `admin-assistant.cmd` and `dist/index-memory.cjs` + `memory-mcp.cmd`. `dist/` is not committed.
+2. **Build.** `npm install`, then `npm run build`. This produces two self-contained single-file executables, `dist/admin-assistant.exe` and `dist/memory-mcp.exe` (Node SEA, so no local Node is needed at run time); when SEA is unavailable it falls back to `dist/index.cjs` + `admin-assistant.cmd` and `dist/index-memory.cjs` + `memory-mcp.cmd`. `dist/` is not committed. When copying them to a fixed folder such as `D:\tools\admin-assistant\` for host access, copy **both** executables — a folder that only holds the old `admin-assistant.exe` leaves the `memory` server unable to start.
 3. **Check.** `npm run typecheck`, `npm test`, and `npm run test:artifact` (spawns both built artifacts over stdio).
 4. **Configure the assistant.** Write `~/.admin-assistant/config.json` (or point `AA_CONFIG` elsewhere). Credentials never go into this file — only references:
 
@@ -135,7 +135,7 @@ The detailed progress log, the real-machine acceptance checklist and known issue
 | [01-需求基线.md](docs/01-需求基线.md) | Decision ledger D1–D31, acceptance points for the five requirements, capability contracts C1–C8, explicit non-goals | **Before development**; the single source of truth |
 | [02-架构方案.md](docs/02-架构方案.md) | Directory layout (two servers / two artifacts), tool list (13 + 5), host access configuration, technology choices, milestones, open questions | **Before development** |
 | [03-开发任务书.md](docs/03-开发任务书.md) | Scope, hard constraints, acceptance criteria, prohibitions, reporting format | First when taking over development |
-| [04-经验与避坑清单.md](docs/04-经验与避坑清单.md) | Research pitfalls, technical pitfalls B1–B29, process lessons | **Skim before writing code** |
+| [04-经验与避坑清单.md](docs/04-经验与避坑清单.md) | Research pitfalls, technical pitfalls B1–B30, process lessons | **Skim before writing code** |
 | [05-1.5阶段方案.md](docs/05-1.5阶段方案.md) | Phase 1.5 plan (standalone memory server, direct memory writes, hand-delivered chat transcripts) | Implementation and acceptance basis for this phase |
 | [05-MVP修订方案.md](docs/05-MVP修订方案.md) | Historical plan record (2026-12-26 MVP revision) | Where it conflicts with the baseline, 01–04 and 05-1.5 win |
 | [99-变更记录.md](docs/99-变更记录.md) | Change log of the requirement and architecture documents | When you wonder "why is it this way" |

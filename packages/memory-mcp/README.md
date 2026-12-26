@@ -5,7 +5,8 @@
 ## 安装与运行
 
 - 运行环境：Node.js `>= 22.5.0`。
-- 包内不新增第三方依赖；构建产物为 `dist/index-memory.cjs`（由仓库后续阶段的统一构建流程生成）。
+- 包内不新增第三方依赖；构建产物为 `dist/index-memory.cjs`，同一流程（`npm run build`）还会打出 SEA 单文件 `dist/memory-mcp.exe`（自包含，不依赖本机 Node）。
+- 把产物复制到固定目录供宿主接入时，要与 `admin-assistant.exe` **一并更新**：安装目录里缺 `memory-mcp.exe` 时宿主会报"不是内部或外部命令"（鉴别方法见 `docs/04` B30）。
 - 构建后由宿主以 stdio 方式启动：
 
 ```json
