@@ -2,9 +2,10 @@
 
 为个人行政事务（多邮箱、微信文件、大量网站登录与在线表单）提供一套跑在现有 AI Agent 桌面软件里的助手能力：把邮件与微信文件归档到本地供后续按需查看，把常用密码安全地用于网站登录，并维护一套人和 AI 都能快速定位的记忆。
 
-**当前状态**：M0（骨架与接入）+ M1（归档三件套）**已编码完成**。`npm run typecheck`、`npm test`（103 项通过，1 项真实账号集成测试按设计跳过）、`npm run build`（Node SEA 单文件 `dist/admin-assistant.exe`）、`npm run test:artifact`（产物 stdio 冒烟）全部通过。M2（凭据与登录）与 M3（打磨）**未开始**。
+**当前状态**：M0（骨架与接入）+ M1（归档三件套）**已编码完成**；2026-12-26 MVP 修订的代码已全部实现并提交（提交范围 `38e23f7`..`b38a167`，另有 `1494c92`、`3f16ff4` 为复查修复）。`npm run typecheck`、`npm test`（180 项通过，1 项真实账号集成测试按设计跳过）通过；本轮未重新打包，`npm run build`（Node SEA 单文件 `dist/admin-assistant.exe`）与 `npm run test:artifact`（产物 stdio 冒烟）待真机验收前再跑。M2（凭据与登录）与 M3（打磨）**未开始**。
 
-> 真机验收仍有缺口：三邮箱需要真实账号与 OAuth 应用、微信需要真实数据目录、WorkBuddy 桌面端接入未验证。zcode 与 CodeBuddy IDE 已实测连通（CodeBuddy 需对 `command` 多转义一层，见 docs/host-config/）。详见下文「已知问题与未验证项」。
+- **本轮已实现（代码与自动化测试通过，真机行为待验证）**：邮箱只扫收件箱、首次 / 回退全量的时间窗口与三家原生过滤、下载前判重、分批续传 / 取消 / 进度、附件大小上限、QQ 限速默认值（1–3 秒随机）与批量拉取、按条件批量删除本地归档、配置热加载、入库日期回退链与主题 GB18030 兜底；微信近 105 天 + 文档 / 图片类型白名单与 `wechat.backupPolicy`；记忆过期条目默认不返回、就地更新 / 删除 / 压缩（提议 → 人工确认 → 提交）、待审落盘（默认 24 小时）、`project` 命名空间与 `memoryProjectRoot`；授权命令遇"需要管理员批准"给出学校 / 公司账号提示。
+- **已实现、待真机验证**：Gmail 应用专用密码 + IMAP 登录与同步、Outlook 登录与令牌续期、学校 / 公司账号借用白名单邮件客户端应用身份登录（`etud.univ-evry.fr`）、本地代理链路、QQ 新限速下的真实同步表现、微信真实目录（约 37.6 GB）过滤结果、三家宿主接入（WorkBuddy 桌面端未验证）。
 
 ---
 
@@ -57,9 +58,9 @@ scripts/build.mjs         esbuild 单文件 + Node SEA 打包
 docs/host-config/         三家宿主接入配置示例与字段依据
 ```
 
-### 已实现工具（同一个 server，共 16 个）
+### 已实现工具（同一个 server，共 17 个）
 
-`status`；`mail_sync` / `mail_list` / `mail_search` / `mail_delete` / `mail_export`；`wechat_archive` / `wechat_list` / `wechat_export` / `wechat_delete` / `wechat_note`；`memory_index` / `memory_propose` / `memory_commit` / `memory_read` / `memory_search`。
+`status`；`mail_sync` / `mail_list` / `mail_search` / `mail_delete` / `mail_export`；`wechat_archive` / `wechat_list` / `wechat_export` / `wechat_delete` / `wechat_note`；`memory_index` / `memory_propose` / `memory_commit` / `memory_read` / `memory_search` / `memory_compact`。
 
 工具只返回**文件路径 + 短摘要**；外部内容（邮件正文、微信文件与聊天片段）一律标记为不可信；删除只动本地归档。
 
@@ -75,8 +76,9 @@ docs/host-config/         三家宿主接入配置示例与字段依据
 
 ### 配置
 
-`~/.admin-assistant/config.json`（或用 `AA_CONFIG` 指向别处）：`inboxProjectRoot`、可选顶层 `proxy`、`accounts[]`（`id` / `provider` / `secretRef` / `imap` / `oauth` / `rateLimit` / `proxy`）、`wechat.sourceDirs` + `wechat.layout`、`memory.maxLines` / `maxBytes` / `maxEntries`。
+`~/.admin-assistant/config.json`（或用 `AA_CONFIG` 指向别处）：`inboxProjectRoot`、可选 `memoryProjectRoot`、可选顶层 `proxy`、`accounts[]`（`id` / `provider` / `secretRef` / `imap` / `oauth` / `sync` / `rateLimit` / `proxy`）、`wechat.sourceDirs` + `wechat.layout` + 可选 `wechat.backupPolicy`、`memory.maxLines` / `maxBytes` / `maxEntries` / `proposalTtlHours`。
 
+- **配置热加载**：改完 `config.json` 后**无需重启 MCP 服务**。每次工具调用前按配置文件修改时间与大小检查，变化则重新加载并校验；新配置无效时沿用上次有效配置，并在 `status()` 的 `config.reload_error` 报告原因（`status()` 同时给出 `config.loaded_at` 与 `config.mtime`）。
 - **凭据只写引用**：`secretRef: { "type": "file" | "env", ... }`。配置文件里出现 `password` / `token` / `授权码` 这类内联键会直接校验失败。
 - OAuth 账号的 token 落 `~/.admin-assistant/tokens/<id>.json`；续期失败会写 `refresh_failed` 标记，`status()` 显式告警。
 - **Gmail 推荐走「应用专用密码 + IMAP」**（不必建 Google Cloud 项目，配置和 QQ 授权码一样简单）：
@@ -95,10 +97,11 @@ docs/host-config/         三家宿主接入配置示例与字段依据
         "provider": "imap",
         "address": "someone@gmail.com",
         "imap": { "host": "imap.gmail.com", "port": 993, "secure": true, "user": "someone@gmail.com" },
-        "secretRef": { "type": "file", "path": "~/.admin-assistant/tokens/gmail-app-password.txt" }
+        "secretRef": { "type": "file", "path": "~/.admin-assistant/tokens/gmail-app-password.txt" },
+        "sync": { "lookbackDays": 105, "maxAttachmentMB": 25, "batchSize": 20 }
       }
     ],
-    "wechat": { "sourceDirs": [], "layout": "3x" }
+    "wechat": { "sourceDirs": [], "layout": "3x", "backupPolicy": { "lookbackDays": 105 } }
   }
   ```
 
@@ -114,6 +117,7 @@ docs/host-config/         三家宿主接入配置示例与字段依据
     ```json
     {
       "inboxProjectRoot": "D:/项目/收件箱",
+      "memoryProjectRoot": "D:/项目/记忆根",
       "proxy": "http://127.0.0.1:7890",
       "accounts": [
         {
@@ -121,10 +125,12 @@ docs/host-config/         三家宿主接入配置示例与字段依据
           "provider": "outlook",
           "address": "someone@outlook.com",
           "secretRef": { "type": "file", "path": "~/.admin-assistant/tokens/outlook-main.json" },
-          "oauth": { "clientId": "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx" }
+          "oauth": { "clientId": "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx" },
+          "sync": { "since": "2026-09-11" }
         }
       ],
-      "wechat": { "sourceDirs": [], "layout": "3x" }
+      "wechat": { "sourceDirs": [], "layout": "3x" },
+      "memory": { "maxLines": 200, "maxBytes": 25600, "maxEntries": 100, "proposalTtlHours": 24 }
     }
     ```
   - 运行 `npm run auth -- outlook-main` 完成浏览器登录；缺客户端 ID 时会打印注册步骤并提示粘贴（直接回车退出）。非交互场景可用 `npm run auth -- outlook-main --client-id <应用程序(客户端) ID>`。
@@ -137,11 +143,95 @@ docs/host-config/         三家宿主接入配置示例与字段依据
   - 国内直连 `imap.gmail.com` 不通时，配置本地代理即可；同一代理配置也会让 Outlook 的 MSAL 登录经代理（`login.microsoftonline.com` 直连不通时同样受益）。
 - **企业 / 学校 Google 账号**：若管理员禁用了应用专用密码，可改用原有 OAuth provider（`provider: "gmail"`），该路径需要系统级代理。
 
+### 邮箱同步：时间窗口、续传、判重与删除
+
+- **`mail_sync` 可选入参**（调用参数优先于账号 `sync` 配置）：
+
+  | 参数 | 含义 |
+  |---|---|
+  | `since` | `YYYY-MM-DD`，只处理这天及之后收到的邮件（含当日边界按各平台原生语义） |
+  | `lookbackDays` | 回溯天数，不小于 0 的整数；默认 **105**，`0` 表示不设下界（全量）；与 `since` 同时给出时 `since` 优先 |
+  | `until` | `YYYY-MM-DD`，不处理这天之后收到的邮件，用于补一段历史 |
+  | `maxMessages` | 本次调用每个账号最多处理的邮件数，默认 **200**，范围 1–5000 |
+  | `restart` | 布尔值，默认 `false`；`true` 丢弃该账号未完成的续传进度并重新开始 |
+
+  - 时间窗口只约束**首次全量**与**游标失效后的回退全量**；正常增量同步永远不受窗口限制（避免漏新邮件）。
+  - 日期按服务器收到时间理解：Gmail 全量用 `q=after:` / `before:`，IMAP 用 `UID SEARCH SINCE` / `BEFORE`，Outlook 在轻量元数据上按 `receivedDateTime` 本地过滤。IMAP 的 `SINCE` 与邮件头日期可能差几封，属正常现象。
+  - **分批续传**：每次调用每个账号最多处理 `maxMessages` 封（默认 200），整次调用总时长不超过 20 秒即返回；长邮箱首次同步需要**多次调用**。返回里每个账号有 `completed` / `processed` / `remaining`，顶层 `hasMore` 表示是否还有未完成的同步（并附 `hint`）；预算用尽或被取消时保留进度、不写正式游标，再次调用 `mail_sync` 自动从断点续传（不重复处理已完成 ID），`restart: true` 可丢弃进度重来。`status()` 的账号项 `incompleteSync` 显示未完成的同步。
+  - **下载前判重**：索引里记录“账号 + 平台 + 远端消息 ID → 已归档”。下载前先查映射，已归档的邮件直接跳过、不产生流量（汇总字段 `preSkipped`）；旧归档首次仍会下载一遍，入库判重后补上映射。用 `mail_delete` 删掉的邮件会重新从服务器取回。
+  - 账号 `sync` 配置：`lookbackDays`（默认 105，`0` 为全量）、`since`、`until`（均为 `YYYY-MM-DD`）、`maxAttachmentMB`（大于 0 的数，可选，默认不限制；单个附件超限时在写入中停止并删除已写部分、跳过该附件并计数 `skippedAttachments`，正文照常归档）、`batchSize`（IMAP 每批拉取的邮件数，默认 20，1–100）。
+  - 账号 `rateLimit` 配置（IMAP）：`minIntervalMs` / `maxIntervalMs` 为请求前随机间隔，`backoffBaseMs` / `backoffMaxMs` 为遇 550 限频时的指数退避起点与上限，`maxRetries` 为限频重试次数（0–10）。默认值：QQ 主机 `imap.qq.com` 为 **1–3 秒随机**、退避 **60–300 秒**、重试 **3 次**；其它主机默认**不等待**（0–0），退避 1–30 秒、重试 3 次。示例：
+
+    ```json
+    {
+      "inboxProjectRoot": "D:/项目/收件箱",
+      "accounts": [
+        {
+          "id": "qq-main",
+          "provider": "imap",
+          "address": "someone@qq.com",
+          "imap": { "host": "imap.qq.com", "port": 993, "secure": true, "user": "someone@qq.com" },
+          "secretRef": { "type": "file", "path": "~/.admin-assistant/tokens/qq-auth-code.txt" },
+          "sync": { "lookbackDays": 105, "maxAttachmentMB": 25, "batchSize": 20 },
+          "rateLimit": { "minIntervalMs": 1000, "maxIntervalMs": 3000, "backoffBaseMs": 60000, "backoffMaxMs": 300000, "maxRetries": 3 }
+        }
+      ],
+      "wechat": { "sourceDirs": [], "layout": "3x" }
+    }
+    ```
+
+- **`mail_list` 的 `since` / `until`** 只过滤本地已归档的索引（`YYYY-MM-DD` 或 ISO 8601，UTC 比较，含当日），不会去邮箱取邮件。
+- **`mail_delete` 两种互斥用法**（二选一，只删本地，绝不调用邮箱 API、不动邮箱原件）：
+  - 按 msgid：`ids`（来自 `mail_list` / `mail_search` 的 `id` 字段），单次最多 **200** 个。
+  - 按账号与日期：`before` 必填（`YYYY-MM-DD`，删除这天之前收到的本地归档，当日不删）、`account` 可选；可加 `preview: true` 只返回匹配数量与至多 10 条样例（msgid 与日期）再决定，执行时不受 200 个限制。
+
+### 学校 / 公司账号（微软 365）
+
+学校邮箱 `etud.univ-evry.fr` 属于微软 365，与所有 Microsoft 365 账号一样只能走 OAuth（IMAP 密码登录已关闭）。默认同意策略下，用户可以自己同意"白名单内的邮件客户端"读邮件；做法是借用已通过学校放宽的邮件客户端身份（Thunderbird）：
+
+1. 在账号配置里使用 `provider: "outlook"`，把 Thunderbird 的应用 ID `9e5f94bc-e8a4-4e73-b8be-63364c29d753` 填入该账号的 `oauth.clientId`（配置结构见上方 Outlook 示例，把 `clientId` 换成这个值即可，无需改代码）。
+2. 运行 `npm run auth -- <账号 id>`，在浏览器中用学校账号登录并同意。
+3. 授权成功后照常运行 `mail_sync`。
+
+前提与风险（如实说明）：
+
+- 依赖微软对白名单内邮件客户端的默认同意策略，**学校可能已改动该策略**；被拦时会看到"需要管理员批准"，授权命令会提示这一节的办法。
+- **这不是正规做法**：同意页上显示的应用名是 Thunderbird，不是本工具；对方更换应用身份后即失效。回调地址能否对上也需要真机实测。
+- 被拦时的备选：① 在网页版 Outlook 设置转发到校外邮箱（微软对新租户默认禁止该规则，仅作备选，可发测试信确认）；② 自己注册应用（默认策略下学生仍需管理员批准，且学校常关闭注册入口）；③ 联系学校 IT 管理员同意。
+- 若读邮件权限仍被拦，后续再做"IMAP + OAuth"的 Outlook 接入作为后备。
+
+### 微信备份策略
+
+- 只备份最近 **105 天**内（按文件修改时间 `mtime`）的文档与图片，**不设单文件大小上限**；视频、安装包、压缩包等不再备份。默认类型白名单（大小写不敏感）：文档 `.doc` `.docx` `.xls` `.xlsx` `.ppt` `.pptx` `.pdf` `.md` `.txt`；图片 `.jpg` `.jpeg` `.png` `.gif` `.bmp` `.webp` `.tif` `.tiff` `.heic`。
+- 配置 `wechat.backupPolicy`：`lookbackDays`（默认 105，`0` 表示不限）与 `allowedExtensions`（非空扩展名数组，覆盖默认白名单）；`wechat_archive` 可选入参 `lookbackDays` 覆盖本次调用天数（`0` 表示不限）。
+- 过滤发生在**复制前**：扩展名不符计入 `excludedByExtension`，超出时间窗口计入 `excludedByAge`；现有缓存、缩略图、`.tmp`、`db_storage`、数据库与变化中文件的排除规则保留。
+- 已归档文件**不会自动删除**（需要时用 `wechat_delete`）；去重与月度 `manifest.csv` 保留。两个暂缓项继续暂缓：表情 / 贴图目录是否算图片、是否同时要求月份目录落在窗口内。
+
+### 记忆维护、待审持久化与命名空间
+
+- **改记忆一律先提议，经人工确认后提交**：新增 / 更新 / 删除都先 `memory_propose`（只生成待审清单并保存到本地 `pending/` 文件，不写 `INDEX.md` / `topics/`），人工确认后再 `memory_commit(id 或 approvalId)` 落盘；压缩方案由 `memory_compact` 生成，同样确认后提交。不存在立即生效的修改、删除或压缩工具。
+- **过期条目默认不返回**：`memory_read` / `memory_search` 默认跳过 `expires_at` 已过期的条目，传 `includeExpired: true` 才包含；`memory_index` 的索引计数只统计带 `topics/...md` 指针的标准索引行。
+- **待审条目落盘**：保存在 `~/.admin-assistant/memory/pending/<approvalId>.json`，默认有效期 **24 小时**（`memory.proposalTtlHours`，0.5–720），进程重启或换进程后仍可提交；`memory_index` 返回当前待审条目数量与摘要。无人值守上下文（`AA_UNATTENDED` 非空）内 `memory_commit` 仍由工具侧本地拒绝。
+- **`memory_propose` 的 `mode`**：`add`（默认，新增）、`update`（就地更新已有主题：确认后原地重写同一文件、保留 id、刷新 `updated_at` 并原位替换索引行）、`delete`（确认后删除主题文件、同名 `sources/` 指针与索引行）。`update` / `delete` 用 `topic` 或 `id` 指定已有条目，提议时即解析目标，找不到直接拒绝。
+- **`memory_compact`**（新工具）：只生成压缩方案作为待审提议——过期条目转为删除提议；旧逻辑遗留的重复条目（`<base>-<6位hex>.md` 且存在 `<base>.md`）转为"用最新内容更新正式条目 + 删除其余重复"的提议；确认后 `memory_commit` 才执行。可传 `scope`（`global` / `project`）与 `project`。
+- **`project` 命名空间与 `memoryProjectRoot`**：记忆工具支持可选 `project`（子项目目录名，不含路径分隔符与 `..`），项目记忆落在 `<归档根>/<project>/resources/文档汇总/memory/`，各子项目有独立 `INDEX.md`、`topics/`、`sources/` 与配额；配置了 `memoryProjectRoot` 时以它代替归档根（未配置沿用原位置，旧数据不动，也不默认取 MCP 客户端工作目录）。`memory_index` 返回实际使用的路径与 `projectName`。
+- 配置 `memory`：`maxLines` / `maxBytes` / `maxEntries`（常驻层硬上限，默认 200 行 / 25KB / 约 100 条）与 `proposalTtlHours`（待审有效期，默认 24 小时）。
+
+### 真机验收清单
+
+以下场景取自 `docs/05-MVP修订方案.md` §9，**均待真机验证**（本机无真实邮箱与微信数据目录，自动化测试用假 provider、MIME 夹具与仿真目录覆盖）：
+
+- QQ 收件箱 1103 封、设 105 天窗口：只下载窗口内的邮件（约 70–75 封）；单次调用 30 秒内返回；多次调用可续传完成；中途中断后重跑不重复下载已归档邮件；默认限速下不再出现"9 分钟只落 2 封"。
+- 修改 `config.json`（如新增账号）后不重启 MCP 服务，`mail_sync` 即可生效。
+- 微信源数据约 37.6 GB（归档盘仅剩约 33 GB）：只复制 105 天内的文档与图片，不再有写满风险。
+- Gmail 应用专用密码登录一次；Outlook 个人账号与学校账号（`etud.univ-evry.fr`）各登录一次并完成同步。
+- 游标失效后回退全量仍受保护窗口约束，不重新下载全部历史。
+
 ### 落盘结构
 
 - **邮件**：`<account>/YYYY-MM/<msgid>.md` + `att/<msgid>/<附件>` + `index.db`（FTS5 trigram）+ `exports/`；**不产出 `.eml`**。三家（Gmail / Outlook / QQ）均**只扫收件箱（INBOX）**，不扫描垃圾箱 / 已删除 / 已发送 / 草稿 / 归档等其它文件夹；已归档邮件不因后续离开收件箱而删除（Gmail `labelIds=INBOX` + history `labelId=INBOX` 且不带 `includeSpamTrash`；Graph `/me/mailFolders/inbox/messages/delta`，旧的全邮箱 deltaLink 视为失效回退收件箱全量；IMAP 只读打开 `INBOX`）
 - **微信**：`wechat/raw/{3x|4x}/YYYY-MM/{file|video}/` + 月度 `manifest.csv`（原路径 / size / mtime / sha1 / 归档相对路径）；`wechat/derived/`（含 `notes/`、`exports/`）+ 派生层 `manifest.csv`
-- **记忆**：全局 `~/.admin-assistant/memory/` 与项目 `resources/文档汇总/memory/`，各含 `INDEX.md` + `topics/`（全局另有 `sources/` 原文指针）
+- **记忆**：全局 `~/.admin-assistant/memory/` 与项目 `resources/文档汇总/memory/`（或 `memoryProjectRoot` / `project` 解析出的命名空间目录），各含 `INDEX.md` + `topics/` + `sources/`（原文指针）；全局记忆根下另有 `pending/<approvalId>.json` 待审文件
 - **审计**：`~/.admin-assistant/audit.log`（JSONL，记录归档 / 删除 / 导出等操作，写入前统一脱敏）
 - **收件箱与分发**：全量邮件与微信先归档到 `inboxProjectRoot` 指向的固定“收件箱项目”；分发时由人工或模型把归档文件**复制**到目标项目 `<项目根>/resources/文档汇总/` 的对应子目录（`mail_export` 导出到归档内 `exports/`，`wechat_export` 可用 `dest` 指定导出目录），不直接移动收件箱内的归档以免索引 / manifest 失效，也不触碰邮箱服务端与微信原目录
 
@@ -151,18 +241,19 @@ docs/host-config/         三家宿主接入配置示例与字段依据
 
 ### 已知问题与未验证项
 
-- **三邮箱真机接入未验证**（本机无账号）：Gmail / Outlook / QQ 的授权、token 自动续期、限流与各服务商错误码均未实测；同步、游标回退、编码、检索等逻辑用假 provider 与 MIME 夹具覆盖。Gmail「应用专用密码 + IMAP」与经本地代理的 MSAL 登录 / 令牌续期同样只验证了配置、连接选项与单元测试，未用真实账号与代理端到端跑通。Outlook 的 client ID 引导、注册步骤打印与常见报错中文提示只做了单元测试（mocked 授权函数），未用真实账号端到端登录。
-- **微信真实目录形态未实测**（本机无微信数据目录）：用仿真目录验证了只读复制、排除、去重与待重试；未完成标记目前只排除 `.tmp`，若实测出现 `*.part` 等形态需补充。
+- **三邮箱真机接入未验证**（本机无账号）：Gmail / Outlook / QQ 的授权、token 自动续期、限流与各服务商错误码均未实测；同步、时间窗口、先判重后下载、分批续传、游标回退、编码、检索等逻辑用假 provider 与 MIME 夹具覆盖。Gmail「应用专用密码 + IMAP」与经本地代理的 MSAL 登录 / 令牌续期同样只验证了配置、连接选项与单元测试，未用真实账号与代理端到端跑通。Outlook 的 client ID 引导、注册步骤打印、常见报错中文提示（含"需要管理员批准"）与学校 / 公司账号借用 Thunderbird 应用身份的做法只做了单元测试与文档说明，未用真实账号端到端登录。
+- **微信真实目录未实测**（本机无微信数据目录）：用仿真目录验证了只读复制、排除、近 105 天 + 类型白名单过滤、去重与待重试；未完成标记目前只排除 `.tmp`，若实测出现 `*.part` 等形态需补充。37.6 GB 实测目录上的过滤结果与耗时待真机验证。
 - **WorkBuddy 桌面端接入未验证**；其 stdio 配置只写官方 schema 确认的键。
-- **zcode 与 CodeBuddy IDE 已实测连通**：CodeBuddy 侧日志 `fetched 16 tools`、代理工具数 52→68，但 `command` 必须多转义一层反斜杠（IDE worker 会把 `command` 当 shell 字符串解析，单反斜杠被吃掉）；`scope=user blocked by strict MCP config` 日志是设计如此，不是被禁用。旧会话可能缓存不刷新，新开会话确认。WorkBuddy 桌面端仍未配置验证。
+- **zcode 与 CodeBuddy IDE 已实测连通**：CodeBuddy 侧（2026-12-25，当时 16 个工具）日志 `fetched 16 tools`、代理工具数 52→68（现为 17 个工具，新增 `memory_compact`），但 `command` 必须多转义一层反斜杠（IDE worker 会把 `command` 当 shell 字符串解析，单反斜杠被吃掉）；`scope=user blocked by strict MCP config` 日志是设计如此，不是被禁用。旧会话可能缓存不刷新，新开会话确认。WorkBuddy 桌面端仍未配置验证。
 - **实测结论（已同步回填 `docs/02`、`docs/03`、`docs/04`）**：
   - FTS5 必须用默认 `detail=full`——`detail=none` 会让 ≥4 字中文查询直接报 `phrase queries are not supported`；
   - `@azure/msal-node` 没有 `SerializableTokenCache`（那是 MSAL Python 的类名），实际用 `cachePlugin`；
   - CodeBuddy 的 `mcp.json` 没有 `timeout` / `enabled`，禁用键是 `disabled`；
   - WorkBuddy 的 `timeout` / `runtime` / `minWorkbuddyVersion` 与"只允许一个 server"在官方文档与 schema 中查不到依据（本项目仍只配一个 server）。
-- `status()` 只报"游标是否存在"与上次同步时间，不回传游标内容。
+- `status()` 只报"游标是否存在"、上次同步时间与是否有未完成的同步（`incompleteSync`），不回传游标内容。
 - `wechat_note` 写入的片段未登记到派生层 `manifest.csv`（片段没有原样层 sha1 可追溯）。
-- 记忆超限时只**暂停写入并提示人工整理**；压缩合并与 `memory_compact` 属 M3。
+- 记忆超限时只**暂停写入并提示人工整理**；`memory_compact` 已实现（生成待审方案，确认后执行），每月定时提醒仍属 M3。
+- 主题乱码的 GB18030 兜底只覆盖解码结果含替换字符 U+FFFD 的裸 GBK 字节情形；反馈中那封"腾讯企业微信"邮件的原始邮件头样本尚未取得，需真机样本核实。微信表情 / 贴图目录是否算图片、是否要求月份目录落在窗口内两项按约定继续暂缓。
 
 ---
 
