@@ -2,6 +2,38 @@ import type { MailAccountConfig } from '../../core/config.js';
 import type { ToolCtx } from '../../tools/types.js';
 import type { IngestFn, ProviderSyncResult, SyncWindow } from '../types.js';
 
+/** 本次账号批次的预算：数量上限（每账号）与整次调用总时长。 */
+export interface SyncBudget {
+  /** 本次账号批次剩余可处理邮件数 */
+  remainingMessages(): number;
+  /** 整次调用剩余毫秒数 */
+  remainingMs(): number;
+  /** 数量或时间预算已用尽 */
+  exhausted(): boolean;
+  /** 本批次已处理邮件数 */
+  usedMessages(): number;
+  /** 消耗一封处理名额；预算已用尽返回 false */
+  tryConsume(): boolean;
+}
+
+export interface SyncCheckpointSave {
+  mode: 'full' | 'incremental';
+  /** provider 自定义续传状态（可 JSON 序列化的普通对象） */
+  state: Record<string, unknown>;
+  /** 累计已处理数（含此前未完成批次） */
+  processed: number;
+}
+
+/** 续传进度存取：保存到索引库 sync_progress；游标在整轮完成后才写。 */
+export interface SyncCheckpoint {
+  /** 上次未完成同步的续传状态；不满足续传条件时为 null */
+  load(): Record<string, unknown> | null;
+  /** 此前批次累计已处理数 */
+  readonly processedBefore: number;
+  /** 保存续传状态与累计处理数 */
+  save(payload: SyncCheckpointSave): void;
+}
+
 export interface ProviderSyncInput {
   account: MailAccountConfig;
   cursor: Record<string, unknown> | null;
@@ -11,6 +43,12 @@ export interface ProviderSyncInput {
   isArchived?: (remoteId: string) => boolean;
   /** 全量分支时间窗口（首次 / 游标失效回退）；增量分支不受限 */
   window?: SyncWindow;
+  /** 本次账号批次预算（数量 + 整次调用剩余时间） */
+  budget?: SyncBudget;
+  /** 请求取消信号 */
+  signal?: AbortSignal;
+  /** 续传进度存取 */
+  checkpoint?: SyncCheckpoint;
 }
 
 export interface MailProvider {

@@ -332,84 +332,255 @@ function parseCursor(cursor: Record<string, unknown> | null): { uidvalidity: num
   return { uidvalidity, uidnext };
 }
 
+interface ImapSyncState {
+  v: 1;
+  mode: 'full' | 'incremental';
+  reset?: string;
+  uidvalidity: number;
+  uidnext: number;
+  window: { since: string | null; until: string | null };
+  /** 已列举但尚未处理完的 UID */
+  pendingUids: number[];
+  listingDone: boolean;
+}
+
+function parseImapState(raw: Record<string, unknown> | null): ImapSyncState | null {
+  if (!raw || raw.v !== 1) return null;
+  if (raw.mode !== 'full' && raw.mode !== 'incremental') return null;
+  if (typeof raw.uidvalidity !== 'number' || !Number.isFinite(raw.uidvalidity)) return null;
+  if (typeof raw.uidnext !== 'number' || !Number.isFinite(raw.uidnext)) return null;
+  if (!Array.isArray(raw.pendingUids) || raw.listingDone !== true) return null;
+  const pendingUids = raw.pendingUids.filter(
+    (item): item is number => typeof item === 'number' && Number.isFinite(item),
+  );
+  const win =
+    raw.window && typeof raw.window === 'object' && !Array.isArray(raw.window)
+      ? (raw.window as Record<string, unknown>)
+      : {};
+  return {
+    v: 1,
+    mode: raw.mode,
+    ...(typeof raw.reset === 'string' ? { reset: raw.reset } : {}),
+    uidvalidity: raw.uidvalidity,
+    uidnext: raw.uidnext,
+    window: {
+      since: typeof win.since === 'string' ? win.since : null,
+      until: typeof win.until === 'string' ? win.until : null,
+    },
+    pendingUids,
+    listingDone: true,
+  };
+}
+
 /** 纯逻辑 provider：可注入 fake ImapApi 做 UIDVALIDITY 变化回退全量测试。 */
 export function createImapProvider(api: ImapApi): MailProvider {
   return {
     provider: 'imap',
-    async sync({ account, cursor, ingest, isArchived, window }): Promise<ProviderSyncResult> {
+    async sync({ account, cursor, ingest, isArchived, window, budget, signal, checkpoint }): Promise<ProviderSyncResult> {
+      const tally = newTally();
+      const processedBefore = checkpoint?.processedBefore ?? 0;
+      let processedRun = 0;
+      let st: ImapSyncState | undefined;
+      const saveState = (): void => {
+        if (!checkpoint || !st) return;
+        checkpoint.save({
+          mode: st.mode,
+          state: { ...st } as unknown as Record<string, unknown>,
+          processed: processedBefore + processedRun,
+        });
+      };
+      const consumeOne = (): boolean => {
+        if (signal?.aborted === true) return false;
+        if (budget && !budget.tryConsume()) return false;
+        processedRun += 1;
+        return true;
+      };
+      const afterOne = (): void => {
+        if (processedRun > 0 && processedRun % 20 === 0) saveState();
+      };
+      const stopped = (): boolean => Boolean(signal?.aborted) || budget?.exhausted() === true;
+
       try {
         const state = await api.state();
-        const prev = parseCursor(cursor);
-        let mode: 'full' | 'incremental' = 'full';
-        let reset: string | undefined;
-        let uids: number[] = [];
-
-        if (prev && prev.uidvalidity === state.uidvalidity) {
-          mode = 'incremental';
-          if (prev.uidnext < state.uidnext) {
-            const fetched = await api.listUidsSince(prev.uidnext);
-            uids = fetched.filter((uid) => uid >= prev.uidnext);
-          }
+        const loaded = parseImapState(checkpoint?.load() ?? null);
+        if (loaded && loaded.uidvalidity === state.uidvalidity) {
+          st = { ...loaded, uidvalidity: state.uidvalidity, uidnext: state.uidnext };
         } else {
-          if (prev) reset = 'uidvalidity_changed';
-          mode = 'full';
-          // 全量且有窗口：改用 server SEARCH SINCE / BEFORE（按服务器收到时间），不再按 UID 数值下界。
-          if (window && (window.since !== null || window.until !== null)) {
-            uids = await api.searchUids(window);
+          const prev = parseCursor(cursor);
+          let mode: 'full' | 'incremental' = 'full';
+          let reset: string | undefined;
+          let uids: number[] = [];
+          if (prev && prev.uidvalidity === state.uidvalidity) {
+            mode = 'incremental';
+            if (prev.uidnext < state.uidnext) {
+              const fetched = await api.listUidsSince(prev.uidnext);
+              uids = fetched.filter((uid) => uid >= prev.uidnext);
+            }
           } else {
-            uids = await api.listUidsSince(null);
+            if (prev) reset = 'uidvalidity_changed';
+            mode = 'full';
+            // 全量且有窗口：改用 server SEARCH SINCE / BEFORE（按服务器收到时间），不再按 UID 数值下界。
+            if (window && (window.since !== null || window.until !== null)) {
+              uids = await api.searchUids(window);
+            } else {
+              uids = await api.listUidsSince(null);
+            }
           }
+          st = {
+            v: 1,
+            mode,
+            ...(reset !== undefined ? { reset } : {}),
+            uidvalidity: state.uidvalidity,
+            uidnext: state.uidnext,
+            window: { since: window?.since ?? null, until: window?.until ?? null },
+            pendingUids: Array.from(new Set(uids))
+              .filter((uid) => Number.isFinite(uid) && uid >= 0)
+              .sort((a, b) => a - b),
+            listingDone: true,
+          };
+          // 列举完成后保存一次续传状态
+          saveState();
         }
 
-        const uniqueUids = Array.from(new Set(uids)).sort((a, b) => a - b);
-        const tally = newTally();
-        const remoteIdFor = (uid: number): string => `${state.uidvalidity}:${uid}`;
-        const pendingUids: number[] = [];
-        for (const uid of uniqueUids) {
-          if (isArchived?.(remoteIdFor(uid))) {
+        const batchSize = readRateLimitConfig(account).batchSize;
+        const remoteIdFor = (uid: number): string => `${st!.uidvalidity}:${uid}`;
+
+        while (st.pendingUids.length > 0) {
+          if (stopped()) break;
+          // 队首已归档的直接下载前跳过（仍计入本次处理数与预算）
+          const firstUid = st.pendingUids[0]!;
+          if (isArchived?.(remoteIdFor(firstUid))) {
+            if (!consumeOne()) break;
+            st.pendingUids.shift();
             tally.preSkipped += 1;
+            afterOne();
             continue;
           }
-          pendingUids.push(uid);
-        }
-        const batchSize = readRateLimitConfig(account).batchSize;
-        for (let offset = 0; offset < pendingUids.length; offset += batchSize) {
-          const chunk = pendingUids.slice(offset, offset + batchSize);
+          if (budget && budget.remainingMessages() <= 0) break;
+
+          // 从队首收集最多 batchSize 个未归档 UID；途中遇到已归档的逐个移除并计数
+          const batch: number[] = [];
+          let stoppedScan = false;
+          while (batch.length < batchSize && st.pendingUids.length > 0) {
+            const uid = st.pendingUids[0]!;
+            if (isArchived?.(remoteIdFor(uid))) {
+              if (!consumeOne()) {
+                stoppedScan = true;
+                break;
+              }
+              st.pendingUids.shift();
+              tally.preSkipped += 1;
+              afterOne();
+              continue;
+            }
+            batch.push(uid);
+            st.pendingUids.shift();
+          }
+          if (stoppedScan || batch.length === 0) break;
+          // 预取前按剩余数量预算截断（截断的 UID 放回队首，不丢）
+          if (budget) {
+            const remaining = budget.remainingMessages();
+            if (remaining <= 0) {
+              st.pendingUids = [...batch, ...st.pendingUids];
+              break;
+            }
+            if (batch.length > remaining) {
+              const overflow = batch.splice(remaining);
+              st.pendingUids = [...overflow, ...st.pendingUids];
+            }
+          }
+          if (stopped()) {
+            st.pendingUids = [...batch, ...st.pendingUids];
+            break;
+          }
+
           let fetched: ImapFetchedMessage[];
           try {
-            fetched = await api.fetchMany(chunk);
+            fetched = await api.fetchMany(batch);
           } catch (err) {
-            if (err instanceof RefreshFailedError) throw err;
-            tally.checked += chunk.length;
-            tally.failed += chunk.length;
+            if (err instanceof RefreshFailedError) {
+              // 未处理完：把本批放回队首，保存后抛出
+              st.pendingUids = [...batch, ...st.pendingUids];
+              saveState();
+              throw err;
+            }
+            for (const _uid of batch) {
+              if (!consumeOne()) {
+                // 预算/信号在失败计数过程中耗尽：把尚未计数的 UID 放回队首
+                const done = batch.indexOf(_uid);
+                st.pendingUids = [...batch.slice(done), ...st.pendingUids];
+                break;
+              }
+              tally.checked += 1;
+              tally.failed += 1;
+              afterOne();
+            }
             continue;
           }
+
           const byUid = new Map(fetched.map((message) => [message.uid, message]));
-          for (const uid of chunk) {
+          const pendingBatch = [...batch];
+          while (pendingBatch.length > 0) {
+            const uid = pendingBatch[0]!;
+            if (!consumeOne()) break;
+            pendingBatch.shift();
             const message = byUid.get(uid);
-            if (!message) continue;
+            if (!message) {
+              afterOne();
+              continue;
+            }
             try {
               await ingestOne(ingest, `uid:${uid}`, message.raw, tally, {
                 remoteId: remoteIdFor(uid),
                 ...(message.internalDate !== undefined ? { internalDate: message.internalDate } : {}),
               });
             } catch (err) {
-              if (err instanceof RefreshFailedError) throw err;
+              if (err instanceof RefreshFailedError) {
+                st.pendingUids = [uid, ...pendingBatch, ...st.pendingUids];
+                saveState();
+                throw err;
+              }
               tally.checked += 1;
               tally.failed += 1;
             }
+            afterOne();
+          }
+          // 本批尚未处理的 UID 放回队首（预算/信号中断时保留）
+          if (pendingBatch.length > 0) {
+            st.pendingUids = [...pendingBatch, ...st.pendingUids];
+            break;
           }
         }
 
+        const complete = st.pendingUids.length === 0;
+        if (complete) {
+          return {
+            mode: st.mode,
+            cursor: { uidvalidity: st.uidvalidity, uidnext: st.uidnext },
+            ...(st.reset !== undefined ? { reset: st.reset } : {}),
+            checked: tally.checked,
+            added: tally.added,
+            skipped: tally.skipped,
+            failed: tally.failed,
+            preSkipped: tally.preSkipped,
+            complete: true,
+            processed: processedRun,
+            remaining: 0,
+          };
+        }
+        saveState();
         return {
-          mode,
-          cursor: { uidvalidity: state.uidvalidity, uidnext: state.uidnext },
-          reset,
+          mode: st.mode,
+          cursor: { uidvalidity: st.uidvalidity, uidnext: st.uidnext },
+          ...(st.reset !== undefined ? { reset: st.reset } : {}),
           checked: tally.checked,
           added: tally.added,
           skipped: tally.skipped,
           failed: tally.failed,
           preSkipped: tally.preSkipped,
+          complete: false,
+          processed: processedRun,
+          remaining: st.pendingUids.length,
         };
       } finally {
         await api.close().catch(() => undefined);

@@ -18,12 +18,20 @@ export interface ToolResult {
   [key: string]: unknown;
 }
 
+/** 每次工具调用附带的请求上下文（取消信号与进度回调）。 */
+export interface ToolReq {
+  /** MCP 请求取消信号（客户端取消 / 超时） */
+  signal?: AbortSignal;
+  /** 仅当请求带进度令牌时提供；progress 必须单调递增 */
+  onProgress?: (progress: number, total?: number, message?: string) => void;
+}
+
 export interface ToolDef {
   name: string;
   description: string;
   /** JSON Schema（object）。 */
   inputSchema: Record<string, unknown>;
-  handler: (args: Record<string, unknown>) => Promise<ToolResult>;
+  handler: (args: Record<string, unknown>, req?: ToolReq) => Promise<ToolResult>;
 }
 
 export type ToolRegistrar = (ctx: ToolCtx) => ToolDef[];

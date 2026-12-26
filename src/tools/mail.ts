@@ -42,6 +42,7 @@ export const registerMailTools = (ctx: ToolCtx): ToolDef[] => [
       '游标失效（Gmail 404 / Graph 410 / IMAP UIDVALIDITY 变化）自动回退全量重扫，已归档 msgid 跳过、不产生重复。',
       'IMAP 账号可配 rateLimit：minIntervalMs / maxIntervalMs 为每次请求前的随机间隔（QQ 主机 imap.qq.com 默认 1000–3000 毫秒；其它主机默认 0–0 不限速）；backoffBaseMs / backoffMaxMs 为遇 550 限频时的指数退避起点与上限（QQ 默认 60000 / 300000 毫秒；其它主机默认 1000 / 30000 毫秒）；maxRetries 为限频重试次数（默认 3）。',
       'IMAP 批量拉取数量由账号 sync.batchSize 决定（默认 20，范围 1–100），一次请求取一批邮件的原文，请求数远少于邮件数。',
+      '首次同步大邮箱需要多次调用，每次只处理一批：每个账号最多处理 maxMessages 封（默认 200，范围 1–5000），整次调用总时长不超过 20 秒；预算用尽或被取消时保留进度、标为未完成，再次调用 mail_sync 会自动从断点续传（不重复处理已完成 ID）；restart=true 丢弃未完成进度重新开始。返回每个账号的 completed / processed / remaining，顶层 hasMore 表示是否还有未完成的同步。',
       '凭据仅从本地 secretRef 与 ~/.admin-assistant/tokens/ 读取，绝不回显；续期失败写 refresh_failed 标记并在结果与 status() 中显式告警。',
       UNTRUSTED_DESC,
       '本工具绝不发送邮件、不删除 / 移动 / 标记邮箱原件。',
@@ -57,12 +58,22 @@ export const registerMailTools = (ctx: ToolCtx): ToolDef[] => [
           minimum: 0,
           description: '全量同步回溯天数（不小于 0 的整数；默认 105，0 表示不设下界；与 since 同时给出时 since 优先）',
         },
+        maxMessages: {
+          type: 'integer',
+          minimum: 1,
+          maximum: 5000,
+          description: '本次调用每个账号最多处理的邮件数（默认 200，范围 1–5000；用完即停并保留续传进度）',
+        },
+        restart: {
+          type: 'boolean',
+          description: '丢弃该账号未完成的续传进度并重新开始（默认 false）',
+        },
       },
       additionalProperties: false,
     },
-    handler: async (args): Promise<ToolResult> => {
+    handler: async (args, req): Promise<ToolResult> => {
       try {
-        const summary = await syncMail(ctx, args);
+        const summary = await syncMail(ctx, args, req);
         const failed = summary.accounts.filter((item) => item.mode === 'failed').length;
         const result: ToolResult = {
           content: [{ type: 'text', text: JSON.stringify(summary, null, 2) }],

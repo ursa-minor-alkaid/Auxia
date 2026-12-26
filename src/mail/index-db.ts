@@ -48,6 +48,16 @@ CREATE TABLE IF NOT EXISTS message_refs (
   PRIMARY KEY (account, remote_id)
 );
 CREATE INDEX IF NOT EXISTS idx_message_refs_msgid ON message_refs(msgid);
+CREATE TABLE IF NOT EXISTS sync_progress (
+  account TEXT PRIMARY KEY,
+  provider TEXT NOT NULL,
+  mode TEXT NOT NULL,
+  start_cursor TEXT,
+  state_json TEXT NOT NULL,
+  processed INTEGER NOT NULL DEFAULT 0,
+  started_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
 `;
 
 type Row = Record<string, unknown>;
@@ -150,6 +160,31 @@ function buildFilterWhere(filter: MailFilter): WhereClause {
     sql: clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '',
     params,
   };
+}
+
+export interface SyncProgressRecord {
+  account: string;
+  provider: string;
+  mode: 'full' | 'incremental';
+  /** 开始这批同步时的库内游标（用于校验续传是否仍有效） */
+  startCursor: Record<string, unknown> | null;
+  /** provider 自定义续传状态 */
+  state: Record<string, unknown>;
+  /** 累计已处理数（含此前未完成批次） */
+  processed: number;
+  startedAt: string;
+  updatedAt: string;
+}
+
+function parseJsonObject(raw: unknown): Record<string, unknown> | null {
+  if (typeof raw !== 'string' || raw.trim() === '') return null;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed as Record<string, unknown>;
+  } catch {
+    // 忽略损坏 JSON
+  }
+  return null;
 }
 
 export class MailIndex {
@@ -386,6 +421,63 @@ export class MailIndex {
         'INSERT INTO sync_state (account, provider, cursor_json, last_sync_at, last_result) VALUES (?, ?, ?, ?, ?) ON CONFLICT(account) DO UPDATE SET provider = excluded.provider, cursor_json = excluded.cursor_json, last_sync_at = excluded.last_sync_at, last_result = excluded.last_result',
       )
       .run(account, provider, cursor === null ? null : JSON.stringify(cursor), lastSyncAt, lastResult);
+  }
+
+  getProgress(account: string): SyncProgressRecord | null {
+    const row = this.db
+      .prepare(
+        'SELECT account, provider, mode, start_cursor, state_json, processed, started_at, updated_at FROM sync_progress WHERE account = ?',
+      )
+      .get(account) as Row | undefined;
+    if (!row) return null;
+    const state = parseJsonObject(row.state_json);
+    if (!state) return null;
+    const modeRaw = asText(row.mode);
+    if (modeRaw !== 'full' && modeRaw !== 'incremental') return null;
+    const startCursorRaw = typeof row.start_cursor === 'string' ? parseJsonObject(row.start_cursor) : null;
+    return {
+      account: asText(row.account),
+      provider: asText(row.provider),
+      mode: modeRaw,
+      startCursor: startCursorRaw,
+      state,
+      processed: asNumber(row.processed),
+      startedAt: asText(row.started_at),
+      updatedAt: asText(row.updated_at),
+    };
+  }
+
+  setProgress(record: SyncProgressRecord): void {
+    this.db
+      .prepare(
+        'INSERT INTO sync_progress (account, provider, mode, start_cursor, state_json, processed, started_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(account) DO UPDATE SET provider = excluded.provider, mode = excluded.mode, start_cursor = excluded.start_cursor, state_json = excluded.state_json, processed = excluded.processed, started_at = excluded.started_at, updated_at = excluded.updated_at',
+      )
+      .run(
+        record.account,
+        record.provider,
+        record.mode,
+        record.startCursor === null ? null : JSON.stringify(record.startCursor),
+        JSON.stringify(record.state),
+        record.processed,
+        record.startedAt,
+        record.updatedAt,
+      );
+  }
+
+  clearProgress(account: string): void {
+    this.db.prepare('DELETE FROM sync_progress WHERE account = ?').run(account);
+  }
+
+  listProgress(): SyncProgressRecord[] {
+    const rows = this.db
+      .prepare('SELECT account FROM sync_progress ORDER BY account ASC')
+      .all() as Row[];
+    const out: SyncProgressRecord[] = [];
+    for (const row of rows) {
+      const record = this.getProgress(asText(row.account));
+      if (record) out.push(record);
+    }
+    return out;
   }
 
   deleteRecord(msgid: string): StoredMailRecord | null {

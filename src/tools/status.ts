@@ -11,6 +11,13 @@ import type { ToolCtx, ToolDef, ToolResult } from './types.js';
 type TokenHealth = 'ok' | 'missing' | 'refresh_failed' | 'invalid';
 type SyncState = '未同步' | '已同步' | '已建索引（未读取游标明细）';
 
+interface AccountIncompleteSync {
+  mode: string;
+  processed: number;
+  startedAt: string;
+  updatedAt: string;
+}
+
 interface AccountStatus {
   id: string;
   provider: string;
@@ -19,6 +26,8 @@ interface AccountStatus {
   syncState: SyncState;
   lastSyncAt: string | null;
   cursorPresent: boolean | null;
+  /** 该账号是否有未完成的同步（预算用尽 / 取消后保留的续传进度） */
+  incompleteSync: AccountIncompleteSync | null;
 }
 
 interface DiskStatus {
@@ -164,6 +173,52 @@ function readSyncStates(dbPath: string | null): Map<string, SyncStateRow> | null
   }
 }
 
+interface SyncProgressRow {
+  mode: string;
+  processed: number;
+  startedAt: string;
+  updatedAt: string;
+}
+
+/** 只读读取未完成同步进度（mode / 已处理数 / 开始时间），不返回 provider 续传状态内容。 */
+function readSyncProgress(dbPath: string | null): Map<string, SyncProgressRow> | null {
+  if (!dbPath || !existsSync(dbPath)) return null;
+  let db: DatabaseSync | null = null;
+  try {
+    db = new DatabaseSync(dbPath, { readOnly: true });
+    const rows = db
+      .prepare('SELECT account, mode, processed, started_at, updated_at FROM sync_progress')
+      .all() as Array<{
+      account?: unknown;
+      mode?: unknown;
+      processed?: unknown;
+      started_at?: unknown;
+      updated_at?: unknown;
+    }>;
+    const progress = new Map<string, SyncProgressRow>();
+    for (const row of rows) {
+      const account = typeof row.account === 'string' ? row.account : null;
+      if (!account) continue;
+      const processed = typeof row.processed === 'number' && Number.isFinite(row.processed) ? row.processed : Number(row.processed);
+      progress.set(account, {
+        mode: typeof row.mode === 'string' ? row.mode : '',
+        processed: Number.isFinite(processed) ? processed : 0,
+        startedAt: typeof row.started_at === 'string' ? row.started_at : '',
+        updatedAt: typeof row.updated_at === 'string' ? row.updated_at : '',
+      });
+    }
+    return progress;
+  } catch {
+    return null;
+  } finally {
+    try {
+      db?.close();
+    } catch {
+      // 关闭失败不影响状态摘要
+    }
+  }
+}
+
 async function buildStatus(ctx: ToolCtx): Promise<StatusSummary> {
   const { config, paths, guard } = ctx;
   const ensured = await paths.ensure();
@@ -182,11 +237,13 @@ async function buildStatus(ctx: ToolCtx): Promise<StatusSummary> {
   const mailIndexExists = mailIndexPath !== null && existsSync(mailIndexPath);
 
   const syncStates = mailIndexExists ? readSyncStates(mailIndexPath) : null;
+  const syncProgress = mailIndexExists ? readSyncProgress(mailIndexPath) : null;
 
   const accounts: AccountStatus[] = config.configured
     ? config.accounts.map((account) => {
         const refType = account.secretRef ? account.secretRef.type : 'none';
         const row = syncStates?.get(account.id) ?? null;
+        const progress = syncProgress?.get(account.id) ?? null;
         const syncState: SyncState = !mailIndexExists
           ? '未同步'
           : syncStates === null
@@ -202,6 +259,14 @@ async function buildStatus(ctx: ToolCtx): Promise<StatusSummary> {
           syncState,
           lastSyncAt: row?.lastSyncAt ?? null,
           cursorPresent: !mailIndexExists ? false : syncStates === null ? null : (row?.cursorPresent ?? false),
+          incompleteSync: progress
+            ? {
+                mode: progress.mode,
+                processed: progress.processed,
+                startedAt: progress.startedAt,
+                updatedAt: progress.updatedAt,
+              }
+            : null,
         };
       })
     : [];
@@ -229,6 +294,11 @@ async function buildStatus(ctx: ToolCtx): Promise<StatusSummary> {
     }
     if (account.syncState === '未同步') {
       pendingIssues.push(`账号 ${account.id} 尚未同步（未同步）`);
+    }
+    if (account.incompleteSync) {
+      pendingIssues.push(
+        `账号 ${account.id} 有未完成的同步（mode=${account.incompleteSync.mode}，已处理 ${account.incompleteSync.processed} 封），请再次调用 mail_sync 继续`,
+      );
     }
   }
   if (globalMemory.exists && !globalMemory.withinLimits) {

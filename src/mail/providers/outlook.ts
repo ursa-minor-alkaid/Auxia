@@ -17,7 +17,7 @@ import {
   type OAuthSettings,
 } from '../secret.js';
 import type { ProviderSyncResult, SyncWindow } from '../types.js';
-import { dedupeStrings, ingestOne, newTally, normalizeInternalDate, type MailProvider } from './types.js';
+import { ingestOne, newTally, normalizeInternalDate, type MailProvider } from './types.js';
 
 export const OUTLOOK_SCOPES = ['Mail.Read', 'User.Read', 'offline_access'];
 const GRAPH_BASE = 'https://graph.microsoft.com/v1.0';
@@ -259,82 +259,218 @@ function inFullWindow(received: string | undefined, window: SyncWindow | undefin
   return true;
 }
 
+interface OutlookPendingItem {
+  id: string;
+  receivedDateTime?: string;
+}
+
+interface OutlookSyncState {
+  v: 1;
+  mode: 'full' | 'incremental';
+  reset?: string;
+  /** 本批同步开始时的库内游标（增量 deltaLink） */
+  baseDelta: string;
+  window: { since: string | null; until: string | null };
+  /** 已列举但尚未处理完的邮件（含收到时间） */
+  pending: OutlookPendingItem[];
+  /** 下一页链接 */
+  nextLink?: string;
+  newDelta: string;
+  listingStarted: boolean;
+  listingDone: boolean;
+}
+
+function parseOutlookState(raw: Record<string, unknown> | null): OutlookSyncState | null {
+  if (!raw || raw.v !== 1) return null;
+  if (raw.mode !== 'full' && raw.mode !== 'incremental') return null;
+  if (typeof raw.baseDelta !== 'string' || typeof raw.newDelta !== 'string') return null;
+  if (!Array.isArray(raw.pending) || typeof raw.listingDone !== 'boolean' || typeof raw.listingStarted !== 'boolean') {
+    return null;
+  }
+  const pending: OutlookPendingItem[] = [];
+  for (const item of raw.pending) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const record = item as Record<string, unknown>;
+    if (typeof record.id !== 'string' || record.id === '') continue;
+    pending.push({
+      id: record.id,
+      ...(typeof record.receivedDateTime === 'string' ? { receivedDateTime: record.receivedDateTime } : {}),
+    });
+  }
+  const win =
+    raw.window && typeof raw.window === 'object' && !Array.isArray(raw.window)
+      ? (raw.window as Record<string, unknown>)
+      : {};
+  return {
+    v: 1,
+    mode: raw.mode,
+    ...(typeof raw.reset === 'string' ? { reset: raw.reset } : {}),
+    baseDelta: raw.baseDelta,
+    window: {
+      since: typeof win.since === 'string' ? win.since : null,
+      until: typeof win.until === 'string' ? win.until : null,
+    },
+    pending,
+    ...(typeof raw.nextLink === 'string' && raw.nextLink !== '' ? { nextLink: raw.nextLink } : {}),
+    newDelta: raw.newDelta,
+    listingStarted: raw.listingStarted,
+    listingDone: raw.listingDone,
+  };
+}
+
 /** 纯逻辑 provider：可注入 fake OutlookApi 做 410 回退全量测试。 */
 export function createOutlookProvider(api: OutlookApi): MailProvider {
   return {
     provider: 'outlook',
-    async sync({ cursor, ingest, isArchived, window }): Promise<ProviderSyncResult> {
-      const prevDelta = cursor && typeof cursor.deltaLink === 'string' ? cursor.deltaLink : '';
-      const legacyDelta = prevDelta !== '' && isLegacyFullMailboxDeltaLink(prevDelta);
-      let mode: 'full' | 'incremental' = prevDelta !== '' && !legacyDelta ? 'incremental' : 'full';
-      let reset: string | undefined = legacyDelta ? 'delta_scope_changed' : undefined;
-      let ids: string[] = [];
-      let receivedDateTime: Record<string, string> = {};
-      let newDelta: string | null = prevDelta !== '' && !legacyDelta ? prevDelta : null;
-      let request: OutlookDeltaRequest = prevDelta !== '' && !legacyDelta ? { deltaLink: prevDelta } : {};
-
-      for (let pages = 0; pages < 1000; pages += 1) {
-        let page: OutlookDeltaPage;
-        try {
-          page = await api.getDelta(request);
-        } catch (err) {
-          if (mode === 'incremental' && isOutlookDeltaExpired(err)) {
-            mode = 'full';
-            reset = 'delta_expired';
-            ids = [];
-            receivedDateTime = {};
-            request = {};
-            continue;
-          }
-          throw err;
-        }
-        // 全量分支在本地按页内 receivedDateTime 过滤；增量分支不套窗口（避免漏新邮件）。
-        if (mode === 'full') {
-          for (const id of page.messageIds) {
-            if (inFullWindow(page.receivedDateTime?.[id], window)) ids.push(id);
-          }
-        } else {
-          ids.push(...page.messageIds);
-        }
-        if (page.receivedDateTime) receivedDateTime = { ...receivedDateTime, ...page.receivedDateTime };
-        if (page.nextLink) {
-          request = { nextLink: page.nextLink };
-          continue;
-        }
-        newDelta = page.deltaLink ?? newDelta;
-        break;
-      }
-
-      ids = dedupeStrings(ids);
+    async sync({ cursor, ingest, isArchived, window, budget, signal, checkpoint }): Promise<ProviderSyncResult> {
       const tally = newTally();
-      for (const id of ids) {
-        if (isArchived?.(id)) {
+      const loaded = parseOutlookState(checkpoint?.load() ?? null);
+      let st: OutlookSyncState;
+      if (loaded) {
+        st = loaded;
+      } else {
+        const prevDelta = cursor && typeof cursor.deltaLink === 'string' ? cursor.deltaLink : '';
+        const legacyDelta = prevDelta !== '' && isLegacyFullMailboxDeltaLink(prevDelta);
+        st = {
+          v: 1,
+          mode: prevDelta !== '' && !legacyDelta ? 'incremental' : 'full',
+          ...(legacyDelta ? { reset: 'delta_scope_changed' } : {}),
+          baseDelta: prevDelta,
+          window: { since: window?.since ?? null, until: window?.until ?? null },
+          pending: [],
+          newDelta: prevDelta !== '' && !legacyDelta ? prevDelta : '',
+          listingStarted: false,
+          listingDone: false,
+        };
+      }
+      let processedRun = 0;
+      const processedBefore = checkpoint?.processedBefore ?? 0;
+      const saveState = (): void => {
+        checkpoint?.save({
+          mode: st.mode,
+          state: { ...st } as unknown as Record<string, unknown>,
+          processed: processedBefore + processedRun,
+        });
+      };
+      const consumeOne = (): boolean => {
+        if (signal?.aborted === true) return false;
+        if (budget && !budget.tryConsume()) return false;
+        processedRun += 1;
+        return true;
+      };
+      const afterOne = (): void => {
+        if (processedRun > 0 && processedRun % 20 === 0) saveState();
+      };
+      const stopped = (): boolean => Boolean(signal?.aborted) || budget?.exhausted() === true;
+
+      for (let guard = 0; guard < 1_000_000; guard += 1) {
+        if (st.pending.length === 0 && !st.listingDone) {
+          if (stopped()) break;
+          let request: OutlookDeltaRequest;
+          if (st.nextLink) request = { nextLink: st.nextLink };
+          else if (st.mode === 'incremental' && !st.listingStarted) request = { deltaLink: st.baseDelta };
+          else request = {};
+          let page: OutlookDeltaPage;
+          try {
+            page = await api.getDelta(request);
+          } catch (err) {
+            if (st.mode === 'incremental' && isOutlookDeltaExpired(err)) {
+              st = {
+                v: 1,
+                mode: 'full',
+                reset: 'delta_expired',
+                baseDelta: st.baseDelta,
+                window: st.window,
+                pending: [],
+                newDelta: '',
+                listingStarted: false,
+                listingDone: false,
+              };
+              continue;
+            }
+            throw err;
+          }
+          st.listingStarted = true;
+          for (const id of page.messageIds) {
+            const received = page.receivedDateTime?.[id];
+            // 全量分支在本地按页内 receivedDateTime 过滤；增量分支不套窗口（避免漏新邮件）。
+            if (st.mode === 'full' && !inFullWindow(received, st.window)) continue;
+            if (st.pending.some((item) => item.id === id)) continue;
+            st.pending.push(
+              received !== undefined && received !== ''
+                ? { id, receivedDateTime: received }
+                : { id },
+            );
+          }
+          if (page.deltaLink) st.newDelta = page.deltaLink;
+          if (page.nextLink) {
+            st.nextLink = page.nextLink;
+          } else {
+            delete st.nextLink;
+            st.listingDone = true;
+          }
+          saveState();
+          continue;
+        }
+        if (st.pending.length === 0) break;
+        if (signal?.aborted === true) break;
+        if (!consumeOne()) break;
+        const item = st.pending[0]!;
+        if (isArchived?.(item.id)) {
+          st.pending.shift();
           tally.preSkipped += 1;
+          afterOne();
           continue;
         }
         try {
-          const raw = await api.getRaw(id);
-          const internalDate = normalizeInternalDate(receivedDateTime[id]);
-          await ingestOne(ingest, id, raw, tally, {
-            remoteId: id,
+          const raw = await api.getRaw(item.id);
+          const internalDate = normalizeInternalDate(item.receivedDateTime);
+          await ingestOne(ingest, item.id, raw, tally, {
+            remoteId: item.id,
             ...(internalDate !== undefined ? { internalDate } : {}),
           });
         } catch (err) {
-          if (err instanceof RefreshFailedError) throw err;
+          if (err instanceof RefreshFailedError) {
+            saveState();
+            throw err;
+          }
           tally.checked += 1;
           tally.failed += 1;
         }
+        st.pending.shift();
+        afterOne();
       }
 
+      const complete = st.pending.length === 0 && st.listingDone;
+      const cursorOut = st.newDelta !== '' ? { deltaLink: st.newDelta } : {};
+      if (complete) {
+        return {
+          mode: st.mode,
+          cursor: cursorOut,
+          ...(st.reset !== undefined ? { reset: st.reset } : {}),
+          checked: tally.checked,
+          added: tally.added,
+          skipped: tally.skipped,
+          failed: tally.failed,
+          preSkipped: tally.preSkipped,
+          complete: true,
+          processed: processedRun,
+          remaining: 0,
+        };
+      }
+      saveState();
       return {
-        mode,
-        cursor: newDelta ? { deltaLink: newDelta } : {},
-        reset,
+        mode: st.mode,
+        cursor: cursorOut,
+        ...(st.reset !== undefined ? { reset: st.reset } : {}),
         checked: tally.checked,
         added: tally.added,
         skipped: tally.skipped,
         failed: tally.failed,
         preSkipped: tally.preSkipped,
+        complete: false,
+        processed: processedRun,
+        remaining: st.listingDone ? st.pending.length : null,
       };
     },
   };

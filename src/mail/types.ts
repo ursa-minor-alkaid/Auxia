@@ -138,12 +138,18 @@ export interface ProviderSyncResult {
   failed: number;
   /** 下载前按远端消息 ID 判重直接跳过的数量 */
   preSkipped: number;
+  /** 本轮是否完整跑完（false 表示预算用尽 / 被取消，进度已保存可续传） */
+  complete?: boolean;
+  /** 本次调用处理的邮件数（含下载前判重跳过） */
+  processed?: number;
+  /** 剩余待处理数（可知时；null 表示未知或已完成） */
+  remaining?: number | null;
 }
 
 export interface AccountSyncSummary {
   account: string;
   provider: MailProvider;
-  mode: 'full' | 'incremental' | 'failed';
+  mode: 'full' | 'incremental' | 'failed' | 'not_processed';
   added: number;
   skipped: number;
   /** 下载前按远端消息 ID 判重直接跳过的数量 */
@@ -153,6 +159,14 @@ export interface AccountSyncSummary {
   reset_reason?: string;
   /** 本次生效的时间窗口与来源（只约束全量分支） */
   window: EffectiveSyncWindow;
+  /** 本账号本轮是否完成（预算用尽 / 被取消 / 未轮到均为 false） */
+  completed: boolean;
+  /** 本次调用处理的邮件数 */
+  processed: number;
+  /** 剩余待处理数（可知时；null 表示未知或已完成） */
+  remaining: number | null;
+  /** 未完成原因：调用时长 / 数量预算用尽，被取消，或未轮到 */
+  incomplete_reason?: 'budget' | 'cancelled' | 'not_processed';
   error?: string;
   last_sync_at: string | null;
 }
@@ -163,6 +177,10 @@ export interface SyncRunSummary {
   skipped: number;
   preSkipped: number;
   failed: number;
+  /** 是否还有未完成的同步（再次调用 mail_sync 继续） */
+  hasMore: boolean;
+  /** hasMore 为 true 时的中文提示 */
+  hint?: string;
   untrusted_notice: string;
 }
 

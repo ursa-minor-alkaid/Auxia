@@ -30,10 +30,31 @@ export interface GmailListOptions {
   pageToken?: string;
 }
 
+export interface GmailMessageListPage {
+  ids: string[];
+  nextPageToken?: string;
+}
+
+export interface GmailHistoryPageOptions {
+  startHistoryId: string;
+  pageToken?: string;
+}
+
+export interface GmailHistoryPage {
+  messageIds: string[];
+  /** 本页最大 historyId（无则 null） */
+  lastHistoryId: string | null;
+  nextPageToken?: string;
+}
+
 export interface GmailApi {
   getProfile(): Promise<{ historyId: string }>;
   listHistory(startHistoryId: string): Promise<GmailHistoryResult>;
+  /** 分页枚举历史（可选实现；未实现时回退 listHistory 一次性返回） */
+  listHistoryPage?(options: GmailHistoryPageOptions): Promise<GmailHistoryPage>;
   listMessageIds(options?: GmailListOptions): Promise<string[]>;
+  /** 分页枚举全量 ID（可选实现；未实现时回退 listMessageIds 一次性返回） */
+  listMessageIdsPage?(options: GmailListOptions): Promise<GmailMessageListPage>;
   getRaw(id: string): Promise<GmailRawMessage>;
 }
 
@@ -160,103 +181,132 @@ export class HttpGmailApi implements GmailApi {
     return { historyId };
   }
 
-  async listHistory(startHistoryId: string): Promise<GmailHistoryResult> {
+  async listHistoryPage(options: GmailHistoryPageOptions): Promise<GmailHistoryPage> {
     const messageIds: string[] = [];
     let lastHistoryId: bigint | null = null;
     let lastHistoryText: string | null = null;
-    let pageToken: string | undefined;
-    for (let page = 0; page < 10_000; page += 1) {
-      const params = new URLSearchParams({
-        startHistoryId,
-        // 只拉收件箱新增：其它标签 / 垃圾箱 / 已删除的变化不进入归档。
-        labelId: 'INBOX',
-        maxResults: '500',
-      });
-      // 同时拉 messageAdded 与 labelAdded：从垃圾箱 / 归档等位置移回收件箱只产生 labelAdded。
-      params.append('historyTypes', 'messageAdded');
-      params.append('historyTypes', 'labelAdded');
-      if (pageToken) params.set('pageToken', pageToken);
-      const data = await this.requestJson<{
-        history?: Array<{
-          id?: unknown;
-          messagesAdded?: Array<{ message?: { id?: unknown } }>;
-          labelsAdded?: Array<{
-            message?: { id?: unknown; labelIds?: unknown };
-            messageId?: unknown;
-            labelIds?: unknown;
-          }>;
+    const params = new URLSearchParams({
+      startHistoryId: options.startHistoryId,
+      // 只拉收件箱新增：其它标签 / 垃圾箱 / 已删除的变化不进入归档。
+      labelId: 'INBOX',
+      maxResults: '500',
+    });
+    // 同时拉 messageAdded 与 labelAdded：从垃圾箱 / 归档等位置移回收件箱只产生 labelAdded。
+    params.append('historyTypes', 'messageAdded');
+    params.append('historyTypes', 'labelAdded');
+    if (options.pageToken) params.set('pageToken', options.pageToken);
+    const data = await this.requestJson<{
+      history?: Array<{
+        id?: unknown;
+        messagesAdded?: Array<{ message?: { id?: unknown } }>;
+        labelsAdded?: Array<{
+          message?: { id?: unknown; labelIds?: unknown };
+          messageId?: unknown;
+          labelIds?: unknown;
         }>;
-        nextPageToken?: unknown;
-      }>(`${GMAIL_API_BASE}/history?${params.toString()}`);
-      if (Array.isArray(data.history)) {
-        for (const item of data.history) {
-          const idText = typeof item.id === 'string' ? item.id : undefined;
-          if (idText && /^\d+$/.test(idText)) {
-            const idNum = BigInt(idText);
-            if (lastHistoryId === null || idNum > lastHistoryId) {
-              lastHistoryId = idNum;
-              lastHistoryText = idText;
-            }
+      }>;
+      nextPageToken?: unknown;
+    }>(`${GMAIL_API_BASE}/history?${params.toString()}`);
+    if (Array.isArray(data.history)) {
+      for (const item of data.history) {
+        const idText = typeof item.id === 'string' ? item.id : undefined;
+        if (idText && /^\d+$/.test(idText)) {
+          const idNum = BigInt(idText);
+          if (lastHistoryId === null || idNum > lastHistoryId) {
+            lastHistoryId = idNum;
+            lastHistoryText = idText;
           }
-          if (Array.isArray(item.messagesAdded)) {
-            for (const added of item.messagesAdded) {
-              const id = added?.message?.id;
-              if (typeof id === 'string' && id !== '') messageIds.push(id);
-            }
+        }
+        if (Array.isArray(item.messagesAdded)) {
+          for (const added of item.messagesAdded) {
+            const id = added?.message?.id;
+            if (typeof id === 'string' && id !== '') messageIds.push(id);
           }
-          if (Array.isArray(item.labelsAdded)) {
-            for (const added of item.labelsAdded) {
-              const labels = Array.isArray(added?.labelIds)
-                ? added.labelIds
-                : Array.isArray(added?.message?.labelIds)
-                  ? added.message.labelIds
-                  : [];
-              if (!labels.includes('INBOX')) continue;
-              const id =
-                typeof added?.messageId === 'string'
-                  ? added.messageId
-                  : typeof added?.message?.id === 'string'
-                    ? added.message.id
-                    : undefined;
-              if (id !== undefined && id !== '') messageIds.push(id);
-            }
+        }
+        if (Array.isArray(item.labelsAdded)) {
+          for (const added of item.labelsAdded) {
+            const labels = Array.isArray(added?.labelIds)
+              ? added.labelIds
+              : Array.isArray(added?.message?.labelIds)
+                ? added.message.labelIds
+                : [];
+            if (!labels.includes('INBOX')) continue;
+            const id =
+              typeof added?.messageId === 'string'
+                ? added.messageId
+                : typeof added?.message?.id === 'string'
+                  ? added.message.id
+                  : undefined;
+            if (id !== undefined && id !== '') messageIds.push(id);
           }
         }
       }
-      const next = stringField(data.nextPageToken);
-      if (!next) break;
-      pageToken = next;
     }
-    return { messageIds: dedupeStrings(messageIds), lastHistoryId: lastHistoryText };
+    const next = stringField(data.nextPageToken);
+    return {
+      messageIds: dedupeStrings(messageIds),
+      lastHistoryId: lastHistoryText,
+      ...(next ? { nextPageToken: next } : {}),
+    };
+  }
+
+  async listHistory(startHistoryId: string): Promise<GmailHistoryResult> {
+    const messageIds: string[] = [];
+    let lastHistoryId: string | null = null;
+    let pageToken: string | undefined;
+    for (let page = 0; page < 10_000; page += 1) {
+      const result = await this.listHistoryPage({
+        startHistoryId,
+        ...(pageToken ? { pageToken } : {}),
+      });
+      messageIds.push(...result.messageIds);
+      if (result.lastHistoryId !== null) {
+        lastHistoryId = maxHistoryId(lastHistoryId ?? '', result.lastHistoryId) || null;
+      }
+      if (!result.nextPageToken) break;
+      pageToken = result.nextPageToken;
+    }
+    return { messageIds: dedupeStrings(messageIds), lastHistoryId };
   }
 
   /**
    * Gmail 日期查询按官方语法：`after:YYYY/MM/DD` / `before:YYYY/MM/DD`（服务器收到时间，按天）。
    * 仅全量分支传入窗口；增量只走 history。
    */
-  async listMessageIds(options: GmailListOptions = {}): Promise<string[]> {
+  async listMessageIdsPage(options: GmailListOptions = {}): Promise<GmailMessageListPage> {
     const ids: string[] = [];
     const qParts: string[] = [];
     if (options.since) qParts.push(`after:${options.since.replace(/-/g, '/')}`);
     if (options.until) qParts.push(`before:${options.until.replace(/-/g, '/')}`);
     const q = qParts.join(' ');
+    // 仅收件箱：labelIds=INBOX，不带 includeSpamTrash（垃圾箱 / 已删除 / 其它标签均不扫）。
+    const params = new URLSearchParams({ maxResults: '500', labelIds: 'INBOX' });
+    if (q !== '') params.set('q', q);
+    if (options.pageToken) params.set('pageToken', options.pageToken);
+    const data = await this.requestJson<{ messages?: Array<{ id?: unknown }>; nextPageToken?: unknown }>(
+      `${GMAIL_API_BASE}/messages?${params.toString()}`,
+    );
+    if (Array.isArray(data.messages)) {
+      for (const msg of data.messages) {
+        if (typeof msg?.id === 'string' && msg.id !== '') ids.push(msg.id);
+      }
+    }
+    const next = stringField(data.nextPageToken);
+    return { ids, ...(next ? { nextPageToken: next } : {}) };
+  }
+
+  async listMessageIds(options: GmailListOptions = {}): Promise<string[]> {
+    const ids: string[] = [];
     let pageToken: string | undefined = options.pageToken;
     for (let page = 0; page < 10_000; page += 1) {
-      // 仅收件箱：labelIds=INBOX，不带 includeSpamTrash（垃圾箱 / 已删除 / 其它标签均不扫）。
-      const params = new URLSearchParams({ maxResults: '500', labelIds: 'INBOX' });
-      if (q !== '') params.set('q', q);
-      if (pageToken) params.set('pageToken', pageToken);
-      const data = await this.requestJson<{ messages?: Array<{ id?: unknown }>; nextPageToken?: unknown }>(
-        `${GMAIL_API_BASE}/messages?${params.toString()}`,
-      );
-      if (Array.isArray(data.messages)) {
-        for (const msg of data.messages) {
-          if (typeof msg?.id === 'string' && msg.id !== '') ids.push(msg.id);
-        }
-      }
-      const next = stringField(data.nextPageToken);
-      if (!next) break;
-      pageToken = next;
+      const result = await this.listMessageIdsPage({
+        ...(options.since ? { since: options.since } : {}),
+        ...(options.until ? { until: options.until } : {}),
+        ...(pageToken ? { pageToken } : {}),
+      });
+      ids.push(...result.ids);
+      if (!result.nextPageToken) break;
+      pageToken = result.nextPageToken;
     }
     return ids;
   }
@@ -278,7 +328,6 @@ export function isGmailHistoryExpired(err: unknown): boolean {
   return err instanceof ProviderHttpError && err.status === 404;
 }
 
-
 function maxHistoryId(base: string, candidate: string | null | undefined): string {
   if (candidate === null || candidate === undefined || candidate === '') return base;
   if (base === '') return candidate;
@@ -289,49 +338,173 @@ function maxHistoryId(base: string, candidate: string | null | undefined): strin
   }
 }
 
+interface GmailSyncState {
+  v: 1;
+  mode: 'full' | 'incremental';
+  reset?: string;
+  /** 本批同步开始时的库内游标（增量 startHistoryId） */
+  baseHistoryId: string;
+  window: { since: string | null; until: string | null };
+  /** 已列举但尚未处理完的 ID */
+  pendingIds: string[];
+  /** 下一步列举的页令牌 */
+  pageToken?: string;
+  listingDone: boolean;
+  /** 全量开始拿到的 profile historyId */
+  profileHistoryId?: string;
+  newHistoryId: string;
+  /** 增量批是否见过任何 ID（未见过时用 profile 推进游标） */
+  sawIds: boolean;
+}
+
+function parseGmailState(raw: Record<string, unknown> | null): GmailSyncState | null {
+  if (!raw || raw.v !== 1) return null;
+  if (raw.mode !== 'full' && raw.mode !== 'incremental') return null;
+  if (typeof raw.baseHistoryId !== 'string' || typeof raw.newHistoryId !== 'string') return null;
+  if (!Array.isArray(raw.pendingIds) || typeof raw.listingDone !== 'boolean') return null;
+  const win =
+    raw.window && typeof raw.window === 'object' && !Array.isArray(raw.window)
+      ? (raw.window as Record<string, unknown>)
+      : {};
+  return {
+    v: 1,
+    mode: raw.mode,
+    ...(typeof raw.reset === 'string' ? { reset: raw.reset } : {}),
+    baseHistoryId: raw.baseHistoryId,
+    window: {
+      since: typeof win.since === 'string' ? win.since : null,
+      until: typeof win.until === 'string' ? win.until : null,
+    },
+    pendingIds: raw.pendingIds.filter((item): item is string => typeof item === 'string'),
+    ...(typeof raw.pageToken === 'string' && raw.pageToken !== '' ? { pageToken: raw.pageToken } : {}),
+    listingDone: raw.listingDone,
+    ...(typeof raw.profileHistoryId === 'string' ? { profileHistoryId: raw.profileHistoryId } : {}),
+    newHistoryId: raw.newHistoryId,
+    sawIds: raw.sawIds === true,
+  };
+}
+
 /** 纯逻辑 provider：可注入 fake GmailApi 做游标失效回退测试。 */
 export function createGmailProvider(api: GmailApi): MailProvider {
   return {
     provider: 'gmail',
-    async sync({ cursor, ingest, isArchived, window }): Promise<ProviderSyncResult> {
-      const prevHistory = cursor && typeof cursor.historyId === 'string' ? cursor.historyId : '';
-      let mode: 'full' | 'incremental' = prevHistory !== '' ? 'incremental' : 'full';
-      let reset: string | undefined;
-      let ids: string[] = [];
-      let newHistoryId = prevHistory;
-
-      if (mode === 'incremental') {
-        try {
-          const history = await api.listHistory(prevHistory);
-          ids = dedupeStrings(history.messageIds);
-          if (ids.length === 0) {
-            // 空增量里游标可能停在原值：用 profile 的最新 historyId 推进，但绝不倒退。
-            const profile = await api.getProfile();
-            newHistoryId = maxHistoryId(prevHistory, profile.historyId);
-          } else {
-            newHistoryId = maxHistoryId(prevHistory, history.lastHistoryId ?? prevHistory);
-          }
-        } catch (err) {
-          if (!isGmailHistoryExpired(err)) throw err;
-          mode = 'full';
-          reset = 'history_expired';
-        }
-      }
-
-      if (mode === 'full') {
-        const profile = await api.getProfile();
-        newHistoryId = maxHistoryId(prevHistory, profile.historyId);
-        // 时间窗口只作用于全量（首次 / 游标失效回退）；增量分支不传窗口。
-        const options: GmailListOptions = {};
-        if (window?.since) options.since = window.since;
-        if (window?.until) options.until = window.until;
-        ids = dedupeStrings(await api.listMessageIds(options));
-      }
-
+    async sync({ cursor, ingest, isArchived, window, budget, signal, checkpoint }): Promise<ProviderSyncResult> {
       const tally = newTally();
-      for (const id of ids) {
+      const prevHistory = cursor && typeof cursor.historyId === 'string' ? cursor.historyId : '';
+      const loaded = parseGmailState(checkpoint?.load() ?? null);
+      let st: GmailSyncState;
+      if (loaded) {
+        st = loaded;
+      } else {
+        st = {
+          v: 1,
+          mode: prevHistory !== '' ? 'incremental' : 'full',
+          baseHistoryId: prevHistory,
+          window: { since: window?.since ?? null, until: window?.until ?? null },
+          pendingIds: [],
+          listingDone: false,
+          newHistoryId: prevHistory,
+          sawIds: false,
+        };
+      }
+      let processedRun = 0;
+      const processedBefore = checkpoint?.processedBefore ?? 0;
+      const saveState = (): void => {
+        checkpoint?.save({
+          mode: st.mode,
+          state: { ...st } as unknown as Record<string, unknown>,
+          processed: processedBefore + processedRun,
+        });
+      };
+      const consumeOne = (): boolean => {
+        if (signal?.aborted === true) return false;
+        if (budget && !budget.tryConsume()) return false;
+        processedRun += 1;
+        return true;
+      };
+      const afterOne = (): void => {
+        if (processedRun > 0 && processedRun % 20 === 0) saveState();
+      };
+      const stopped = (): boolean => Boolean(signal?.aborted) || budget?.exhausted() === true;
+
+      for (let guard = 0; guard < 1_000_000; guard += 1) {
+        if (st.pendingIds.length === 0 && !st.listingDone) {
+          if (stopped()) break;
+          if (st.mode === 'full') {
+            if (st.profileHistoryId === undefined) {
+              if (stopped()) break;
+              const profile = await api.getProfile();
+              st.profileHistoryId = profile.historyId;
+              st.newHistoryId = maxHistoryId(st.baseHistoryId, profile.historyId);
+            }
+            const options: GmailListOptions = {};
+            if (st.window.since !== null) options.since = st.window.since;
+            if (st.window.until !== null) options.until = st.window.until;
+            if (api.listMessageIdsPage) {
+              if (st.pageToken) options.pageToken = st.pageToken;
+              const page = await api.listMessageIdsPage(options);
+              st.pendingIds = dedupeStrings([...st.pendingIds, ...page.ids]);
+              if (page.nextPageToken) {
+                st.pageToken = page.nextPageToken;
+              } else {
+                delete st.pageToken;
+                st.listingDone = true;
+              }
+            } else {
+              const ids = await api.listMessageIds(options);
+              st.pendingIds = dedupeStrings([...st.pendingIds, ...ids]);
+              delete st.pageToken;
+              st.listingDone = true;
+            }
+            saveState();
+          } else {
+            let page: GmailHistoryPage;
+            try {
+              if (api.listHistoryPage) {
+                page = await api.listHistoryPage({
+                  startHistoryId: st.baseHistoryId,
+                  ...(st.pageToken ? { pageToken: st.pageToken } : {}),
+                });
+              } else {
+                const history = await api.listHistory(st.baseHistoryId);
+                page = { messageIds: history.messageIds, lastHistoryId: history.lastHistoryId };
+              }
+            } catch (err) {
+              if (!isGmailHistoryExpired(err)) throw err;
+              st = {
+                v: 1,
+                mode: 'full',
+                reset: 'history_expired',
+                baseHistoryId: st.baseHistoryId,
+                window: st.window,
+                pendingIds: [],
+                listingDone: false,
+                newHistoryId: st.newHistoryId,
+                sawIds: false,
+              };
+              continue;
+            }
+            st.pendingIds = dedupeStrings([...st.pendingIds, ...page.messageIds]);
+            st.newHistoryId = maxHistoryId(st.newHistoryId, page.lastHistoryId ?? st.newHistoryId);
+            if (page.messageIds.length > 0) st.sawIds = true;
+            if (page.nextPageToken) {
+              st.pageToken = page.nextPageToken;
+            } else {
+              delete st.pageToken;
+              st.listingDone = true;
+            }
+            saveState();
+          }
+          continue;
+        }
+        if (st.pendingIds.length === 0) break;
+        if (signal?.aborted === true) break;
+        if (!consumeOne()) break;
+        const id = st.pendingIds[0]!;
         if (isArchived?.(id)) {
+          st.pendingIds.shift();
           tally.preSkipped += 1;
+          afterOne();
           continue;
         }
         try {
@@ -341,21 +514,59 @@ export function createGmailProvider(api: GmailApi): MailProvider {
             ...(fetched.internalDate !== undefined ? { internalDate: fetched.internalDate } : {}),
           });
         } catch (err) {
-          if (err instanceof RefreshFailedError) throw err;
+          if (err instanceof RefreshFailedError) {
+            saveState();
+            throw err;
+          }
           tally.checked += 1;
           tally.failed += 1;
         }
+        st.pendingIds.shift();
+        afterOne();
       }
 
+      const complete = st.pendingIds.length === 0 && st.listingDone;
+      if (complete) {
+        if (st.mode === 'incremental') {
+          if (!st.sawIds) {
+            // 空增量里游标可能停在原值：用 profile 的最新 historyId 推进，但绝不倒退。
+            const profile = await api.getProfile();
+            st.newHistoryId = maxHistoryId(st.baseHistoryId, profile.historyId);
+          } else {
+            st.newHistoryId = maxHistoryId(st.baseHistoryId, st.newHistoryId);
+          }
+        } else if (st.profileHistoryId === undefined) {
+          const profile = await api.getProfile();
+          st.profileHistoryId = profile.historyId;
+          st.newHistoryId = maxHistoryId(st.baseHistoryId, profile.historyId);
+        }
+        return {
+          mode: st.mode,
+          cursor: { historyId: st.newHistoryId },
+          ...(st.reset !== undefined ? { reset: st.reset } : {}),
+          checked: tally.checked,
+          added: tally.added,
+          skipped: tally.skipped,
+          failed: tally.failed,
+          preSkipped: tally.preSkipped,
+          complete: true,
+          processed: processedRun,
+          remaining: 0,
+        };
+      }
+      saveState();
       return {
-        mode,
-        cursor: { historyId: newHistoryId },
-        reset,
+        mode: st.mode,
+        cursor: { historyId: st.newHistoryId },
+        ...(st.reset !== undefined ? { reset: st.reset } : {}),
         checked: tally.checked,
         added: tally.added,
         skipped: tally.skipped,
         failed: tally.failed,
         preSkipped: tally.preSkipped,
+        complete: false,
+        processed: processedRun,
+        remaining: st.listingDone ? st.pendingIds.length : null,
       };
     },
   };
