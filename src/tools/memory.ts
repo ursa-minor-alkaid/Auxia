@@ -62,13 +62,14 @@ const MEMORY_PROPOSE_DESCRIPTION = [
 const MEMORY_COMMIT_DESCRIPTION = [
   '人工确认待审清单后调用：只接受本进程 memory_propose 生成的待审条目 id（或 approvalId 整批提交），未 propose 的未知 id、已过期 id、已提交 id 一律拒绝；不存在绕过 propose 的直接写入路径。',
   '先由无人值守上下文守卫本地拒绝（AA_UNATTENDED 非空时 memory_commit 会被拒绝并写审计）；落盘后写入 topics/<主题>.md（frontmatter 含 type / source / updated_at / expires_at 四字段）与 INDEX.md 索引行，外部来源另在 sources/ 写只含路径指针的文件（不含原文），并写审计日志。',
-  '若追加索引后超过常驻层硬上限（默认 200 行 / 25KB / 约 100 条，config.memory 可覆盖）或存在过期条目：超限时暂停写入并明确提示需要人工整理，不静默丢弃任何条目。',
+  '存在过期条目只告警、不拦截写入；仅当追加索引后超过常驻层硬上限（默认 200 行 / 25KB / 约 100 条，config.memory 可覆盖；按层与全局+项目合计判断，与 memory_index 口径一致）时才暂停写入并明确提示需要人工整理，不静默丢弃任何条目。',
   MEMORY_SAFETY_RULE,
   MEMORY_REVIEW_RULE,
 ].join('\n');
 
 const MEMORY_READ_DESCRIPTION = [
   '读取详情层：按主题名 / 主题 id / topics/<文件> 或记忆目录内的绝对路径返回 topic 文件路径、内容与 frontmatter 元数据（type / source / updated_at / expires_at）。可传 scope（global / project），默认先查全局再查项目。',
+  '默认跳过 expires_at 已过期的条目；需要查看过期条目时传 includeExpired: true。',
   '只读，不写盘；不用于读取邮件或微信原文（原文请按 sources/ 指针或归档路径按需查看）。',
   MEMORY_SAFETY_RULE,
   MEMORY_REVIEW_RULE,
@@ -76,6 +77,7 @@ const MEMORY_READ_DESCRIPTION = [
 
 const MEMORY_SEARCH_DESCRIPTION = [
   '检索记忆层（全局与项目两份 INDEX.md、topics/*.md 详情层、sources/ 原文库指针）：返回命中项的 scope、kind、id、标题、元数据（type / source / source_path / updated_at / expires_at）、文件路径与短片段，不返回全文或原文内容。',
+  '默认跳过 expires_at 已过期的条目（含对应的索引行）；需要检索过期条目时传 includeExpired: true。',
   '只读，不写盘；query 为空直接拒绝。sources/ 只存指向 mail / wechat 归档路径的指针，检索命中带元数据。',
   MEMORY_SAFETY_RULE,
   MEMORY_REVIEW_RULE,
@@ -190,13 +192,17 @@ export function registerMemoryTools(ctx: ToolCtx): ToolDef[] {
         properties: {
           topic: { type: 'string', description: '主题名 / 主题 id / topics/<文件> / 记忆目录内绝对路径' },
           scope: { type: 'string', enum: ['global', 'project'], description: '可选；默认全局优先再项目' },
+          includeExpired: {
+            type: 'boolean',
+            description: '可选；默认 false，已过 expires_at 的条目默认不返回，传 true 才包含',
+          },
         },
         required: ['topic'],
         additionalProperties: false,
       },
       handler: async (args): Promise<ToolResult> => {
         try {
-          return okResult(ctx, readMemory(ctx, args.topic, args.scope));
+          return okResult(ctx, readMemory(ctx, args.topic, args.scope, args.includeExpired));
         } catch (err) {
           return errorResult(ctx, describeFailure('memory_read', err));
         }
@@ -211,13 +217,20 @@ export function registerMemoryTools(ctx: ToolCtx): ToolDef[] {
           query: { type: 'string', description: '检索关键词（多个词用空格分隔，需全部命中）' },
           scope: { type: 'string', enum: ['global', 'project'], description: '可选；默认两层都查' },
           limit: { type: 'integer', minimum: 1, maximum: 50, description: '最多返回命中数，默认 20' },
+          includeExpired: {
+            type: 'boolean',
+            description: '可选；默认 false，已过 expires_at 的条目默认不返回，传 true 才包含',
+          },
         },
         required: ['query'],
         additionalProperties: false,
       },
       handler: async (args): Promise<ToolResult> => {
         try {
-          return okResult(ctx, searchMemory(ctx, args.query, args.scope, args.limit));
+          return okResult(
+            ctx,
+            searchMemory(ctx, args.query, args.scope, args.limit, args.includeExpired),
+          );
         } catch (err) {
           return errorResult(ctx, describeFailure('memory_search', err));
         }

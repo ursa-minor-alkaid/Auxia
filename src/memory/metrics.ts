@@ -39,11 +39,17 @@ export function countIndexLines(content: string): number {
   return content.endsWith('\n') ? parts.length - 1 : parts.length;
 }
 
-/** 常驻索引条目数：统计 Markdown 列表项 / 编号项行（INDEX.md 的索引条目形态）。 */
+/**
+ * 常驻索引条目数：只统计带指针的标准索引行（形如 `- [类型] 标题 — topics/xxx.md`，
+ * 或 `- [类型] 标题 — sources/xxx.md`）；手写的普通备注行不占条目配额。
+ */
+const STANDARD_INDEX_LINE =
+  /^\s*(?:[-*+]|\d+[.)])\s+\[[^\[\]\r\n]+\]\s+\S.*\s+—\s+(?:topics|sources)\/[^\s]+\.md\s*$/;
+
 export function countIndexEntries(content: string): number {
   let count = 0;
   for (const line of content.split(/\r?\n/)) {
-    if (/^\s*(?:[-*+]|\d+[.)])\s+\S/.test(line)) count += 1;
+    if (STANDARD_INDEX_LINE.test(line)) count += 1;
   }
   return count;
 }

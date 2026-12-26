@@ -551,11 +551,9 @@ interface LayerPlan {
   layer: MemoryLayer;
   writes: PlannedWrite[];
   indexContent: string;
-  metrics: MemoryIndexMetrics;
 }
 
-function formatLimitMessage(scope: MemoryScope, metrics: MemoryIndexMetrics): string {
-  const label = scope === 'global' ? '全局' : '项目';
+function formatLimitMessage(label: string, metrics: MemoryIndexMetrics): string {
   return (
     `记忆常驻索引超过上限（${label}：行 ${metrics.lines}/${metrics.limits.lines}，` +
     `字节 ${metrics.bytes}/${metrics.limits.bytes}，条目 ${metrics.entries}/${metrics.limits.entries}），` +
@@ -721,17 +719,32 @@ export function commitMemory(ctx: ToolCtx, rawId: unknown): Record<string, unkno
       writes.push(write);
     }
     const indexContent = prospective ?? '';
-    const metrics = metricsOfContent(layer.indexPath, indexContent, limits);
-    if (!metrics.withinLimits) {
-      safeAudit(ctx, {
-        action: 'memory_commit',
-        target: id,
-        result: 'limit_exceeded',
-        detail: `scope=${scope}; lines=${metrics.lines}/${limits.lines}; bytes=${metrics.bytes}/${limits.bytes}; entries=${metrics.entries}/${limits.entries}`,
-      });
-      throw new MemoryError(formatLimitMessage(scope, metrics), 'limit_exceeded');
-    }
-    plans.push({ layer, writes, indexContent, metrics });
+    plans.push({ layer, writes, indexContent });
+  }
+
+  // 与 getMemoryIndex 共用同一口径：按层与合计一起判断，避免提交前后结论不一致。
+  const overrides: Partial<Record<MemoryScope, { exists: boolean; content: string }>> = {};
+  for (const plan of plans) {
+    overrides[plan.layer.scope] = { exists: true, content: plan.indexContent };
+  }
+  const evaluation = evaluateMemoryLimits(layers, limits, overrides);
+  let limitBreach: { label: string; metrics: MemoryIndexMetrics } | null = null;
+  if (!evaluation.global.withinLimits) {
+    limitBreach = { label: '全局', metrics: evaluation.global };
+  } else if (evaluation.project && !evaluation.project.withinLimits) {
+    limitBreach = { label: '项目', metrics: evaluation.project };
+  } else if (!evaluation.combined.withinLimits) {
+    limitBreach = { label: '全局与项目合计', metrics: evaluation.combined };
+  }
+  if (limitBreach) {
+    const { label, metrics } = limitBreach;
+    safeAudit(ctx, {
+      action: 'memory_commit',
+      target: id,
+      result: 'limit_exceeded',
+      detail: `scope=${label}; lines=${metrics.lines}/${limits.lines}; bytes=${metrics.bytes}/${limits.bytes}; entries=${metrics.entries}/${limits.entries}`,
+    });
+    throw new MemoryError(formatLimitMessage(label, metrics), 'limit_exceeded');
   }
 
   // 写盘：topics 详情层 → sources 指针层 → INDEX.md 常驻索引层。
@@ -858,31 +871,6 @@ export function commitMemory(ctx: ToolCtx, rawId: unknown): Record<string, unkno
   return payload;
 }
 
-function metricsOfContent(
-  indexPath: string,
-  content: string,
-  limits: MemoryLimits,
-): MemoryIndexMetrics {
-  const lines = countIndexLines(content);
-  const bytes = countIndexBytes(content);
-  const entries = countIndexEntries(content);
-  const over: MemoryIndexOver = {
-    lines: lines > limits.lines,
-    bytes: bytes > limits.bytes,
-    entries: entries > limits.entries,
-  };
-  return {
-    indexPath,
-    exists: true,
-    lines,
-    bytes,
-    entries,
-    limits,
-    withinLimits: !over.lines && !over.bytes && !over.entries,
-    over,
-  };
-}
-
 // ---------------------------------------------------------------------------
 // 读取、检索、索引
 // ---------------------------------------------------------------------------
@@ -937,19 +925,70 @@ function collectExpiredEntries(
   return expired;
 }
 
-function combineLimitCheck(
+interface MemoryLimitEvaluation {
+  global: MemoryIndexMetrics;
+  project: MemoryIndexMetrics | null;
+  combined: MemoryIndexMetrics;
+}
+
+/**
+ * 记忆常驻索引上限的统一计算：memory_index 与 memory_commit 预检共用同一函数，
+ * 保证按层（全局 / 项目）与合计两种口径的结论一致。
+ */
+function evaluateMemoryLimits(
   layers: { global: MemoryLayer; project: MemoryLayer | null },
   limits: MemoryLimits,
-): { metrics: MemoryIndexMetrics; reasons: string[] } {
-  const globalContent = readIndexContent(layers.global.indexPath);
-  const projectContent = layers.project ? readIndexContent(layers.project.indexPath) : null;
-  const totalLines =
-    countIndexLines(globalContent.content) + (projectContent ? countIndexLines(projectContent.content) : 0);
-  const totalBytes =
-    globalContent.bytes + (projectContent ? projectContent.bytes : 0);
-  const totalEntries =
-    countIndexEntries(globalContent.content) +
-    (projectContent ? countIndexEntries(projectContent.content) : 0);
+  overrides: Partial<Record<MemoryScope, { exists: boolean; content: string }>> = {},
+): MemoryLimitEvaluation {
+  interface Snapshot {
+    scope: MemoryScope;
+    layer: MemoryLayer;
+    exists: boolean;
+    content: string;
+    bytes: number;
+  }
+  const snapshot = (scope: MemoryScope, layer: MemoryLayer): Snapshot => {
+    const override = overrides[scope];
+    if (override) {
+      return {
+        scope,
+        layer,
+        exists: override.exists,
+        content: override.content,
+        bytes: countIndexBytes(override.content),
+      };
+    }
+    const read = readIndexContent(layer.indexPath);
+    return { scope, layer, exists: read.exists, content: read.content, bytes: read.bytes };
+  };
+  const toMetrics = (snap: Snapshot): MemoryIndexMetrics => {
+    const lines = countIndexLines(snap.content);
+    const entries = countIndexEntries(snap.content);
+    const over: MemoryIndexOver = {
+      lines: lines > limits.lines,
+      bytes: snap.bytes > limits.bytes,
+      entries: entries > limits.entries,
+    };
+    return {
+      indexPath: snap.layer.indexPath,
+      exists: snap.exists,
+      lines,
+      bytes: snap.bytes,
+      entries,
+      limits,
+      withinLimits: !over.lines && !over.bytes && !over.entries,
+      over,
+    };
+  };
+
+  const globalSnap = snapshot('global', layers.global);
+  const projectSnap = layers.project ? snapshot('project', layers.project) : null;
+  const globalMetrics = toMetrics(globalSnap);
+  const projectMetrics = projectSnap ? toMetrics(projectSnap) : null;
+
+  const totalLines = globalMetrics.lines + (projectMetrics?.lines ?? 0);
+  const totalBytes = globalMetrics.bytes + (projectMetrics?.bytes ?? 0);
+  const totalEntries = globalMetrics.entries + (projectMetrics?.entries ?? 0);
   const over: MemoryIndexOver = {
     lines: totalLines > limits.lines,
     bytes: totalBytes > limits.bytes,
@@ -957,7 +996,7 @@ function combineLimitCheck(
   };
   const combined: MemoryIndexMetrics = {
     indexPath: null,
-    exists: globalContent.exists || Boolean(projectContent?.exists),
+    exists: globalMetrics.exists || Boolean(projectMetrics?.exists),
     lines: totalLines,
     bytes: totalBytes,
     entries: totalEntries,
@@ -965,60 +1004,50 @@ function combineLimitCheck(
     withinLimits: !over.lines && !over.bytes && !over.entries,
     over,
   };
-  const reasons: string[] = [];
-  if (!combined.withinLimits) {
-    reasons.push(
-      `全局与项目常驻索引合计超过上限（行 ${totalLines}/${limits.lines}，字节 ${totalBytes}/${limits.bytes}，条目 ${totalEntries}/${limits.entries}）`,
-    );
-  }
-  return { metrics: combined, reasons };
+  return { global: globalMetrics, project: projectMetrics, combined };
+}
+
+function combinedLimitReason(metrics: MemoryIndexMetrics): string {
+  return `全局与项目常驻索引合计超过上限（行 ${metrics.lines}/${metrics.limits.lines}，字节 ${metrics.bytes}/${metrics.limits.bytes}，条目 ${metrics.entries}/${metrics.limits.entries}）`;
 }
 
 export function getMemoryIndex(ctx: ToolCtx): Record<string, unknown> {
   const layers = resolveMemoryLayers(ctx);
   const limits = resolveMemoryLimits(ctx.config.memory);
+  const evaluation = evaluateMemoryLimits(layers, limits);
+  const globalContent = readIndexContent(layers.global.indexPath);
+  const projectContent = layers.project ? readIndexContent(layers.project.indexPath) : null;
 
-  const buildLayerView = (layer: MemoryLayer | null, scope: MemoryScope) => {
-    if (!layer) {
-      const empty = emptyIndexMetrics(null, limits);
-      return {
-        scope,
+  const globalView = {
+    scope: 'global' as const,
+    base: layers.global.base,
+    available: true,
+    content: globalContent.content,
+    ...evaluation.global,
+  };
+  const projectView = layers.project
+    ? {
+        scope: 'project' as const,
+        base: layers.project.base,
+        available: true,
+        content: projectContent?.content ?? '',
+        ...(evaluation.project as MemoryIndexMetrics),
+      }
+    : {
+        scope: 'project' as const,
         base: null,
         available: false,
         content: '',
-        ...empty,
+        ...emptyIndexMetrics(null, limits),
       };
-    }
-    const { exists, content, bytes } = readIndexContent(layer.indexPath);
-    const lines = countIndexLines(content);
-    const entries = countIndexEntries(content);
-    const over: MemoryIndexOver = {
-      lines: lines > limits.lines,
-      bytes: bytes > limits.bytes,
-      entries: entries > limits.entries,
-    };
-    const metrics: MemoryIndexMetrics = {
-      indexPath: layer.indexPath,
-      exists,
-      lines,
-      bytes,
-      entries,
-      limits,
-      withinLimits: !over.lines && !over.bytes && !over.entries,
-      over,
-    };
-    return { scope, base: layer.base, available: true, content, ...metrics };
-  };
-
-  const globalView = buildLayerView(layers.global, 'global');
-  const projectView = buildLayerView(layers.project, 'project');
-  const combinedCheck = combineLimitCheck(layers, limits);
   const expired = collectExpiredEntries(layers, new Date());
 
   const reasons: string[] = [];
-  if (!globalView.withinLimits) reasons.push('全局记忆常驻索引超过硬上限（行 / 字节 / 条目）');
-  if (projectView.available && !projectView.withinLimits) reasons.push('项目记忆常驻索引超过硬上限（行 / 字节 / 条目）');
-  if (!combinedCheck.metrics.withinLimits) reasons.push(...combinedCheck.reasons);
+  if (!evaluation.global.withinLimits) reasons.push('全局记忆常驻索引超过硬上限（行 / 字节 / 条目）');
+  if (evaluation.project && !evaluation.project.withinLimits) {
+    reasons.push('项目记忆常驻索引超过硬上限（行 / 字节 / 条目）');
+  }
+  if (!evaluation.combined.withinLimits) reasons.push(combinedLimitReason(evaluation.combined));
   if (expired.length > 0) reasons.push(`存在 ${expired.length} 条已过期条目，建议整理`);
   const warnings: string[] = [];
   if (!layers.project) warnings.push('未配置 inboxProjectRoot，项目记忆层不可用（仅返回全局记忆）');
@@ -1028,7 +1057,7 @@ export function getMemoryIndex(ctx: ToolCtx): Record<string, unknown> {
   return {
     global: globalView,
     project: projectView,
-    combined: combinedCheck.metrics,
+    combined: evaluation.combined,
     limits,
     needsCompaction: reasons.length > 0,
     needs_compaction: reasons.length > 0,
@@ -1061,6 +1090,29 @@ function scopedLayers(
   return layers.project ? [layers.global, layers.project] : [layers.global];
 }
 
+function isFileExpired(file: ParsedFile, now: Date): boolean {
+  const expires = file.meta.expires_at;
+  return Boolean(expires && isEntryExpired(expires, now));
+}
+
+function matchParsedFile(files: ParsedFile[], lower: string): { file: ParsedFile; matchedBy: string } | undefined {
+  const byStem = files
+    .filter((file) => file.stem.toLowerCase() === lower)
+    .map((file) => ({ file, matchedBy: 'stem' }))[0];
+  if (byStem) return byStem;
+  const byId = files
+    .filter((file) => (file.meta.id ?? file.meta.entry_id ?? '').toLowerCase() === lower)
+    .map((file) => ({ file, matchedBy: 'id' }))[0];
+  if (byId) return byId;
+  const byTitle = files
+    .filter((file) => file.title.toLowerCase() === lower)
+    .map((file) => ({ file, matchedBy: 'title' }))[0];
+  if (byTitle) return byTitle;
+  return files
+    .filter((file) => file.stem.toLowerCase().startsWith(`${lower}-`))
+    .map((file) => ({ file, matchedBy: 'prefix' }))[0];
+}
+
 function metadataView(meta: MemoryTopicMeta, kind: 'topic' | 'source', title: string): Record<string, unknown> {
   const out: Record<string, unknown> = { title };
   if (kind === 'topic') {
@@ -1082,12 +1134,19 @@ function isInsideDir(target: string, dir: string): boolean {
   return resolvedTarget === resolvedDir || resolvedTarget.startsWith(`${resolvedDir}${sep}`);
 }
 
-export function readMemory(ctx: ToolCtx, rawTopic: unknown, rawScope?: unknown): Record<string, unknown> {
+export function readMemory(
+  ctx: ToolCtx,
+  rawTopic: unknown,
+  rawScope?: unknown,
+  rawIncludeExpired?: unknown,
+): Record<string, unknown> {
   if (typeof rawTopic !== 'string' || rawTopic.trim() === '') {
     throw new MemoryError('memory_read 需要 topic 参数（主题名、主题 id 或 topics/ 下的文件名）');
   }
   const raw = rawTopic.trim();
   const scope = parseScopeArg(rawScope);
+  const includeExpired = rawIncludeExpired === true;
+  const now = new Date();
   const layers = resolveMemoryLayers(ctx);
   const available = scopedLayers(layers, scope);
 
@@ -1101,6 +1160,12 @@ export function readMemory(ctx: ToolCtx, rawTopic: unknown, rawScope?: unknown):
         if (!existsSync(resolved)) continue;
         const text = readFileSync(resolved, 'utf8');
         const { meta, body } = parseFrontmatter(text);
+        if (!includeExpired && meta.expires_at && isEntryExpired(meta.expires_at, now)) {
+          throw new MemoryError(
+            `记忆条目已过期（expires_at: ${meta.expires_at}），默认不返回；如需查看请传 includeExpired: true`,
+            'expired',
+          );
+        }
         const stem = resolved.replace(/\\/g, '/').split('/').pop()?.replace(/\.md$/i, '') ?? '';
         const title = kind === 'topic' ? titleFromBody(body, meta.title ?? stem) : `原文指针：${meta.source_path ?? stem}`;
         return {
@@ -1134,29 +1199,13 @@ export function readMemory(ctx: ToolCtx, rawTopic: unknown, rawScope?: unknown):
   if (needle === '') throw new MemoryError('topic 参数不能为空');
   const lower = needle.toLowerCase();
 
+  let expiredMatchFound = false;
   for (const layer of available) {
     const kinds: Array<'topic' | 'source'> = kindHint ? [kindHint] : ['topic', 'source'];
     for (const kind of kinds) {
       const files = readParsedFiles(layer, kind);
-      let match: { file: ParsedFile; matchedBy: string } | undefined;
-      match = files
-        .filter((file) => file.stem.toLowerCase() === lower)
-        .map((file) => ({ file, matchedBy: 'stem' }))[0];
-      if (!match) {
-        match = files
-          .filter((file) => (file.meta.id ?? file.meta.entry_id ?? '').toLowerCase() === lower)
-          .map((file) => ({ file, matchedBy: 'id' }))[0];
-      }
-      if (!match) {
-        match = files
-          .filter((file) => file.title.toLowerCase() === lower)
-          .map((file) => ({ file, matchedBy: 'title' }))[0];
-      }
-      if (!match) {
-        match = files
-          .filter((file) => file.stem.toLowerCase().startsWith(`${lower}-`))
-          .map((file) => ({ file, matchedBy: 'prefix' }))[0];
-      }
+      const visible = includeExpired ? files : files.filter((file) => !isFileExpired(file, now));
+      const match = matchParsedFile(visible, lower);
       if (match) {
         const { file } = match;
         const text = readFileSync(file.path, 'utf8');
@@ -1170,12 +1219,23 @@ export function readMemory(ctx: ToolCtx, rawTopic: unknown, rawScope?: unknown):
           matchedBy: match.matchedBy,
         };
       }
+      if (!includeExpired) {
+        const hidden = files.filter((file) => isFileExpired(file, now));
+        if (matchParsedFile(hidden, lower)) expiredMatchFound = true;
+      }
     }
   }
 
-  const stems = available.flatMap((layer) => readParsedFiles(layer, 'topic').map((file) => file.stem));
+  const stems = available.flatMap((layer) =>
+    readParsedFiles(layer, 'topic')
+      .filter((file) => includeExpired || !isFileExpired(file, now))
+      .map((file) => file.stem),
+  );
   const hint = stems.length > 0 ? `；可用主题（最多 10 个）：${stems.slice(0, 10).join('、')}` : '';
-  throw new MemoryError(`未找到记忆主题：${raw}${hint}`, 'not_found');
+  const expiredHint = expiredMatchFound
+    ? '（匹配的条目已过期，默认不返回；如需查看请传 includeExpired: true）'
+    : '';
+  throw new MemoryError(`未找到记忆主题：${raw}${hint}${expiredHint}`, 'not_found');
 }
 
 function makeSnippet(text: string, terms: string[], maxChars = 120): string {
@@ -1204,12 +1264,15 @@ export function searchMemory(
   rawQuery: unknown,
   rawScope?: unknown,
   rawLimit?: unknown,
+  rawIncludeExpired?: unknown,
 ): Record<string, unknown> {
   if (typeof rawQuery !== 'string' || rawQuery.trim() === '') {
     throw new MemoryError('memory_search 需要非空 query 参数');
   }
   const query = rawQuery.trim();
   const scope = parseScopeArg(rawScope);
+  const includeExpired = rawIncludeExpired === true;
+  const now = new Date();
   let limit = 20;
   if (typeof rawLimit === 'number' && Number.isFinite(rawLimit)) {
     limit = Math.max(1, Math.min(50, Math.floor(rawLimit)));
@@ -1226,7 +1289,17 @@ export function searchMemory(
   const seenTopicPaths = new Set<string>();
 
   for (const layer of available) {
-    for (const file of readParsedFiles(layer, 'topic')) {
+    const expiredPaths = new Set<string>();
+    const topicFiles = readParsedFiles(layer, 'topic');
+    const sourceFiles = readParsedFiles(layer, 'source');
+    if (!includeExpired) {
+      for (const file of [...topicFiles, ...sourceFiles]) {
+        if (isFileExpired(file, now)) expiredPaths.add(resolve(file.path));
+      }
+    }
+
+    for (const file of topicFiles) {
+      if (expiredPaths.has(resolve(file.path))) continue;
       const metaText = Object.values(file.meta).filter(Boolean).join(' ');
       const haystack = `${file.title}\n${metaText}\n${file.body}`;
       if (!matches(haystack)) continue;
@@ -1247,7 +1320,8 @@ export function searchMemory(
       seenTopicPaths.add(resolve(file.path));
     }
 
-    for (const file of readParsedFiles(layer, 'source')) {
+    for (const file of sourceFiles) {
+      if (expiredPaths.has(resolve(file.path))) continue;
       const metaText = Object.values(file.meta).filter(Boolean).join(' ');
       const haystack = `${file.title}\n${metaText}\n${file.body}`;
       if (!matches(haystack)) continue;
@@ -1272,10 +1346,15 @@ export function searchMemory(
       for (const line of content.split(/\r?\n/)) {
         if (!/^\s*(?:[-*+]|\d+[.)])\s+\S/.test(line)) continue;
         if (!matches(line)) continue;
-        const pointer = /topics\/([^\s)]+?\.md)/.exec(line);
+        const pointer = /—\s+(topics|sources)\/([^\s)]+?\.md)/.exec(line);
         if (pointer) {
-          const topicPath = join(layer.topicsDir, pointer[1]);
-          if (seenTopicPaths.has(resolve(topicPath))) continue;
+          const kind = pointer[1];
+          const pointerPath = join(
+            kind === 'topics' ? layer.topicsDir : layer.sourcesDir,
+            pointer[2],
+          );
+          if (expiredPaths.has(resolve(pointerPath))) continue;
+          if (kind === 'topics' && seenTopicPaths.has(resolve(pointerPath))) continue;
         }
         hits.push({
           scope: layer.scope,

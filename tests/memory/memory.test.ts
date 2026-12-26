@@ -286,7 +286,7 @@ describe('记忆管理域', () => {
     const memoryDir = join(env.home, 'memory');
     mkdirSync(memoryDir, { recursive: true });
     const indexPath = join(memoryDir, 'INDEX.md');
-    const overContent = `${Array.from({ length: 100 }, (_, i) => `- 既有条目 ${i + 1} — topics/old-${i + 1}.md`).join('\n')}\n`;
+    const overContent = `${Array.from({ length: 100 }, (_, i) => `- [偏好] 既有条目 ${i + 1} — topics/old-${i + 1}.md`).join('\n')}\n`;
     writeFileSync(indexPath, overContent, 'utf8');
 
     const proposed = await call(tools, 'memory_propose', { items: [validItem()] });
@@ -367,14 +367,15 @@ describe('记忆管理域', () => {
     expect(res.isError).toBe(false);
     expect(res.json?.global?.exists).toBe(true);
     expect(res.json?.global?.lines).toBe(3);
-    expect(res.json?.global?.entries).toBe(3);
+    // 手写的普通备注行不占条目配额，只统计带指针的标准索引行。
+    expect(res.json?.global?.entries).toBe(0);
     expect(res.json?.global?.bytes).toBeGreaterThan(0);
     expect(res.json?.global?.content).toContain('条目 1');
     expect(res.json?.project?.exists).toBe(true);
     expect(res.json?.project?.lines).toBe(2);
-    expect(res.json?.project?.entries).toBe(2);
+    expect(res.json?.project?.entries).toBe(0);
     expect(res.json?.combined?.lines).toBe(5);
-    expect(res.json?.combined?.entries).toBe(5);
+    expect(res.json?.combined?.entries).toBe(0);
     expect(res.json?.combined?.bytes).toBe(
       (res.json?.global?.bytes as number) + (res.json?.project?.bytes as number),
     );
@@ -382,7 +383,10 @@ describe('记忆管理域', () => {
     expect(res.json?.needsCompaction).toBe(false);
 
     // 顶到超限：不静默丢弃，明确给出 needsCompaction 与原因。
-    const over = `${Array.from({ length: 101 }, (_, i) => `- 超限条目 ${i}`).join('\n')}\n`;
+    const over = `${Array.from(
+      { length: 101 },
+      (_, i) => `- [偏好] 超限条目 ${i} — topics/over-${i}.md`,
+    ).join('\n')}\n`;
     writeFileSync(globalIndex, over, 'utf8');
     const overRes = await call(tools, 'memory_index', {});
     expect(overRes.json?.global?.entries).toBe(101);
@@ -391,6 +395,205 @@ describe('记忆管理域', () => {
     expect(overRes.json?.needsCompaction).toBe(true);
     expect((overRes.json?.compactionReasons as string[]).join('\n')).toContain('超过硬上限');
     expect(readFileSync(globalIndex, 'utf8')).toBe(over);
+  });
+
+  it('过期条目默认读不到、搜不到，includeExpired 时能拿到', async () => {
+    const { tools } = setup();
+    const archiveFile = join('D:', 'mail', 'expired-mail.md');
+    const proposed = await call(tools, 'memory_propose', {
+      items: [
+        validItem({
+          title: '过期条目',
+          content: '过期记忆内容 expired-marker',
+          expires_at: '2020-01-01',
+        }),
+        validItem({
+          title: '过期邮件指针',
+          content: '过期外部来源 expired-source-marker',
+          type: '索引指针',
+          source: '邮件',
+          source_path: archiveFile,
+          expires_at: '2019-06-01',
+        }),
+        validItem({
+          title: '有效条目',
+          content: '有效记忆内容 valid-marker',
+          expires_at: 'never',
+        }),
+      ],
+    });
+    expect(proposed.isError).toBe(false);
+    const committed = await call(tools, 'memory_commit', {
+      id: proposed.json?.approvalId as string,
+    });
+    expect(committed.isError).toBe(false);
+    expect(committed.json?.committedCount).toBe(3);
+    // 过期条目只告警，不拦截写入。
+    expect((committed.json?.warnings as string[]).join('\n')).toContain('过期');
+
+    const topicPath = (committed.json?.entries as Array<Record<string, any>>).find(
+      (entry) => entry.title === '过期条目',
+    )?.topicPath as string;
+    expect(typeof topicPath).toBe('string');
+
+    // 默认读不到过期条目（按标题、按路径都一样）。
+    const readExpired = await call(tools, 'memory_read', { topic: '过期条目' });
+    expect(readExpired.isError).toBe(true);
+    expect(readExpired.text).toContain('过期');
+    const readExpiredPath = await call(tools, 'memory_read', { topic: topicPath });
+    expect(readExpiredPath.isError).toBe(true);
+    expect(readExpiredPath.text).toContain('过期');
+    const readExpiredIncluded = await call(tools, 'memory_read', {
+      topic: '过期条目',
+      includeExpired: true,
+    });
+    expect(readExpiredIncluded.isError).toBe(false);
+    expect(readExpiredIncluded.json?.content).toContain('expired-marker');
+
+    // 有效条目默认可读。
+    const readValid = await call(tools, 'memory_read', { topic: '有效条目' });
+    expect(readValid.isError).toBe(false);
+    expect(readValid.json?.content).toContain('valid-marker');
+
+    // 默认搜不到过期主题、过期 sources 指针与对应索引行。
+    const searchExpired = await call(tools, 'memory_search', { query: 'expired-marker' });
+    expect(searchExpired.isError).toBe(false);
+    expect(searchExpired.json?.total).toBe(0);
+    const searchSource = await call(tools, 'memory_search', { query: 'expired-source-marker' });
+    expect(searchSource.json?.total).toBe(0);
+    const searchPointer = await call(tools, 'memory_search', { query: 'expired-mail.md' });
+    expect(searchPointer.json?.total).toBe(0);
+    const searchValid = await call(tools, 'memory_search', { query: 'valid-marker' });
+    expect(searchValid.json?.total).toBe(1);
+
+    // includeExpired: true 时能搜到过期主题与 sources 指针。
+    const searchIncluded = await call(tools, 'memory_search', {
+      query: 'expired-marker',
+      includeExpired: true,
+    });
+    expect(searchIncluded.json?.total).toBeGreaterThanOrEqual(1);
+    expect(
+      (searchIncluded.json?.hits as Array<Record<string, unknown>>).some(
+        (hit) => hit.kind === 'topic' && hit.title === '过期条目',
+      ),
+    ).toBe(true);
+    const sourceIncluded = await call(tools, 'memory_search', {
+      query: 'expired-mail.md',
+      includeExpired: true,
+    });
+    expect(
+      (sourceIncluded.json?.hits as Array<Record<string, unknown>>).some(
+        (hit) => hit.kind === 'source' && String(hit.source_path).includes('expired-mail.md'),
+      ),
+    ).toBe(true);
+
+    // schema 暴露 includeExpired，描述与实现一致。
+    expect(tools.get('memory_read')?.inputSchema).toMatchObject({
+      properties: { includeExpired: { type: 'boolean' } },
+    });
+    expect(tools.get('memory_search')?.inputSchema).toMatchObject({
+      properties: { includeExpired: { type: 'boolean' } },
+    });
+    expect(tools.get('memory_read')?.description).toContain('includeExpired');
+    expect(tools.get('memory_search')?.description).toContain('includeExpired');
+  });
+
+  it('普通备注行不占条目配额，只统计带 topics/ 或 sources/ 指针的标准索引行', async () => {
+    const env = makeTestEnv();
+    cleanups.push(env.cleanup);
+    writeJson(env.configPath, {
+      inboxProjectRoot: env.inbox,
+      accounts: [],
+      wechat: { sourceDirs: [], layout: '3x' },
+      memory: { maxEntries: 4 },
+    });
+    const ctx = makeCtx(env.env);
+    const tools = buildTools(ctx);
+    const memoryDir = join(env.home, 'memory');
+    mkdirSync(memoryDir, { recursive: true });
+    const indexPath = join(memoryDir, 'INDEX.md');
+    const notes = [
+      '- 手写备注一',
+      '* 手写备注二',
+      '1. 手写备注三',
+      '- 普通列表项',
+    ].join('\n');
+    writeFileSync(indexPath, `${notes}\n- [偏好] 标准条目 — topics/std-1.md\n- [索引指针] 来源条目 — sources/src-1.md\n`, 'utf8');
+
+    const indexRes = await call(tools, 'memory_index', {});
+    expect(indexRes.json?.global?.entries).toBe(2);
+    expect(indexRes.json?.global?.lines).toBe(6);
+
+    // 4 行普通备注不占配额：初始 2 条标准行 + 再提交 2 条应占满上限 4，第 3 条才被拒绝。
+    const written: string[] = [];
+    for (const title of ['补充一', '补充二']) {
+      const p = await call(tools, 'memory_propose', {
+        items: [validItem({ title, content: `${title}内容` })],
+      });
+      const c = await call(tools, 'memory_commit', { id: p.json?.items?.[0]?.id as string });
+      expect(c.isError).toBe(false);
+      written.push(c.json?.topicPath as string);
+    }
+    expect(written.every((p) => existsSync(p))).toBe(true);
+
+    const third = await call(tools, 'memory_propose', {
+      items: [validItem({ title: '补充三', content: '补充三内容' })],
+    });
+    const rejected = await call(tools, 'memory_commit', { id: third.json?.items?.[0]?.id as string });
+    expect(rejected.isError).toBe(true);
+    expect(rejected.text).toContain('超过上限');
+    expect(readFileSync(indexPath, 'utf8')).toContain('手写备注一');
+  });
+
+  it('提交前预检与 memory_index 上限口径一致（按层与全局+项目合计），过期条目只告警不拦截', async () => {
+    const env = makeTestEnv();
+    cleanups.push(env.cleanup);
+    writeJson(env.configPath, {
+      inboxProjectRoot: env.inbox,
+      accounts: [],
+      wechat: { sourceDirs: [], layout: '3x' },
+      memory: { maxEntries: 2 },
+    });
+    const ctx = makeCtx(env.env);
+    const tools = buildTools(ctx);
+    const globalDir = join(env.home, 'memory');
+    const projectDir = join(env.inbox, 'resources', '文档汇总', 'memory');
+    mkdirSync(globalDir, { recursive: true });
+    mkdirSync(projectDir, { recursive: true });
+    writeFileSync(
+      join(globalDir, 'INDEX.md'),
+      '- [偏好] 既有全局 — topics/global-1.md\n',
+      'utf8',
+    );
+    writeFileSync(
+      join(projectDir, 'INDEX.md'),
+      '- [偏好] 既有项目 — topics/project-1.md\n',
+      'utf8',
+    );
+
+    // 现状合计 2 条刚好在 maxEntries=2 以内；全局追加 1 条后单层仍为 2（未超），
+    // 但合计变成 3 超过上限；memory_index 会报合计超限，因此 commit 也必须拒绝（同一口径）。
+    const probeIndex = await call(tools, 'memory_index', {});
+    expect(probeIndex.json?.global?.withinLimits).toBe(true);
+    expect(probeIndex.json?.project?.withinLimits).toBe(true);
+    expect(probeIndex.json?.combined?.entries).toBe(2);
+    expect(probeIndex.json?.combined?.withinLimits).toBe(true);
+
+    const proposed = await call(tools, 'memory_propose', {
+      items: [validItem({ title: '追加全局', content: '追加全局内容' })],
+    });
+    const commit = await call(tools, 'memory_commit', {
+      id: proposed.json?.items?.[0]?.id as string,
+    });
+    expect(commit.isError).toBe(true);
+    expect(commit.text).toContain('超过上限');
+    expect(commit.text).toContain('合计');
+
+    // memory_commit 描述与实现一致：过期只告警，超限才暂停写入。
+    const commitDesc = tools.get('memory_commit')?.description ?? '';
+    expect(commitDesc).toContain('存在过期条目只告警、不拦截写入');
+    expect(commitDesc).toContain('超过常驻层硬上限');
+    expect(commitDesc).toContain('暂停写入');
   });
 
   it('memory_read 返回详情路径与内容；memory_search 命中详情层与 sources 指针且只存指针', async () => {
