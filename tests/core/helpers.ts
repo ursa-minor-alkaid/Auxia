@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { createAudit } from '../../src/core/audit.js';
 import { loadConfig } from '../../src/core/config.js';
 import { createGuard } from '../../src/core/guard.js';
-import { createPaths } from '../../src/core/paths.js';
+import { createConfigState, createPaths } from '../../src/core/paths.js';
 import type { ToolCtx } from '../../src/tools/types.js';
 
 export function makeTempDir(prefix = 'aa-test-'): string {
@@ -52,5 +52,6 @@ export function makeCtx(env: NodeJS.ProcessEnv): ToolCtx {
   const paths = createPaths(config, env);
   const audit = createAudit(paths.home.auditLog);
   const guard = createGuard({ audit, env });
-  return { config, paths, audit, guard };
+  const configState = createConfigState(paths.home.configFile);
+  return { config, paths, audit, guard, configState };
 }

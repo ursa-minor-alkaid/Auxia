@@ -40,7 +40,16 @@ interface DiskStatus {
 
 interface StatusSummary {
   configured: boolean;
-  config: { path: string; error?: string };
+  config: {
+    path: string;
+    error?: string;
+    /** 最近一次成功加载配置的时间（ISO 8601） */
+    loaded_at: string;
+    /** 配置文件的修改时间（ISO 8601；文件不存在时为 null） */
+    mtime: string | null;
+    /** 最近一次重载失败的原因（中文）；成功或未失败时为 null */
+    reload_error: string | null;
+  };
   archive: {
     root: string;
     dirs: Record<string, boolean>;
@@ -307,10 +316,19 @@ async function buildStatus(ctx: ToolCtx): Promise<StatusSummary> {
   if (projectMemory.exists && !projectMemory.withinLimits) {
     pendingIssues.push('项目记忆常驻索引超过上限（行 / 字节 / 条目），请整理压缩');
   }
+  if (ctx.configState.reloadError) {
+    pendingIssues.push(`配置重载失败（沿用上次有效配置）：${guard.redact(ctx.configState.reloadError)}`);
+  }
 
   const summary: StatusSummary = {
     configured: config.configured,
-    config: config.error ? { path: config.configPath, error: guard.redact(config.error) } : { path: config.configPath },
+    config: {
+      path: config.configPath,
+      ...(config.error ? { error: guard.redact(config.error) } : {}),
+      loaded_at: ctx.configState.loadedAt,
+      mtime: ctx.configState.mtimeMs === null ? null : new Date(ctx.configState.mtimeMs).toISOString(),
+      reload_error: ctx.configState.reloadError === null ? null : guard.redact(ctx.configState.reloadError),
+    },
     archive: archive
       ? {
           root: archive.root,
@@ -329,7 +347,8 @@ async function buildStatus(ctx: ToolCtx): Promise<StatusSummary> {
 }
 
 const STATUS_DESCRIPTION = [
-  '返回行政助手当前状态短摘要：配置是否就绪（已配置 / 未配置）、归档根目录与各子目录是否存在、磁盘可用空间、各邮箱账号上次同步时间/游标是否存在、token 健康状态（ok / missing / refresh_failed 等状态字）、全局与项目记忆索引计量、未决问题列表。',
+  '返回行政助手当前状态短摘要：配置是否就绪（已配置 / 未配置）、配置加载时间与最近一次重载失败原因、归档根目录与各子目录是否存在、磁盘可用空间、各邮箱账号上次同步时间/游标是否存在、token 健康状态（ok / missing / refresh_failed 等状态字）、全局与项目记忆索引计量、未决问题列表。',
+  '配置热加载：每次工具调用前按配置文件修改时间与大小检查，改配置后无需重启即可生效；新配置无效时沿用上次有效配置，并在 config.reload_error 报告原因（config 内带 loaded_at / mtime / reload_error）。',
   '边界：只返回路径与状态字，绝不返回密码、token、授权码、会话密钥等任何凭据值；不触发取密、提交表单或发送消息。',
 ].join('\n');
 

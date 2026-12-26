@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { loadConfig } from './core/config.js';
-import { createPaths } from './core/paths.js';
+import { createConfigState, createPaths } from './core/paths.js';
 import { createAudit } from './core/audit.js';
 import { createGuard, redact } from './core/guard.js';
 import { registerAllTools } from './tools/index.js';
@@ -26,7 +26,8 @@ async function main(): Promise<void> {
   const paths = createPaths(config, process.env);
   const audit = createAudit(paths.home.auditLog);
   const guard = createGuard({ audit, env: process.env });
-  const ctx: ToolCtx = { config, paths, audit, guard };
+  const configState = createConfigState(paths.home.configFile);
+  const ctx: ToolCtx = { config, paths, audit, guard, configState };
 
   const tools = registerAllTools(ctx);
   const handle = await startServer(ctx, tools);

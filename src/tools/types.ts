@@ -1,5 +1,5 @@
 import type { AppConfig } from '../core/config.js';
-import type { Paths } from '../core/paths.js';
+import type { ConfigState, Paths } from '../core/paths.js';
 import type { Audit } from '../core/audit.js';
 import type { Guard } from '../core/guard.js';
 
@@ -8,6 +8,8 @@ export interface ToolCtx {
   paths: Paths;
   audit: Audit;
   guard: Guard;
+  /** 配置加载时间、配置文件修改时间与最近一次重载失败原因 */
+  configState: ConfigState;
 }
 
 export interface ToolResult {
