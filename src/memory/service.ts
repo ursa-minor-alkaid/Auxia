@@ -1,8 +1,9 @@
 // 记忆管理域核心逻辑（M1）：
-// - memory_propose 只校验并暂存在进程内存，绝不落盘；
-// - 只有 memory_commit(id) 能把待审条目写入 topics/ + INDEX.md + sources/ 指针，且 id 必须来自本进程 propose；
+// - memory_propose 只校验并保存待审条目到本地 pending 文件，不写 INDEX / topics；
+// - 新增、就地更新、删除与压缩都走“提议 → 人工确认 → memory_commit”；
 // - 无人值守上下文 memory_commit 由 ctx.guard.denyIfUnattended 本地拒绝并写审计；
-// - 常驻索引超限时先暂停写入并提示人工整理，不静默丢弃；不实现 M3 的压缩合并。
+// - 常驻索引超限时先暂停写入并提示人工整理，不静默丢弃；
+// - 项目记忆层可按子项目目录名隔离（memoryProjectRoot 可选配置）。
 import { randomBytes } from 'node:crypto';
 import {
   chmodSync,
@@ -11,10 +12,11 @@ import {
   readFileSync,
   readdirSync,
   renameSync,
+  statSync,
   unlinkSync,
   writeFileSync,
 } from 'node:fs';
-import { isAbsolute, join, resolve, sep } from 'node:path';
+import { basename, isAbsolute, join, resolve, sep } from 'node:path';
 import { DEFAULT_PROPOSAL_TTL_HOURS } from '../core/config.js';
 import type { ToolCtx } from '../tools/types.js';
 import {
@@ -39,11 +41,13 @@ import {
 } from './metrics.js';
 import {
   MEMORY_CONTENT_MAX_CHARS,
+  MEMORY_ENTRY_MODES,
   MEMORY_ENTRY_TYPES,
   MEMORY_PROPOSE_MAX_ITEMS,
   MEMORY_PROPOSAL_TTL_MS,
   MEMORY_SOURCE_TYPES,
   MEMORY_TITLE_MAX_CHARS,
+  type MemoryEntryMode,
   type MemoryEntryType,
   type MemoryIndexMetrics,
   type MemoryIndexOver,
@@ -51,6 +55,8 @@ import {
   type MemoryScope,
   type MemorySourceType,
   type MemoryTopicMeta,
+  type NormalizedAddMemoryItem,
+  type NormalizedDeleteMemoryItem,
   type NormalizedMemoryItem,
   type PendingMemoryBatch,
   type PendingMemoryEntry,
@@ -84,7 +90,9 @@ function layerFromBase(scope: MemoryScope, base: string): MemoryLayer {
   };
 }
 
-export function resolveMemoryLayers(ctx: ToolCtx): { global: MemoryLayer; project: MemoryLayer | null } {
+export function resolveMemoryLayers(
+  ctx: ToolCtx,
+): { global: MemoryLayer; project: MemoryLayer | null } {
   const globalLayer = layerFromBase('global', ctx.paths.home.memory);
   const projectLayer = ctx.paths.archive ? layerFromBase('project', ctx.paths.archive.memory) : null;
   return { global: globalLayer, project: projectLayer };
@@ -142,19 +150,30 @@ function isPendingMemoryEntryShape(raw: unknown): raw is PendingMemoryEntry {
   if (raw.status !== 'pending' && raw.status !== 'committed' && raw.status !== 'expired') return false;
   if (!isRecord(raw.item)) return false;
   const item = raw.item;
-  if (
-    typeof item.title !== 'string' ||
-    typeof item.content !== 'string' ||
-    typeof item.type !== 'string' ||
-    typeof item.source !== 'string' ||
-    typeof item.updatedAt !== 'string' ||
-    typeof item.expiresAt !== 'string' ||
-    (item.scope !== 'global' && item.scope !== 'project')
-  ) {
+  const mode = item.mode === undefined ? 'add' : item.mode;
+  if (typeof mode !== 'string' || !(MEMORY_ENTRY_MODES as readonly string[]).includes(mode)) {
     return false;
   }
+  if (item.scope !== 'global' && item.scope !== 'project') return false;
+  if (mode === 'delete') {
+    if (typeof item.requestedTopic !== 'string' || item.requestedTopic === '') return false;
+    if (typeof item.title !== 'string') return false;
+  } else {
+    if (
+      typeof item.title !== 'string' ||
+      typeof item.content !== 'string' ||
+      typeof item.type !== 'string' ||
+      typeof item.source !== 'string' ||
+      typeof item.updatedAt !== 'string' ||
+      typeof item.expiresAt !== 'string'
+    ) {
+      return false;
+    }
+    if (item.requestedTopic !== undefined && typeof item.requestedTopic !== 'string') return false;
+  }
   if (item.sourcePath !== undefined && typeof item.sourcePath !== 'string') return false;
-  if (item.requestedTopic !== undefined && typeof item.requestedTopic !== 'string') return false;
+  if (raw.targetPath !== undefined && typeof raw.targetPath !== 'string') return false;
+  if (raw.targetId !== undefined && typeof raw.targetId !== 'string') return false;
   return true;
 }
 
@@ -222,6 +241,9 @@ function loadPendingFromDisk(ctx: ToolCtx): void {
     pendingBatches.set(parsed.batch.approvalId, parsed.batch);
     for (const entry of parsed.entries) {
       if (entry.approvalId !== parsed.batch.approvalId) continue;
+      // 旧版待审文件没有 mode 字段，按新增处理。
+      const legacyItem = entry.item as { mode?: string };
+      if (!legacyItem.mode) legacyItem.mode = 'add';
       pendingEntries.set(entry.id, entry);
     }
   }
@@ -463,7 +485,11 @@ function validateIsoField(
   return value;
 }
 
-function normalizeScope(raw: unknown, ctx: ToolCtx, index: number): MemoryScope {
+function normalizeScope(
+  raw: unknown,
+  projectAvailable: boolean,
+  index: number,
+): MemoryScope {
   if (raw === undefined || raw === null || raw === '') return 'global';
   if (typeof raw !== 'string') throw new MemoryError(`条目[${index}] 的 scope 必须是 global 或 project`);
   const key = raw.trim().toLowerCase();
@@ -471,8 +497,10 @@ function normalizeScope(raw: unknown, ctx: ToolCtx, index: number): MemoryScope 
   if (key === 'global' || key === '全局' || key === 'auto') scope = 'global';
   else if (key === 'project' || key === '项目') scope = 'project';
   else throw new MemoryError(`条目[${index}] 的 scope 非法："${collapseSingleLine(raw, 20)}"；只允许 global 或 project`);
-  if (scope === 'project' && !ctx.paths.archive) {
-    throw new MemoryError(`条目[${index}] 指定了 project 作用域，但未配置 inboxProjectRoot，项目记忆层不可用`);
+  if (scope === 'project' && !projectAvailable) {
+    throw new MemoryError(
+      `条目[${index}] 指定了 project 作用域，但未配置 inboxProjectRoot / memoryProjectRoot，项目记忆层不可用`,
+    );
   }
   return scope;
 }
@@ -481,7 +509,9 @@ function normalizeMemoryItem(
   ctx: ToolCtx,
   raw: unknown,
   index: number,
-): NormalizedMemoryItem {
+  mode: 'add' | 'update',
+  projectAvailable: boolean,
+): NormalizedAddMemoryItem {
   if (!isRecord(raw)) throw new MemoryError(`条目[${index}] 必须是对象`);
 
   const contentRaw = firstString(raw, ['content', 'text', 'body', 'summary', 'value']);
@@ -534,7 +564,7 @@ function normalizeMemoryItem(
     index,
   );
 
-  const scope = normalizeScope(raw.scope ?? raw.layer ?? raw.target, ctx, index);
+  const scope = normalizeScope(raw.scope ?? raw.layer, projectAvailable, index);
 
   let requestedTopic: string | undefined;
   const topicRaw = firstString(raw, ['topic']);
@@ -546,7 +576,8 @@ function normalizeMemoryItem(
     requestedTopic = topic;
   }
 
-  const item: NormalizedMemoryItem = {
+  const item: NormalizedAddMemoryItem = {
+    mode,
     title,
     content,
     type,
@@ -560,12 +591,203 @@ function normalizeMemoryItem(
   return item;
 }
 
+function normalizeModeArg(raw: unknown, index: number): MemoryEntryMode {
+  if (raw === undefined || raw === null || raw === '') return 'add';
+  if (typeof raw !== 'string') {
+    throw new MemoryError(`条目[${index}] 的 mode 必须是 ${MEMORY_ENTRY_MODES.join(' / ')}`);
+  }
+  const value = raw.trim().toLowerCase();
+  if ((MEMORY_ENTRY_MODES as readonly string[]).includes(value)) return value as MemoryEntryMode;
+  throw new MemoryError(
+    `条目[${index}] 的 mode 非法："${collapseSingleLine(raw, 20)}"；只允许 ${MEMORY_ENTRY_MODES.join(' / ')}`,
+  );
+}
+
+function targetIdentifierOf(raw: UnknownRecord, index: number): string {
+  const rawId = firstString(raw, ['topic', 'id', 'entry_id', 'entryId', 'target']);
+  if (rawId === undefined || rawId.trim() === '') {
+    throw new MemoryError(
+      `条目[${index}] 需要 topic 指明目标主题（已有主题文件的 stem 或其元数据 id）`,
+    );
+  }
+  let value = rawId.trim();
+  if (value.startsWith('topics/')) value = value.slice('topics/'.length);
+  value = value.replace(/\.md$/i, '').trim();
+  if (value === '' || /[\\/]/.test(value) || value.includes('..') || /[\r\n\u0000]/.test(value)) {
+    throw new MemoryError(`条目[${index}] 的 topic 非法（不能包含路径分隔符、.. 或控制字符）`);
+  }
+  return value;
+}
+
 // ---------------------------------------------------------------------------
 // memory_propose
 // ---------------------------------------------------------------------------
 
 export interface ProposeInput {
   items?: unknown;
+}
+
+/** 已解析目标位置的待审提议（propose 与 compact 共用）。 */
+interface PreparedProposal {
+  item: NormalizedMemoryItem;
+  targetPath?: string;
+  targetId?: string;
+}
+
+function resolveExistingTopic(
+  layer: MemoryLayer,
+  identifier: string,
+  index: number,
+  mode: 'update' | 'delete',
+): ParsedFile {
+  const lower = identifier.toLowerCase();
+  const files = readParsedFiles(layer, 'topic');
+  const byStem = files.find((file) => file.stem.toLowerCase() === lower);
+  if (byStem) return byStem;
+  const byId = files.find((file) => (file.meta.id ?? '').toLowerCase() === lower);
+  if (byId) return byId;
+  const stems = files.map((file) => file.stem).slice(0, 10).join('、');
+  throw new MemoryError(
+    `条目[${index}] 的 ${mode} 目标不存在：topic=${identifier}（scope=${layer.scope}${stems ? `；可用主题：${stems}` : ''}）`,
+    'not_found',
+  );
+}
+
+function prepareProposal(
+  ctx: ToolCtx,
+  raw: unknown,
+  index: number,
+  layers: { global: MemoryLayer; project: MemoryLayer | null },
+  projectAvailable: boolean,
+): PreparedProposal {
+  if (!isRecord(raw)) throw new MemoryError(`条目[${index}] 必须是对象`);
+  const mode = normalizeModeArg(raw.mode, index);
+
+  if (mode === 'delete') {
+    const scope = normalizeScope(raw.scope ?? raw.layer, projectAvailable, index);
+    const layer = scope === 'global' ? layers.global : (layers.project as MemoryLayer);
+    const identifier = targetIdentifierOf(raw, index);
+    const target = resolveExistingTopic(layer, identifier, index, 'delete');
+    const item: NormalizedDeleteMemoryItem = {
+      mode: 'delete',
+      scope,
+      requestedTopic: target.stem,
+      title: target.title,
+    };
+    return {
+      item,
+      targetPath: target.path,
+      targetId: target.meta.id,
+    };
+  }
+
+  const item = normalizeMemoryItem(ctx, raw, index, mode, projectAvailable);
+  const layer = item.scope === 'global' ? layers.global : (layers.project as MemoryLayer);
+  if (mode === 'update') {
+    const identifier = targetIdentifierOf(raw, index);
+    const target = resolveExistingTopic(layer, identifier, index, 'update');
+    item.requestedTopic = target.stem;
+    return {
+      item,
+      targetPath: target.path,
+      targetId: target.meta.id,
+    };
+  }
+  return { item };
+}
+
+function createPendingBatch(
+  ctx: ToolCtx,
+  prepared: PreparedProposal[],
+  options: { notePrefix?: string } = {},
+): Record<string, unknown> {
+  const nowMs = Date.now();
+  const ttlMs = resolveProposalTtlMs(ctx);
+  loadPendingFromDisk(ctx);
+  cleanupExpiredPendingFiles(ctx, nowMs);
+  prunePendingStore(nowMs);
+
+  const approvalId = newId('apr', (id) => pendingBatches.has(id) || existsSync(pendingFilePathOf(ctx, id)));
+  const batch: PendingMemoryBatch = {
+    approvalId,
+    itemIds: [],
+    createdAtMs: nowMs,
+    expiresAtMs: nowMs + ttlMs,
+    status: 'pending',
+  };
+
+  const items: Array<Record<string, unknown>> = [];
+  for (const proposal of prepared) {
+    const item = proposal.item;
+    const id = newId(
+      'mem',
+      (candidate) => pendingEntries.has(candidate) || existsSync(pendingFilePathOf(ctx, candidate)),
+    );
+    const record: PendingMemoryEntry = {
+      id,
+      approvalId,
+      item,
+      createdAtMs: nowMs,
+      expiresAtMs: nowMs + ttlMs,
+      status: 'pending',
+    };
+    if (proposal.targetPath) record.targetPath = proposal.targetPath;
+    if (proposal.targetId) record.targetId = proposal.targetId;
+    pendingEntries.set(id, record);
+    batch.itemIds.push(id);
+    let view: Record<string, unknown>;
+    if (item.mode === 'delete') {
+      view = {
+        id,
+        approvalId,
+        mode: 'delete',
+        title: item.title,
+        scope: item.scope,
+        topic: item.requestedTopic,
+      };
+    } else {
+      view = {
+        id,
+        approvalId,
+        mode: item.mode,
+        title: item.title,
+        content: item.content,
+        type: item.type,
+        source: item.source,
+        updated_at: item.updatedAt,
+        expires_at: item.expiresAt,
+        scope: item.scope,
+      };
+      if (item.sourcePath) view.source_path = item.sourcePath;
+      if (item.requestedTopic) view.topic = item.requestedTopic;
+    }
+    items.push(view);
+  }
+  pendingBatches.set(approvalId, batch);
+  try {
+    writePendingBatchFile(ctx, approvalId, batch);
+  } catch (err) {
+    pendingBatches.delete(approvalId);
+    for (const itemId of batch.itemIds) pendingEntries.delete(itemId);
+    const message = ctx.guard.redact(err instanceof Error ? err.message : String(err));
+    throw new MemoryError(`待审条目保存到本地磁盘失败：${message}`, 'write_failed');
+  }
+
+  const ttlHours = formatTtlHours(ttlMs);
+  const defaultNote =
+    `待审条目保存在本地磁盘，重启后仍可提交，有效期 ${ttlHours} 小时（文件：${pendingFilePathOf(ctx, approvalId)}）。` +
+    '请先将清单交人工确认；确认后调用 memory_commit(id) 落盘（可按单条 id 或 approvalId 整批提交）。';
+  return {
+    status: 'pending',
+    approvalId,
+    count: items.length,
+    createdAt: new Date(nowMs).toISOString(),
+    expiresAt: new Date(batch.expiresAtMs).toISOString(),
+    expiresInMinutes: Math.round(ttlMs / 60000),
+    expiresInHours: Number(ttlHours),
+    items,
+    note: options.notePrefix ? `${options.notePrefix} ${defaultNote}` : defaultNote,
+  };
 }
 
 export function proposeMemory(ctx: ToolCtx, args: ProposeInput): Record<string, unknown> {
@@ -585,76 +807,176 @@ export function proposeMemory(ctx: ToolCtx, args: ProposeInput): Record<string, 
     throw new MemoryError(`单次 memory_propose 最多 ${MEMORY_PROPOSE_MAX_ITEMS} 条，当前 ${rawItems.length} 条`);
   }
 
-  const normalizedItems = rawItems.map((raw, index) => normalizeMemoryItem(ctx, raw, index));
-  const nowMs = Date.now();
-  const ttlMs = resolveProposalTtlMs(ctx);
-  loadPendingFromDisk(ctx);
-  cleanupExpiredPendingFiles(ctx, nowMs);
-  prunePendingStore(nowMs);
+  const layers = resolveMemoryLayers(ctx);
+  const projectAvailable = layers.project !== null;
+  const prepared = rawItems.map((raw, index) =>
+    prepareProposal(ctx, raw, index, layers, projectAvailable),
+  );
+  return createPendingBatch(ctx, prepared);
+}
 
-  const approvalId = newId('apr', (id) => pendingBatches.has(id) || existsSync(pendingFilePathOf(ctx, id)));
-  const batch: PendingMemoryBatch = {
-    approvalId,
-    itemIds: [],
-    createdAtMs: nowMs,
-    expiresAtMs: nowMs + ttlMs,
-    status: 'pending',
-  };
+// ---------------------------------------------------------------------------
+// memory_compact：生成压缩方案（只写待审文件，不改记忆）
+// ---------------------------------------------------------------------------
 
-  const items: Array<Record<string, unknown>> = [];
-  for (const item of normalizedItems) {
-    const id = newId(
-      'mem',
-      (candidate) => pendingEntries.has(candidate) || existsSync(pendingFilePathOf(ctx, candidate)),
-    );
-    const record: PendingMemoryEntry = {
-      id,
-      approvalId,
-      item,
-      createdAtMs: nowMs,
-      expiresAtMs: nowMs + ttlMs,
-      status: 'pending',
-    };
-    pendingEntries.set(id, record);
-    batch.itemIds.push(id);
-    const view: Record<string, unknown> = {
-      id,
-      approvalId,
-      title: item.title,
-      content: item.content,
-      type: item.type,
-      source: item.source,
-      updated_at: item.updatedAt,
-      expires_at: item.expiresAt,
-      scope: item.scope,
-    };
-    if (item.sourcePath) view.source_path = item.sourcePath;
-    if (item.requestedTopic) view.topic = item.requestedTopic;
-    items.push(view);
+const DUPLICATE_STEM_RE = /^(.+)-[0-9a-fA-F]{6}(?:-\d+)?$/;
+
+function metaEntryType(raw: string | undefined): MemoryEntryType {
+  return (MEMORY_ENTRY_TYPES as readonly string[]).includes(raw ?? '')
+    ? (raw as MemoryEntryType)
+    : '偏好';
+}
+
+function metaSourceType(raw: string | undefined): MemorySourceType {
+  return (MEMORY_SOURCE_TYPES as readonly string[]).includes(raw ?? '')
+    ? (raw as MemorySourceType)
+    : '人工';
+}
+
+function fileTimestampMs(file: ParsedFile): number {
+  const updated = file.meta.updated_at;
+  if (updated && isValidIsoDate(updated)) {
+    const ms = Date.parse(updated.replace(' ', 'T'));
+    if (Number.isFinite(ms)) return ms;
   }
-  pendingBatches.set(approvalId, batch);
   try {
-    writePendingBatchFile(ctx, approvalId, batch);
-  } catch (err) {
-    pendingBatches.delete(approvalId);
-    for (const itemId of batch.itemIds) pendingEntries.delete(itemId);
-    const message = ctx.guard.redact(err instanceof Error ? err.message : String(err));
-    throw new MemoryError(`待审条目保存到本地磁盘失败：${message}`, 'write_failed');
+    return statSync(file.path).mtimeMs;
+  } catch {
+    return 0;
+  }
+}
+
+export function compactMemory(ctx: ToolCtx, rawScope?: unknown): Record<string, unknown> {
+  const scope = parseScopeArg(rawScope);
+  const layers = resolveMemoryLayers(ctx);
+  const available = scopedLayers(layers, scope);
+  const now = new Date();
+  const prepared: PreparedProposal[] = [];
+  const scheduledDeletes = new Set<string>();
+
+  for (const layer of available) {
+    const files = readParsedFiles(layer, 'topic');
+    const byStem = new Map<string, ParsedFile>();
+    for (const file of files) byStem.set(file.stem, file);
+
+    // (1) 已过有效期的条目 → 删除提议。
+    for (const file of files) {
+      const expires = file.meta.expires_at;
+      if (!expires || isExpiresAtNever(expires) || !isEntryExpired(expires, now)) continue;
+      scheduledDeletes.add(resolve(file.path));
+      const item: NormalizedDeleteMemoryItem = {
+        mode: 'delete',
+        scope: layer.scope,
+        requestedTopic: file.stem,
+        title: file.title,
+      };
+      prepared.push({
+        item,
+        targetPath: file.path,
+        targetId: file.meta.id,
+      });
+    }
+
+    // (2) 旧逻辑遗留的重复条目（<base>-<6位hex>.md 且存在 <base>.md）。
+    const groups = new Map<string, ParsedFile[]>();
+    for (const file of files) {
+      const match = DUPLICATE_STEM_RE.exec(file.stem);
+      if (!match) continue;
+      const base = match[1] as string;
+      const baseFile = byStem.get(base);
+      if (!baseFile) continue;
+      const list = groups.get(base) ?? [];
+      list.push(file);
+      groups.set(base, list);
+    }
+    for (const [base, duplicates] of groups) {
+      const baseFile = byStem.get(base) as ParsedFile;
+      if (
+        scheduledDeletes.has(resolve(baseFile.path)) ||
+        duplicates.some((file) => scheduledDeletes.has(resolve(file.path)))
+      ) {
+        continue;
+      }
+      let latest = duplicates[0] as ParsedFile;
+      let latestMs = fileTimestampMs(latest);
+      for (const candidate of duplicates.slice(1)) {
+        const ms = fileTimestampMs(candidate);
+        if (ms > latestMs || (ms === latestMs && candidate.stem > latest.stem)) {
+          latest = candidate;
+          latestMs = ms;
+        }
+      }
+      const content = contentFromTopicBody(latest.body);
+      if (content === '') continue;
+
+      const updatedRaw = latest.meta.updated_at;
+      const expiresRaw = latest.meta.expires_at;
+      const updateItem: NormalizedAddMemoryItem = {
+        mode: 'update',
+        title: latest.title,
+        content,
+        type: metaEntryType(latest.meta.type),
+        source: metaSourceType(latest.meta.source),
+        updatedAt:
+          updatedRaw && isValidIsoDate(updatedRaw) ? updatedRaw : todayIsoDate(Date.now()),
+        expiresAt:
+          expiresRaw && (isExpiresAtNever(expiresRaw) || isValidIsoDate(expiresRaw))
+            ? expiresRaw
+            : 'never',
+        scope: layer.scope,
+        requestedTopic: baseFile.stem,
+      };
+      if (latest.meta.source_path) updateItem.sourcePath = latest.meta.source_path;
+      prepared.push({
+        item: updateItem,
+        targetPath: baseFile.path,
+        targetId: baseFile.meta.id,
+      });
+
+      // 最新重复条目的内容已并入正式条目，其余重复文件（含最新那个）一并删除。
+      for (const duplicate of duplicates) {
+        const deleteItem: NormalizedDeleteMemoryItem = {
+          mode: 'delete',
+          scope: layer.scope,
+          requestedTopic: duplicate.stem,
+          title: duplicate.title,
+        };
+        prepared.push({
+          item: deleteItem,
+          targetPath: duplicate.path,
+          targetId: duplicate.meta.id,
+        });
+      }
+    }
   }
 
-  const ttlHours = formatTtlHours(ttlMs);
+  const scannedScopes = available.map((layer) => layer.scope);
+  if (prepared.length === 0) {
+    return {
+      status: 'nothing_to_compact',
+      approvalId: null,
+      count: 0,
+      totalPlanned: 0,
+      truncated: false,
+      scannedScopes,
+      items: [],
+      note: '没有需要压缩的条目（未发现过期条目或旧逻辑重复条目），无需提交。',
+    };
+  }
+
+  const totalPlanned = prepared.length;
+  const selected = prepared.slice(0, MEMORY_PROPOSE_MAX_ITEMS);
+  const truncated = totalPlanned > selected.length;
+  const result = createPendingBatch(ctx, selected, {
+    notePrefix:
+      '这是压缩方案（只生成待审条目，未改动任何记忆文件），确认后调用 memory_commit(id) 执行。',
+  });
   return {
-    status: 'pending',
-    approvalId,
-    count: items.length,
-    createdAt: new Date(nowMs).toISOString(),
-    expiresAt: new Date(batch.expiresAtMs).toISOString(),
-    expiresInMinutes: Math.round(ttlMs / 60000),
-    expiresInHours: Number(ttlHours),
-    items,
-    note:
-      `待审条目保存在本地磁盘，重启后仍可提交，有效期 ${ttlHours} 小时（文件：${pendingFilePathOf(ctx, approvalId)}）。` +
-      '请先将清单交人工确认；确认后调用 memory_commit(id) 落盘（可按单条 id 或 approvalId 整批提交）。',
+    ...result,
+    totalPlanned,
+    truncated,
+    remaining: totalPlanned - selected.length,
+    scannedScopes,
   };
 }
 
@@ -714,14 +1036,82 @@ function chooseTopicStem(base: string, entryId: string, reserved: Set<string>): 
   return candidate;
 }
 
-function desiredTopicBase(item: NormalizedMemoryItem): string {
+function desiredTopicBase(item: NormalizedAddMemoryItem): string {
   const fallback = typeSlug(item.type);
   if (item.requestedTopic) return sanitizeTopicBase(item.requestedTopic, fallback);
   return sanitizeTopicBase(item.title, fallback);
 }
 
-interface PlannedWrite {
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function matchesPointerLine(line: string, dir: 'topics' | 'sources', fileName: string): boolean {
+  return new RegExp(`—\\s+${dir}/${escapeRegExp(fileName)}(?:\\s|$)`).test(line);
+}
+
+/** 把 INDEX.md 里指向指定主题文件的行原位替换（找不到才追加）；多余重复行一并去掉。 */
+function replaceIndexPointer(
+  existing: string | null,
+  scope: MemoryScope,
+  dir: 'topics' | 'sources',
+  fileName: string,
+  newLine: string,
+): string {
+  if (existing === null || existing.trim() === '') {
+    return appendIndexLine(existing, scope, newLine);
+  }
+  const lines = existing.replace(/\r\n/g, '\n').split('\n');
+  let replaced = false;
+  const out: string[] = [];
+  for (const line of lines) {
+    if (matchesPointerLine(line, dir, fileName)) {
+      if (!replaced) {
+        out.push(newLine);
+        replaced = true;
+      }
+      continue;
+    }
+    out.push(line);
+  }
+  if (!replaced) return appendIndexLine(existing, scope, newLine);
+  return out.join('\n');
+}
+
+/** 从 INDEX.md 移除指向指定文件（topics / sources）的所有行。 */
+function removeIndexPointers(
+  existing: string | null,
+  targets: Array<{ dir: 'topics' | 'sources'; fileName: string }>,
+): string | null {
+  if (existing === null || existing === '') return existing;
+  const lines = existing.replace(/\r\n/g, '\n').split('\n');
+  const out = lines.filter(
+    (line) => !targets.some((target) => matchesPointerLine(line, target.dir, target.fileName)),
+  );
+  return out.join('\n');
+}
+
+/** 从 topic 文件正文（`# 标题` + 空行 + 内容）取回提炼后的内容。 */
+function contentFromTopicBody(body: string): string {
+  const lines = body.replace(/\r\n/g, '\n').split('\n');
+  let start = 0;
+  while (start < lines.length && lines[start].trim() === '') start += 1;
+  if (start < lines.length && /^#\s+/.test(lines[start])) start += 1;
+  return lines.slice(start).join('\n').trim();
+}
+
+function todayIsoDate(nowMs: number): string {
+  const date = new Date(nowMs);
+  const y = date.getFullYear();
+  const m = String(date.getMonth() + 1).padStart(2, '0');
+  const d = String(date.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+interface PlannedAddOp {
+  kind: 'add';
   entry: PendingMemoryEntry;
+  item: NormalizedAddMemoryItem;
   topicStem: string;
   topicFileName: string;
   topicPath: string;
@@ -729,9 +1119,32 @@ interface PlannedWrite {
   indexLine: string;
 }
 
+interface PlannedUpdateOp {
+  kind: 'update';
+  entry: PendingMemoryEntry;
+  item: NormalizedAddMemoryItem;
+  topicStem: string;
+  topicFileName: string;
+  topicPath: string;
+  preservedId: string;
+  sourcePointerPath: string;
+  indexLine: string;
+}
+
+interface PlannedDeleteOp {
+  kind: 'delete';
+  entry: PendingMemoryEntry;
+  item: NormalizedDeleteMemoryItem;
+  topicStem: string;
+  topicPath: string;
+  sourcePointerPath: string;
+}
+
+type PlannedOp = PlannedAddOp | PlannedUpdateOp | PlannedDeleteOp;
+
 interface LayerPlan {
   layer: MemoryLayer;
-  writes: PlannedWrite[];
+  ops: PlannedOp[];
   indexContent: string;
 }
 
@@ -739,7 +1152,7 @@ function formatLimitMessage(label: string, metrics: MemoryIndexMetrics): string 
   return (
     `记忆常驻索引超过上限（${label}：行 ${metrics.lines}/${metrics.limits.lines}，` +
     `字节 ${metrics.bytes}/${metrics.limits.bytes}，条目 ${metrics.entries}/${metrics.limits.entries}），` +
-    '已暂停写入；请人工整理压缩后再提交（压缩合并与 memory_compact 待后续实现），不会静默丢弃任何条目。'
+    '已暂停写入；请人工整理压缩后再提交（可先用 memory_compact 生成压缩方案），不会静默丢弃任何条目。'
   );
 }
 
@@ -863,15 +1276,13 @@ export function commitMemory(ctx: ToolCtx, rawId: unknown): Record<string, unkno
   const limits = resolveMemoryLimits(ctx.config.memory);
 
   // 预检：先计算落盘后的 INDEX 内容并检查硬上限；任何超限都在写盘前整体拒绝（不静默丢弃、不写半截）。
-  const grouped = new Map<MemoryScope, PendingMemoryEntry[]>();
-  for (const entry of entriesToCommit) {
-    const list = grouped.get(entry.item.scope) ?? [];
-    list.push(entry);
-    grouped.set(entry.item.scope, list);
+  interface LayerBucket {
+    layer: MemoryLayer;
+    entries: PendingMemoryEntry[];
   }
-
-  const plans: LayerPlan[] = [];
-  for (const [scope, list] of grouped) {
+  const buckets = new Map<MemoryScope, LayerBucket>();
+  for (const entry of entriesToCommit) {
+    const scope = entry.item.scope;
     const layer = scope === 'global' ? layers.global : layers.project;
     if (!layer) {
       safeAudit(ctx, {
@@ -882,30 +1293,76 @@ export function commitMemory(ctx: ToolCtx, rawId: unknown): Record<string, unkno
       });
       throw new MemoryError('项目记忆层不可用（未配置 inboxProjectRoot）');
     }
+    const bucket = buckets.get(scope) ?? { layer, entries: [] };
+    bucket.entries.push(entry);
+    buckets.set(scope, bucket);
+  }
+
+  const plans: LayerPlan[] = [];
+  for (const bucket of buckets.values()) {
+    const layer = bucket.layer;
+    const scope = layer.scope;
     const existing = existsSync(layer.indexPath) ? readFileSync(layer.indexPath, 'utf8') : null;
     const reserved = stemSet(layer);
-    let prospective = existing;
-    const writes: PlannedWrite[] = [];
-    for (const entry of list) {
-      const base = desiredTopicBase(entry.item);
+    let prospective: string | null = existing;
+    const ops: PlannedOp[] = [];
+    for (const entry of bucket.entries) {
+      const item = entry.item;
+      if (item.mode === 'delete') {
+        const topicPath = entry.targetPath ?? join(layer.topicsDir, `${item.requestedTopic}.md`);
+        const topicFileName = basename(topicPath);
+        const topicStem = topicFileName.replace(/\.md$/i, '');
+        const sourcePointerPath = join(layer.sourcesDir, `${topicStem}.md`);
+        prospective = removeIndexPointers(prospective, [
+          { dir: 'topics', fileName: topicFileName },
+          { dir: 'sources', fileName: `${topicStem}.md` },
+        ]);
+        ops.push({ kind: 'delete', entry, item, topicStem, topicPath, sourcePointerPath });
+        continue;
+      }
+      if (item.mode === 'update') {
+        if (!entry.targetPath) {
+          throw new MemoryError(`待审条目 ${entry.id} 缺少更新目标路径，请重新调用 memory_propose`);
+        }
+        const topicPath = entry.targetPath;
+        const topicFileName = basename(topicPath);
+        const topicStem = topicFileName.replace(/\.md$/i, '');
+        const preservedId = entry.targetId ?? entry.id;
+        const indexLine = formatIndexLine(item.type, item.title, topicFileName);
+        prospective = replaceIndexPointer(prospective, scope, 'topics', topicFileName, indexLine);
+        ops.push({
+          kind: 'update',
+          entry,
+          item,
+          topicStem,
+          topicFileName,
+          topicPath,
+          preservedId,
+          sourcePointerPath: join(layer.sourcesDir, `${topicStem}.md`),
+          indexLine,
+        });
+        continue;
+      }
+      const base = desiredTopicBase(item);
       const topicStem = chooseTopicStem(base, entry.id, reserved);
       const topicFileName = `${topicStem}.md`;
-      const indexLine = formatIndexLine(entry.item.type, entry.item.title, topicFileName);
+      const indexLine = formatIndexLine(item.type, item.title, topicFileName);
       prospective = appendIndexLine(prospective, scope, indexLine);
-      const write: PlannedWrite = {
+      const op: PlannedAddOp = {
+        kind: 'add',
         entry,
+        item,
         topicStem,
         topicFileName,
         topicPath: join(layer.topicsDir, topicFileName),
         indexLine,
       };
-      if (entry.item.sourcePath) {
-        write.sourcePointerPath = join(layer.sourcesDir, `${topicStem}.md`);
+      if (item.sourcePath) {
+        op.sourcePointerPath = join(layer.sourcesDir, `${topicStem}.md`);
       }
-      writes.push(write);
+      ops.push(op);
     }
-    const indexContent = prospective ?? '';
-    plans.push({ layer, writes, indexContent });
+    plans.push({ layer, ops, indexContent: prospective ?? '' });
   }
 
   // 与 getMemoryIndex 共用同一口径：按层与合计一起判断，避免提交前后结论不一致。
@@ -928,48 +1385,90 @@ export function commitMemory(ctx: ToolCtx, rawId: unknown): Record<string, unkno
       action: 'memory_commit',
       target: id,
       result: 'limit_exceeded',
-      detail: `scope=${label}; lines=${metrics.lines}/${limits.lines}; bytes=${metrics.bytes}/${limits.bytes}; entries=${metrics.entries}/${limits.entries}`,
+      detail: `scope=${label}; lines=${metrics.lines}/${metrics.limits.lines}; bytes=${metrics.bytes}/${metrics.limits.bytes}; entries=${metrics.entries}/${metrics.limits.entries}`,
     });
     throw new MemoryError(formatLimitMessage(label, metrics), 'limit_exceeded');
   }
 
   // 写盘：topics 详情层 → sources 指针层 → INDEX.md 常驻索引层。
+  const refreshedUpdatedAt = todayIsoDate(nowMs);
   const writtenEntries: Array<Record<string, unknown>> = [];
+  let updatedCount = 0;
+  let deletedCount = 0;
   try {
     for (const plan of plans) {
       mkdirSync(plan.layer.topicsDir, { recursive: true });
       mkdirSync(plan.layer.sourcesDir, { recursive: true });
-      for (const write of plan.writes) {
-        const item = write.entry.item;
-        writeFileSync(
-          write.topicPath,
-          buildTopicFile({
-            id: write.entry.id,
-            title: item.title,
-            content: item.content,
-            type: item.type,
-            source: item.source,
-            sourcePath: item.sourcePath,
-            updatedAt: item.updatedAt,
-            expiresAt: item.expiresAt,
-          }),
-          'utf8',
-        );
-        if (write.sourcePointerPath && item.sourcePath) {
+      for (const op of plan.ops) {
+        if (op.kind === 'add') {
+          const item = op.item;
           writeFileSync(
-            write.sourcePointerPath,
-            buildSourcePointerFile({
-              entryId: write.entry.id,
-              topicFileName: write.topicFileName,
+            op.topicPath,
+            buildTopicFile({
+              id: op.entry.id,
+              title: item.title,
+              content: item.content,
               type: item.type,
               source: item.source,
               sourcePath: item.sourcePath,
               updatedAt: item.updatedAt,
               expiresAt: item.expiresAt,
-              createdAt: new Date(nowMs).toISOString(),
             }),
             'utf8',
           );
+          if (op.sourcePointerPath && item.sourcePath) {
+            writeFileSync(
+              op.sourcePointerPath,
+              buildSourcePointerFile({
+                entryId: op.entry.id,
+                topicFileName: op.topicFileName,
+                type: item.type,
+                source: item.source,
+                sourcePath: item.sourcePath,
+                updatedAt: item.updatedAt,
+                expiresAt: item.expiresAt,
+                createdAt: new Date(nowMs).toISOString(),
+              }),
+              'utf8',
+            );
+          }
+        } else if (op.kind === 'update') {
+          const item = op.item;
+          writeFileSync(
+            op.topicPath,
+            buildTopicFile({
+              id: op.preservedId,
+              title: item.title,
+              content: item.content,
+              type: item.type,
+              source: item.source,
+              sourcePath: item.sourcePath,
+              updatedAt: refreshedUpdatedAt,
+              expiresAt: item.expiresAt,
+            }),
+            'utf8',
+          );
+          if (item.sourcePath) {
+            writeFileSync(
+              op.sourcePointerPath,
+              buildSourcePointerFile({
+                entryId: op.preservedId,
+                topicFileName: op.topicFileName,
+                type: item.type,
+                source: item.source,
+                sourcePath: item.sourcePath,
+                updatedAt: refreshedUpdatedAt,
+                expiresAt: item.expiresAt,
+                createdAt: new Date(nowMs).toISOString(),
+              }),
+              'utf8',
+            );
+          } else if (existsSync(op.sourcePointerPath)) {
+            unlinkSync(op.sourcePointerPath);
+          }
+        } else {
+          if (existsSync(op.topicPath)) unlinkSync(op.topicPath);
+          if (existsSync(op.sourcePointerPath)) unlinkSync(op.sourcePointerPath);
         }
       }
       writeFileSync(plan.layer.indexPath, plan.indexContent, 'utf8');
@@ -986,33 +1485,83 @@ export function commitMemory(ctx: ToolCtx, rawId: unknown): Record<string, unkno
   }
 
   for (const plan of plans) {
-    for (const write of plan.writes) {
-      const item = write.entry.item;
-      write.entry.status = 'committed';
-      write.entry.topic = write.topicStem;
-      const view: Record<string, unknown> = {
-        id: write.entry.id,
-        title: item.title,
-        type: item.type,
-        source: item.source,
-        updated_at: item.updatedAt,
-        expires_at: item.expiresAt,
-        scope: item.scope,
-        topic: write.topicStem,
-        topicPath: write.topicPath,
-        indexPath: plan.layer.indexPath,
-      };
-      if (item.sourcePath) {
-        view.source_path = item.sourcePath;
-        view.sourcePointerPath = write.sourcePointerPath;
+    for (const op of plan.ops) {
+      const entry = op.entry;
+      entry.status = 'committed';
+      entry.topic = op.topicStem;
+      if (op.kind === 'delete') {
+        deletedCount += 1;
+        const view: Record<string, unknown> = {
+          id: entry.targetId ?? entry.id,
+          mode: 'delete',
+          title: op.item.title,
+          scope: op.item.scope,
+          topic: op.topicStem,
+          topicPath: op.topicPath,
+          indexPath: plan.layer.indexPath,
+          deleted: true,
+        };
+        writtenEntries.push(view);
+        safeAudit(ctx, {
+          action: 'memory_commit',
+          target: op.topicPath,
+          result: 'ok',
+          detail: `mode=delete; id=${entry.targetId ?? entry.id}; scope=${op.item.scope}`,
+        });
+      } else if (op.kind === 'update') {
+        updatedCount += 1;
+        const item = op.item;
+        const view: Record<string, unknown> = {
+          id: op.preservedId,
+          mode: 'update',
+          title: item.title,
+          type: item.type,
+          source: item.source,
+          updated_at: refreshedUpdatedAt,
+          expires_at: item.expiresAt,
+          scope: item.scope,
+          topic: op.topicStem,
+          topicPath: op.topicPath,
+          indexPath: plan.layer.indexPath,
+        };
+        if (item.sourcePath) {
+          view.source_path = item.sourcePath;
+          view.sourcePointerPath = op.sourcePointerPath;
+        }
+        writtenEntries.push(view);
+        safeAudit(ctx, {
+          action: 'memory_commit',
+          target: op.topicPath,
+          result: 'ok',
+          detail: `mode=update; id=${op.preservedId}; scope=${item.scope}; type=${item.type}; expires_at=${item.expiresAt}`,
+        });
+      } else {
+        const item = op.item;
+        const view: Record<string, unknown> = {
+          id: entry.id,
+          mode: 'add',
+          title: item.title,
+          type: item.type,
+          source: item.source,
+          updated_at: item.updatedAt,
+          expires_at: item.expiresAt,
+          scope: item.scope,
+          topic: op.topicStem,
+          topicPath: op.topicPath,
+          indexPath: plan.layer.indexPath,
+        };
+        if (item.sourcePath) {
+          view.source_path = item.sourcePath;
+          view.sourcePointerPath = op.sourcePointerPath;
+        }
+        writtenEntries.push(view);
+        safeAudit(ctx, {
+          action: 'memory_commit',
+          target: op.topicPath,
+          result: 'ok',
+          detail: `mode=add; id=${entry.id}; scope=${item.scope}; type=${item.type}; expires_at=${item.expiresAt}`,
+        });
       }
-      writtenEntries.push(view);
-      safeAudit(ctx, {
-        action: 'memory_commit',
-        target: write.topicPath,
-        result: 'ok',
-        detail: `id=${write.entry.id}; scope=${item.scope}; type=${item.type}; expires_at=${item.expiresAt}`,
-      });
     }
   }
   if (batchRecord) batchRecord.status = 'committed';
@@ -1047,11 +1596,13 @@ export function commitMemory(ctx: ToolCtx, rawId: unknown): Record<string, unkno
     warnings.push(`检测到 ${expired.length} 条已过期条目，建议整理（压缩合并 / 清理请人工处理）`);
   }
   const lastPlan = plans[plans.length - 1];
-  const firstWrite = plans[0]?.writes[0];
+  const firstOp = plans[0]?.ops[0];
   const payload: Record<string, unknown> = {
     status: 'committed',
     id,
     committedCount: writtenEntries.length,
+    updatedCount,
+    deletedCount,
     entries: writtenEntries,
     metrics: {
       global: readIndexMetrics(layers.global.indexPath, limits),
@@ -1062,7 +1613,7 @@ export function commitMemory(ctx: ToolCtx, rawId: unknown): Record<string, unkno
     needs_compaction: warnings.length > 0,
     message: warnings.length > 0 ? `已落盘 ${writtenEntries.length} 条，但有警告需关注。` : `已落盘 ${writtenEntries.length} 条记忆。`,
   };
-  if (writtenEntries.length === 1 && firstWrite && lastPlan) {
+  if (writtenEntries.length === 1 && firstOp && lastPlan) {
     const only = writtenEntries[0];
     payload.topic = only.topic;
     payload.topicPath = only.topicPath;
@@ -1255,6 +1806,7 @@ export function getMemoryIndex(ctx: ToolCtx): Record<string, unknown> {
     items: pendingRecords.slice(0, PENDING_SUMMARY_LIMIT).map((entry) => ({
       id: entry.id,
       approvalId: entry.approvalId,
+      mode: entry.item.mode ?? 'add',
       scope: entry.item.scope,
       topic: entry.item.requestedTopic ?? entry.topic ?? null,
       title: entry.item.title,

@@ -36,8 +36,13 @@ export const MEMORY_PROPOSAL_TTL_MS = 30 * 60 * 1000;
 /** 单次 memory_propose 最多提交的条目数。 */
 export const MEMORY_PROPOSE_MAX_ITEMS = 20;
 
-/** 通过 E3 校验后的规范条目（尚在待审阶段，未落盘）。 */
-export interface NormalizedMemoryItem {
+/** 条目的变更模式：新增（默认）/ 就地更新 / 删除；都必须先提议，经人工确认后提交。 */
+export const MEMORY_ENTRY_MODES = ['add', 'update', 'delete'] as const;
+export type MemoryEntryMode = (typeof MEMORY_ENTRY_MODES)[number];
+
+/** 通过 E3 校验后的新增 / 更新条目（尚在待审阶段，未落盘）。 */
+export interface NormalizedAddMemoryItem {
+  mode: 'add' | 'update';
   title: string;
   content: string;
   type: MemoryEntryType;
@@ -49,6 +54,17 @@ export interface NormalizedMemoryItem {
   requestedTopic?: string;
 }
 
+/** 删除条目：只需 scope 与目标主题（stem 或原 id），不再要求 E3 四字段。 */
+export interface NormalizedDeleteMemoryItem {
+  mode: 'delete';
+  scope: MemoryScope;
+  /** 解析出的目标主题 stem（供待审摘要展示）。 */
+  requestedTopic: string;
+  title: string;
+}
+
+export type NormalizedMemoryItem = NormalizedAddMemoryItem | NormalizedDeleteMemoryItem;
+
 export interface PendingMemoryEntry {
   id: string;
   approvalId: string;
@@ -56,6 +72,10 @@ export interface PendingMemoryEntry {
   createdAtMs: number;
   expiresAtMs: number;
   status: 'pending' | 'committed' | 'expired';
+  /** update / delete 提议时解析出的目标主题文件路径。 */
+  targetPath?: string;
+  /** update 时保留的原条目 metadata id。 */
+  targetId?: string;
   /** 落盘后填写的实际位置（仅在已提交记录上出现）。 */
   topic?: string;
 }

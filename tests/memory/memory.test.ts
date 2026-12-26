@@ -4,7 +4,7 @@ import { join, relative } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { registerMemoryTools } from '../../src/tools/memory.js';
 import type { ToolCtx, ToolDef, ToolResult } from '../../src/tools/types.js';
-import { parseFrontmatter } from '../../src/memory/metrics.js';
+import { buildTopicFile, parseFrontmatter } from '../../src/memory/metrics.js';
 import { resetMemoryPendingStore } from '../../src/memory/service.js';
 import { makeCtx, makeTestEnv, writeJson, type TestEnv } from '../core/helpers.js';
 
@@ -937,12 +937,14 @@ describe('记忆管理域', () => {
       'memory_commit',
       'memory_read',
       'memory_search',
+      'memory_compact',
     ]);
     const indexDesc = tools.get('memory_index')?.description ?? '';
     expect(indexDesc).toContain('会话开始先调用本工具');
     expect(indexDesc).toContain('微信原目录与 wechat/raw 一律只读');
     for (const tool of tools.values()) {
       expect(tool.description).toContain('只能经 memory_propose 提出待审条目');
+      expect(tool.description).toContain('改记忆一律先提议');
       expect(tool.inputSchema.type).toBe('object');
     }
   });
@@ -997,5 +999,364 @@ describe('记忆管理域', () => {
     expect(single.isError).toBe(false);
     expect(single.json?.count).toBe(1);
     expect(single.json?.items?.[0]?.source).toBe('网页');
+  });
+
+  it('就地更新：不产生新文件、索引行原位替换、保留 id 并刷新 updated_at', async () => {
+    const { env, tools } = setup();
+    const added = await call(tools, 'memory_propose', {
+      items: [
+        validItem({ title: '旧标题', content: '版本A', topic: 'demo-topic' }),
+        validItem({ title: '保留条目', content: '保留内容', topic: 'keep-topic' }),
+      ],
+    });
+    const committed = await call(tools, 'memory_commit', {
+      id: added.json?.items?.[0]?.id as string,
+    });
+    const keepCommitted = await call(tools, 'memory_commit', {
+      id: added.json?.items?.[1]?.id as string,
+    });
+    expect(committed.isError).toBe(false);
+    expect(keepCommitted.isError).toBe(false);
+    const topicPath = committed.json?.topicPath as string;
+    const keepPath = keepCommitted.json?.topicPath as string;
+    const topicsDir = join(env.home, 'memory', 'topics');
+    const bundleId = parseFrontmatter(readFileSync(topicPath, 'utf8')).meta.id;
+    expect(typeof bundleId).toBe('string');
+    expect(bundleId).not.toBe('');
+
+    const proposed = await call(tools, 'memory_propose', {
+      items: [
+        validItem({
+          mode: 'update',
+          topic: 'demo-topic',
+          title: '新标题',
+          content: '版本B',
+          updated_at: '2020-01-01',
+          expires_at: '2027-06-30',
+        }),
+      ],
+    });
+    expect(proposed.isError).toBe(false);
+    expect(proposed.json?.items?.[0]?.mode).toBe('update');
+    expect(proposed.json?.items?.[0]?.topic).toBe('demo-topic');
+    // 提议阶段不改动已有记忆。
+    expect(readFileSync(topicPath, 'utf8')).toContain('版本A');
+    const pendingFile = join(
+      env.home,
+      'memory',
+      'pending',
+      `${proposed.json?.approvalId as string}.json`,
+    );
+    const stored = JSON.parse(readFileSync(pendingFile, 'utf8')) as Record<string, any>;
+    expect(stored.entries[0].targetPath).toBe(topicPath);
+    expect(stored.entries[0].targetId).toBe(bundleId);
+
+    const updated = await call(tools, 'memory_commit', {
+      id: proposed.json?.items?.[0]?.id as string,
+    });
+    expect(updated.isError).toBe(false);
+    expect(updated.json?.updatedCount).toBe(1);
+    expect(updated.json?.deletedCount).toBe(0);
+
+    // 不产生带后缀的新文件。
+    expect(readdirSync(topicsDir).sort()).toEqual(['demo-topic.md', 'keep-topic.md']);
+    expect(updated.json?.topicPath).toBe(topicPath);
+    const text = readFileSync(topicPath, 'utf8');
+    const { meta, body } = parseFrontmatter(text);
+    expect(meta.id).toBe(bundleId);
+    expect(meta.updated_at).toMatch(/^\d{4}-\d{2}-\d{2}$/);
+    expect(meta.updated_at).not.toBe('2020-01-01');
+    expect(meta.expires_at).toBe('2027-06-30');
+    expect(body).toContain('新标题');
+    expect(body).toContain('版本B');
+    expect(body).not.toContain('版本A');
+
+    // 索引行原位替换（仍只有一行指向该文件），其它条目不受影响。
+    const indexText = readFileSync(join(env.home, 'memory', 'INDEX.md'), 'utf8');
+    const demoLines = indexText
+      .split(/\r?\n/)
+      .filter((line) => line.includes('topics/demo-topic.md'));
+    expect(demoLines).toHaveLength(1);
+    expect(demoLines[0]).toContain('新标题');
+    expect(indexText).not.toContain('旧标题');
+    expect(indexText).toContain('保留条目');
+    expect(existsSync(keepPath)).toBe(true);
+
+    const read = await call(tools, 'memory_read', { topic: 'demo-topic' });
+    expect(read.isError).toBe(false);
+    expect(read.json?.content).toContain('版本B');
+
+    const audit = readAudit(env).filter(
+      (record) => record.action === 'memory_commit' && record.result === 'ok',
+    );
+    expect(audit.some((record) => String(record.detail).includes('mode=update'))).toBe(true);
+  });
+
+  it('删除：只提案确认后移除主题文件、同名 sources 指针与索引行', async () => {
+    const { env, tools } = setup();
+    const archiveFile = join(env.inbox, 'resources', '文档汇总', 'mail', 'delete-me.md');
+    const added = await call(tools, 'memory_propose', {
+      items: [
+        validItem({
+          title: '待删来源',
+          content: '待删内容 delete-marker',
+          type: '索引指针',
+          source: '邮件',
+          source_path: archiveFile,
+          topic: 'delete-topic',
+        }),
+        validItem({ title: '保留条目', content: '保留内容 keep-marker', topic: 'keep-topic' }),
+      ],
+    });
+    const committed = await call(tools, 'memory_commit', {
+      id: added.json?.items?.[0]?.id as string,
+    });
+    await call(tools, 'memory_commit', { id: added.json?.items?.[1]?.id as string });
+    const topicPath = committed.json?.topicPath as string;
+    const sourcePointerPath = committed.json?.sourcePointerPath as string;
+    const keepRead = await call(tools, 'memory_read', { topic: 'keep-topic' });
+    const keepId = keepRead.json?.metadata?.id as string;
+    expect(existsSync(topicPath)).toBe(true);
+    expect(existsSync(sourcePointerPath)).toBe(true);
+
+    const proposed = await call(tools, 'memory_propose', {
+      items: [{ mode: 'delete', scope: 'global', topic: 'delete-topic' }],
+    });
+    expect(proposed.isError).toBe(false);
+    expect(proposed.json?.items?.[0]?.mode).toBe('delete');
+    expect(proposed.json?.items?.[0]?.topic).toBe('delete-topic');
+    // 提议阶段文件仍在。
+    expect(existsSync(topicPath)).toBe(true);
+    expect(existsSync(sourcePointerPath)).toBe(true);
+
+    const deleted = await call(tools, 'memory_commit', {
+      id: proposed.json?.items?.[0]?.id as string,
+    });
+    expect(deleted.isError).toBe(false);
+    expect(deleted.json?.deletedCount).toBe(1);
+    expect(deleted.json?.committedCount).toBe(1);
+    expect(existsSync(topicPath)).toBe(false);
+    expect(existsSync(sourcePointerPath)).toBe(false);
+    const indexText = readFileSync(join(env.home, 'memory', 'INDEX.md'), 'utf8');
+    expect(indexText).not.toContain('delete-topic');
+    expect(indexText).not.toContain('待删来源');
+    expect(indexText).toContain('keep-topic');
+    expect(indexText).toContain('保留条目');
+
+    const readDeleted = await call(tools, 'memory_read', { topic: 'delete-topic' });
+    expect(readDeleted.isError).toBe(true);
+    const searchDeleted = await call(tools, 'memory_search', { query: 'delete-marker' });
+    expect(searchDeleted.json?.total).toBe(0);
+    const searchKeep = await call(tools, 'memory_search', { query: 'keep-marker' });
+    expect(searchKeep.json?.total).toBe(1);
+    const audit = readAudit(env).filter(
+      (record) => record.action === 'memory_commit' && record.result === 'ok',
+    );
+    expect(audit.some((record) => String(record.detail).includes('mode=delete'))).toBe(true);
+
+    // 删除也可用原条目 metadata id 定位（topic 传 id）。
+    expect(typeof keepId).toBe('string');
+    const deleteById = await call(tools, 'memory_propose', {
+      items: [{ mode: 'delete', scope: 'global', topic: keepId }],
+    });
+    expect(deleteById.isError).toBe(false);
+    const deletedById = await call(tools, 'memory_commit', {
+      id: deleteById.json?.items?.[0]?.id as string,
+    });
+    expect(deletedById.isError).toBe(false);
+    const readKeep = await call(tools, 'memory_read', { topic: 'keep-topic' });
+    expect(readKeep.isError).toBe(true);
+  });
+
+  it('更新与删除提议时目标不存在即拒绝，不写待审文件也不改记忆', async () => {
+    const { env, tools } = setup();
+    const before = snapshotTree(env.root);
+    const missingUpdate = await call(tools, 'memory_propose', {
+      items: [validItem({ mode: 'update', topic: 'no-such-topic', content: '新内容' })],
+    });
+    expect(missingUpdate.isError).toBe(true);
+    expect(missingUpdate.text).toContain('目标不存在');
+    const missingDelete = await call(tools, 'memory_propose', {
+      items: [{ mode: 'delete', scope: 'global', topic: 'no-such-topic' }],
+    });
+    expect(missingDelete.isError).toBe(true);
+    expect(missingDelete.text).toContain('目标不存在');
+    expect(snapshotTree(env.root)).toEqual(before);
+    expect(existsSync(join(env.home, 'memory', 'topics'))).toBe(false);
+  });
+
+  it('无人值守上下文内对待审更新与删除的提交仍被拒绝', async () => {
+    const env = makeTestEnv();
+    cleanups.push(env.cleanup);
+    const normalEnv = env.env;
+    const seedCtx = makeCtx(normalEnv);
+    const seedTools = buildTools(seedCtx);
+    const seedPropose = await call(seedTools, 'memory_propose', {
+      items: [validItem({ topic: 'guard-topic', content: '原始内容' })],
+    });
+    const seedCommit = await call(seedTools, 'memory_commit', {
+      id: seedPropose.json?.items?.[0]?.id as string,
+    });
+    const topicPath = seedCommit.json?.topicPath as string;
+
+    env.env.AA_UNATTENDED = '1';
+    const unattendedCtx = makeCtx(env.env);
+    const unattendedTools = buildTools(unattendedCtx);
+    const updatePropose = await call(unattendedTools, 'memory_propose', {
+      items: [
+        validItem({
+          mode: 'update',
+          topic: 'guard-topic',
+          title: '新标题',
+          content: '新内容',
+        }),
+      ],
+    });
+    expect(updatePropose.isError).toBe(false);
+    const updateCommit = await call(unattendedTools, 'memory_commit', {
+      id: updatePropose.json?.items?.[0]?.id as string,
+    });
+    expect(updateCommit.isError).toBe(true);
+    expect(updateCommit.text).toContain('无人值守');
+    expect(readFileSync(topicPath, 'utf8')).toContain('原始内容');
+
+    const deletePropose = await call(unattendedTools, 'memory_propose', {
+      items: [{ mode: 'delete', scope: 'global', topic: 'guard-topic' }],
+    });
+    expect(deletePropose.isError).toBe(false);
+    const deleteCommit = await call(unattendedTools, 'memory_commit', {
+      id: deletePropose.json?.items?.[0]?.id as string,
+    });
+    expect(deleteCommit.isError).toBe(true);
+    expect(deleteCommit.text).toContain('无人值守');
+    expect(existsSync(topicPath)).toBe(true);
+  });
+
+  it('memory_compact 对过期条目与重复条目生成方案，确认后生效', async () => {
+    const { env, tools } = setup();
+    const memoryDir = join(env.home, 'memory');
+    const topicsDir = join(memoryDir, 'topics');
+    mkdirSync(topicsDir, { recursive: true });
+    const writeTopic = (
+      fileName: string,
+      params: {
+        id: string;
+        title: string;
+        content: string;
+        updatedAt: string;
+        expiresAt: string;
+      },
+    ): void => {
+      writeFileSync(
+        join(topicsDir, fileName),
+        buildTopicFile({
+          id: params.id,
+          title: params.title,
+          content: params.content,
+          type: '偏好',
+          source: '人工',
+          updatedAt: params.updatedAt,
+          expiresAt: params.expiresAt,
+        }),
+        'utf8',
+      );
+    };
+    writeTopic('demo.md', {
+      id: 'orig-id',
+      title: '正式标题',
+      content: '版本A',
+      updatedAt: '2026-01-01',
+      expiresAt: 'never',
+    });
+    writeTopic('demo-aaaaaa.md', {
+      id: 'dup-a',
+      title: '最新重复',
+      content: '版本C',
+      updatedAt: '2026-03-01',
+      expiresAt: 'never',
+    });
+    writeTopic('demo-bbbbbb.md', {
+      id: 'dup-b',
+      title: '较旧重复',
+      content: '版本B',
+      updatedAt: '2026-02-01',
+      expiresAt: 'never',
+    });
+    writeTopic('old-item.md', {
+      id: 'old-id',
+      title: '过期条目',
+      content: '过期内容',
+      updatedAt: '2020-01-01',
+      expiresAt: '2020-12-31',
+    });
+    const indexLines = [
+      '# 全局记忆索引',
+      '',
+      '- [偏好] 正式标题 — topics/demo.md',
+      '- [偏好] 最新重复 — topics/demo-aaaaaa.md',
+      '- [偏好] 较旧重复 — topics/demo-bbbbbb.md',
+      '- [偏好] 过期条目 — topics/old-item.md',
+      '',
+    ].join('\n');
+    const indexPath = join(memoryDir, 'INDEX.md');
+    writeFileSync(indexPath, indexLines, 'utf8');
+
+    const compact = await call(tools, 'memory_compact', { scope: 'global' });
+    expect(compact.isError).toBe(false);
+    expect(compact.json?.status).toBe('pending');
+    expect(typeof compact.json?.approvalId).toBe('string');
+    expect(typeof compact.json?.expiresAt).toBe('string');
+    expect(compact.json?.note).toContain('这是压缩方案');
+    expect(compact.json?.note).toContain('确认后调用 memory_commit');
+    const planItems = compact.json?.items as Array<Record<string, any>>;
+    expect(planItems).toHaveLength(4);
+    const updatePlan = planItems.find((item) => item.mode === 'update');
+    expect(updatePlan).toBeDefined();
+    expect(updatePlan?.topic).toBe('demo');
+    expect(updatePlan?.content).toBe('版本C');
+    const deletePlans = planItems.filter((item) => item.mode === 'delete');
+    expect(deletePlans.map((item) => item.topic).sort()).toEqual([
+      'demo-aaaaaa',
+      'demo-bbbbbb',
+      'old-item',
+    ]);
+
+    // 只生成待审方案，未确认前不改任何记忆文件。
+    expect(readFileSync(join(topicsDir, 'demo.md'), 'utf8')).toContain('版本A');
+    expect(existsSync(join(topicsDir, 'demo-aaaaaa.md'))).toBe(true);
+    expect(existsSync(join(topicsDir, 'demo-bbbbbb.md'))).toBe(true);
+    expect(existsSync(join(topicsDir, 'old-item.md'))).toBe(true);
+    expect(readFileSync(indexPath, 'utf8')).toBe(indexLines);
+
+    const committed = await call(tools, 'memory_commit', {
+      id: compact.json?.approvalId as string,
+    });
+    expect(committed.isError).toBe(false);
+    expect(committed.json?.committedCount).toBe(4);
+    expect(committed.json?.updatedCount).toBe(1);
+    expect(committed.json?.deletedCount).toBe(3);
+    expect(readdirSync(topicsDir).sort()).toEqual(['demo.md']);
+    const { meta, body } = parseFrontmatter(readFileSync(join(topicsDir, 'demo.md'), 'utf8'));
+    expect(meta.id).toBe('orig-id');
+    expect(meta.updated_at).not.toBe('2026-01-01');
+    expect(body).toContain('最新重复');
+    expect(body).toContain('版本C');
+    expect(body).not.toContain('版本A');
+    const newIndex = readFileSync(indexPath, 'utf8');
+    expect(newIndex).toContain('topics/demo.md');
+    expect(newIndex).toContain('最新重复');
+    expect(newIndex).not.toContain('topics/demo-aaaaaa.md');
+    expect(newIndex).not.toContain('topics/demo-bbbbbb.md');
+    expect(newIndex).not.toContain('old-item');
+
+    const read = await call(tools, 'memory_read', { topic: 'demo' });
+    expect(read.isError).toBe(false);
+    expect(read.json?.content).toContain('版本C');
+    expect(read.json?.metadata?.id).toBe('orig-id');
+
+    const noop = await call(tools, 'memory_compact', { scope: 'global' });
+    expect(noop.isError).toBe(false);
+    expect(noop.json?.status).toBe('nothing_to_compact');
+    expect(noop.json?.count).toBe(0);
   });
 });

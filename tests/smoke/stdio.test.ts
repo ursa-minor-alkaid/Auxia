@@ -168,7 +168,7 @@ describe('stdio MCP 冒烟（源码经 tsx 启动）', () => {
     // 不允许出现清单之外的工具，也不允许重名。
     const names = tools?.map((tool) => tool.name) ?? [];
     const allowedToolName =
-      /^(?:status|mail_(?:sync|list|search|delete|export)|wechat_(?:archive|list|delete|export|note)|memory_(?:index|propose|commit|read|search))$/;
+      /^(?:status|mail_(?:sync|list|search|delete|export)|wechat_(?:archive|list|delete|export|note)|memory_(?:index|propose|commit|read|search|compact))$/;
     expect(names).toContain('status');
     expect(new Set(names).size).toBe(names.length);
     for (const name of names) {
