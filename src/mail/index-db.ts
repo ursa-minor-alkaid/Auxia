@@ -141,6 +141,10 @@ function buildFilterWhere(filter: MailFilter): WhereClause {
     clauses.push('date <= ?');
     params.push(filter.until);
   }
+  if (filter.before !== undefined) {
+    clauses.push('date < ?');
+    params.push(filter.before);
+  }
   if (filter.from !== undefined) {
     clauses.push("from_addr LIKE ? ESCAPE '\\'");
     params.push(likePattern(filter.from));
@@ -305,6 +309,22 @@ export class MailIndex {
       )
       .all(...where.params, limit, offset) as Row[];
     return { entries: rows.map(mapRecord), total };
+  }
+
+  /** 按条件取出全部匹配的 msgid 与日期（不分页；可选 limit 仅用于预览样例）。 */
+  listMsgids(filter: MailFilter, options: { limit?: number } = {}): { total: number; rows: Array<{ msgid: string; date: string }> } {
+    const where = buildFilterWhere(filter);
+    const totalRow = this.db.prepare(`SELECT COUNT(*) AS c FROM messages ${where.sql}`).get(...where.params) as Row | undefined;
+    const total = totalRow ? asNumber(totalRow.c) : 0;
+    const limitSql = options.limit !== undefined ? ' LIMIT ?' : '';
+    const params = options.limit !== undefined ? [...where.params, Math.max(0, Math.floor(options.limit))] : where.params;
+    const rows = this.db
+      .prepare(`SELECT msgid, date FROM messages ${where.sql} ORDER BY date ASC, msgid ASC${limitSql}`)
+      .all(...params) as Row[];
+    return {
+      total,
+      rows: rows.map((row) => ({ msgid: asText(row.msgid), date: asText(row.date) })),
+    };
   }
 
   searchFts(query: string, opts: { account?: string; limit: number }): { hits: MailSearchHit[]; total: number } {

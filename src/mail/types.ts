@@ -31,6 +31,8 @@ export interface MailAccountOptions {
 export interface MailFilter {
   since?: string;
   until?: string;
+  /** 严格早于该时间（UTC ISO）：仅用于 mail_delete 按日期条件 */
+  before?: string;
   from?: string;
   subject?: string;
   keyword?: string;

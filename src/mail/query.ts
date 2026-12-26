@@ -153,14 +153,45 @@ export function searchArchived(ctx: ToolCtx, rawArgs: Record<string, unknown>): 
   }
 }
 
+const REMOTE_UNTOUCHED_NOTE = '只删除本地归档，不影响邮箱原件';
+
 export interface DeleteResult {
   deleted: number;
   not_found: string[];
   failed: Array<{ id: string; reason: string }>;
+  not_found_count: number;
+  failed_count: number;
   files_removed: number;
   remote_untouched: true;
+  note: string;
   untrusted_notice: string;
 }
+
+export interface DeletePreviewResult {
+  preview: true;
+  matched: number;
+  samples: Array<{ msgid: string; date: string }>;
+  account?: string;
+  before?: string;
+  remote_untouched: true;
+  note: string;
+  untrusted_notice: string;
+}
+
+export interface DeleteConditionResult {
+  deleted: number;
+  matched: number;
+  not_found_count: number;
+  failed_count: number;
+  files_removed: number;
+  account?: string;
+  before: string;
+  remote_untouched: true;
+  note: string;
+  untrusted_notice: string;
+}
+
+export type DeleteOutcomeResult = DeleteResult | DeletePreviewResult | DeleteConditionResult;
 
 function normalizeIds(rawArgs: Record<string, unknown>): string[] {
   const raw = rawArgs.ids;
@@ -180,10 +211,223 @@ function normalizeIds(rawArgs: Record<string, unknown>): string[] {
   return ids;
 }
 
+function readConditionAccount(rawArgs: Record<string, unknown>): string | undefined {
+  const raw = rawArgs.account;
+  if (raw === undefined || raw === null) return undefined;
+  if (typeof raw !== 'string') throw new FilterError('account 必须是字符串');
+  const trimmed = raw.trim();
+  return trimmed === '' ? undefined : trimmed.slice(0, 100);
+}
+
+function parseDeleteBefore(raw: unknown): string {
+  if (typeof raw !== 'string' || raw.trim() === '') {
+    throw new FilterError('按条件删除必须提供 before（YYYY-MM-DD）');
+  }
+  const value = raw.trim();
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) {
+    throw new FilterError('before 必须是 YYYY-MM-DD 格式的日期');
+  }
+  const iso = `${value}T00:00:00.000Z`;
+  const parsed = new Date(iso);
+  if (Number.isNaN(parsed.getTime()) || parsed.toISOString() !== iso) {
+    throw new FilterError('before 不是合法日期（YYYY-MM-DD）');
+  }
+  return iso;
+}
+
+type DeleteRequest =
+  | { kind: 'ids'; ids: string[]; preview: boolean }
+  | { kind: 'condition'; account?: string; before: string; beforeLabel: string; preview: boolean };
+
+function parseDeleteRequest(rawArgs: Record<string, unknown>): DeleteRequest {
+  const previewRaw = rawArgs.preview;
+  if (previewRaw !== undefined && previewRaw !== null && typeof previewRaw !== 'boolean') {
+    throw new FilterError('preview 必须是布尔值');
+  }
+  const preview = previewRaw === true;
+  const hasIds = rawArgs.ids !== undefined;
+  const hasCondition = rawArgs.account !== undefined || rawArgs.before !== undefined;
+  if (hasIds && hasCondition) {
+    throw new FilterError('ids 与按条件删除（account / before）只能二选一，不能同时给出');
+  }
+  if (!hasIds && !hasCondition) {
+    throw new FilterError('请提供 ids，或按条件删除（需要 before，可选 account）');
+  }
+  if (hasIds) return { kind: 'ids', ids: normalizeIds(rawArgs), preview };
+  const account = readConditionAccount(rawArgs);
+  const before = parseDeleteBefore(rawArgs.before);
+  const beforeLabel = String(rawArgs.before).trim();
+  return {
+    kind: 'condition',
+    ...(account !== undefined ? { account } : {}),
+    before,
+    beforeLabel,
+    preview,
+  };
+}
+
+interface OneDelete {
+  outcome: 'deleted' | 'not_found' | 'failed';
+  filesRemoved: number;
+  reason?: string;
+}
+
+function deleteOne(ctx: ToolCtx, archive: ArchivePaths, index: MailIndex, id: string): OneDelete {
+  const record = index.getRecord(id);
+  if (!record) {
+    ctx.audit.record({ action: 'mail_delete', target: id, result: 'not_found', detail: '' });
+    return { outcome: 'not_found', filesRemoved: 0 };
+  }
+  try {
+    let removedHere = 0;
+    const bodyPath = safeArchivePath(archive.mail, record.relPath);
+    if (bodyPath && existsSync(bodyPath)) {
+      rmSync(bodyPath, { force: true });
+      removedHere += 1;
+    }
+    for (const rel of record.attachments) {
+      const attPath = safeArchivePath(archive.mail, rel);
+      if (attPath && existsSync(attPath)) {
+        rmSync(attPath, { force: true });
+        removedHere += 1;
+      }
+    }
+    if (record.attDir) {
+      const attDirPath = safeArchivePath(archive.mail, record.attDir);
+      if (attDirPath && existsSync(attDirPath)) {
+        rmSync(attDirPath, { recursive: true, force: true });
+      }
+    }
+    const removedRow = index.deleteRecord(id);
+    if (!removedRow) {
+      ctx.audit.record({ action: 'mail_delete', target: id, result: 'not_found', detail: '' });
+      return { outcome: 'not_found', filesRemoved: removedHere };
+    }
+    index.removeRefsByMsgid(id);
+    ctx.audit.record({
+      action: 'mail_delete',
+      target: id,
+      result: 'deleted',
+      detail: `files=${removedHere} account=${record.account}`,
+    });
+    return { outcome: 'deleted', filesRemoved: removedHere };
+  } catch (err) {
+    const reason = ctx.guard.redact(err instanceof Error ? err.message : String(err));
+    ctx.audit.record({ action: 'mail_delete', target: id, result: 'failed', detail: reason });
+    return { outcome: 'failed', filesRemoved: 0, reason };
+  }
+}
+
+function previewDelete(ctx: ToolCtx, archive: ArchivePaths, request: DeleteRequest): DeletePreviewResult {
+  let matched = 0;
+  const samples: Array<{ msgid: string; date: string }> = [];
+  if (existsSync(archive.mailIndexDb)) {
+    const index = MailIndex.open(archive.mailIndexDb);
+    try {
+      if (request.kind === 'ids') {
+        for (const id of request.ids) {
+          const record = index.getRecord(id);
+          if (!record) continue;
+          matched += 1;
+          if (samples.length < 10) samples.push({ msgid: record.msgid, date: record.date });
+        }
+      } else {
+        const found = index.listMsgids(
+          { ...(request.account !== undefined ? { account: request.account } : {}), before: request.before },
+          { limit: 10 },
+        );
+        matched = found.total;
+        samples.push(...found.rows);
+      }
+    } finally {
+      index.close();
+    }
+  }
+  const conditionLabel =
+    request.kind === 'condition'
+      ? `before=${request.beforeLabel}${request.account !== undefined ? ` account=${request.account}` : ''}`
+      : `ids=${request.ids.length}`;
+  ctx.audit.record({
+    action: 'mail_delete',
+    target: 'preview',
+    result: 'preview',
+    detail: `matched=${matched} ${conditionLabel}`,
+  });
+  return {
+    preview: true,
+    matched,
+    samples,
+    ...(request.kind === 'condition'
+      ? {
+          ...(request.account !== undefined ? { account: request.account } : {}),
+          before: request.beforeLabel,
+        }
+      : {}),
+    remote_untouched: true,
+    note: `未删除任何文件；${REMOTE_UNTOUCHED_NOTE}`,
+    untrusted_notice: UNTRUSTED_NOTICE,
+  };
+}
+
 /** 只删除本地归档文件与索引行；不创建 provider、不发起任何网络请求、不动邮箱原件。 */
-export function deleteArchived(ctx: ToolCtx, rawArgs: Record<string, unknown>): DeleteResult {
+export function deleteArchived(ctx: ToolCtx, rawArgs: Record<string, unknown>): DeleteOutcomeResult {
   const archive = requireArchive(ctx);
-  const ids = normalizeIds(rawArgs);
+  const request = parseDeleteRequest(rawArgs);
+  if (request.preview) return previewDelete(ctx, archive, request);
+
+  if (request.kind === 'condition') {
+    let rows: Array<{ msgid: string; date: string }> = [];
+    if (existsSync(archive.mailIndexDb)) {
+      const index = MailIndex.open(archive.mailIndexDb);
+      try {
+        rows = index.listMsgids({
+          ...(request.account !== undefined ? { account: request.account } : {}),
+          before: request.before,
+        }).rows;
+      } finally {
+        index.close();
+      }
+    }
+    let deleted = 0;
+    let notFoundCount = 0;
+    let failedCount = 0;
+    let filesRemoved = 0;
+    if (rows.length > 0 && existsSync(archive.mailIndexDb)) {
+      const index = MailIndex.open(archive.mailIndexDb);
+      try {
+        for (const row of rows) {
+          const outcome = deleteOne(ctx, archive, index, row.msgid);
+          if (outcome.outcome === 'deleted') deleted += 1;
+          else if (outcome.outcome === 'not_found') notFoundCount += 1;
+          else failedCount += 1;
+          filesRemoved += outcome.filesRemoved;
+        }
+      } finally {
+        index.close();
+      }
+    }
+    const accountLabel = request.account !== undefined ? `account=${request.account}` : 'account=*';
+    ctx.audit.record({
+      action: 'mail_delete',
+      target: 'condition',
+      result: 'ok',
+      detail: `matched=${rows.length} deleted=${deleted} notFound=${notFoundCount} failed=${failedCount} files=${filesRemoved} ${accountLabel} before=${request.beforeLabel}`,
+    });
+    return {
+      deleted,
+      matched: rows.length,
+      not_found_count: notFoundCount,
+      failed_count: failedCount,
+      files_removed: filesRemoved,
+      ...(request.account !== undefined ? { account: request.account } : {}),
+      before: request.beforeLabel,
+      remote_untouched: true,
+      note: REMOTE_UNTOUCHED_NOTE,
+      untrusted_notice: UNTRUSTED_NOTICE,
+    };
+  }
+
+  const ids = request.ids;
   const notFound: string[] = [];
   const failed: Array<{ id: string; reason: string }> = [];
   let deleted = 0;
@@ -192,13 +436,17 @@ export function deleteArchived(ctx: ToolCtx, rawArgs: Record<string, unknown>): 
   if (!existsSync(archive.mailIndexDb)) {
     for (const id of ids) {
       ctx.audit.record({ action: 'mail_delete', target: id, result: 'not_found', detail: '索引不存在' });
+      notFound.push(id);
     }
     return {
       deleted: 0,
-      not_found: ids,
+      not_found: notFound,
       failed,
+      not_found_count: notFound.length,
+      failed_count: failed.length,
       files_removed: 0,
       remote_untouched: true,
+      note: REMOTE_UNTOUCHED_NOTE,
       untrusted_notice: UNTRUSTED_NOTICE,
     };
   }
@@ -206,50 +454,14 @@ export function deleteArchived(ctx: ToolCtx, rawArgs: Record<string, unknown>): 
   const index = MailIndex.open(archive.mailIndexDb);
   try {
     for (const id of ids) {
-      const record = index.getRecord(id);
-      if (!record) {
-        notFound.push(id);
-        ctx.audit.record({ action: 'mail_delete', target: id, result: 'not_found', detail: '' });
-        continue;
-      }
-      try {
-        let removedHere = 0;
-        const bodyPath = safeArchivePath(archive.mail, record.relPath);
-        if (bodyPath && existsSync(bodyPath)) {
-          rmSync(bodyPath, { force: true });
-          removedHere += 1;
-        }
-        for (const rel of record.attachments) {
-          const attPath = safeArchivePath(archive.mail, rel);
-          if (attPath && existsSync(attPath)) {
-            rmSync(attPath, { force: true });
-            removedHere += 1;
-          }
-        }
-        if (record.attDir) {
-          const attDirPath = safeArchivePath(archive.mail, record.attDir);
-          if (attDirPath && existsSync(attDirPath)) {
-            rmSync(attDirPath, { recursive: true, force: true });
-          }
-        }
-        const removedRow = index.deleteRecord(id);
-        if (!removedRow) {
-          notFound.push(id);
-          continue;
-        }
-        index.removeRefsByMsgid(id);
-        filesRemoved += removedHere;
+      const outcome = deleteOne(ctx, archive, index, id);
+      if (outcome.outcome === 'deleted') {
         deleted += 1;
-        ctx.audit.record({
-          action: 'mail_delete',
-          target: id,
-          result: 'deleted',
-          detail: `files=${removedHere} account=${record.account}`,
-        });
-      } catch (err) {
-        const reason = ctx.guard.redact(err instanceof Error ? err.message : String(err));
-        failed.push({ id, reason });
-        ctx.audit.record({ action: 'mail_delete', target: id, result: 'failed', detail: reason });
+        filesRemoved += outcome.filesRemoved;
+      } else if (outcome.outcome === 'not_found') {
+        notFound.push(id);
+      } else {
+        failed.push({ id, reason: outcome.reason ?? '删除失败' });
       }
     }
   } finally {
@@ -260,8 +472,11 @@ export function deleteArchived(ctx: ToolCtx, rawArgs: Record<string, unknown>): 
     deleted,
     not_found: notFound,
     failed,
+    not_found_count: notFound.length,
+    failed_count: failed.length,
     files_removed: filesRemoved,
     remote_untouched: true,
+    note: REMOTE_UNTOUCHED_NOTE,
     untrusted_notice: UNTRUSTED_NOTICE,
   };
 }
