@@ -4,7 +4,7 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import type { MailAccountConfig, SecretRef } from '../core/config.js';
-import { resolveAccountProxy } from '../core/config.js';
+import { DEFAULT_BATCH_SIZE, resolveAccountProxy } from '../core/config.js';
 import { expandHome } from '../core/paths.js';
 import type { ToolCtx } from '../tools/types.js';
 import { AuthConfigError, CredentialError } from './errors.js';
@@ -245,11 +245,16 @@ export function resolveOAuthSettings(ctx: ToolCtx, account: MailAccountConfig): 
 /** 默认节流 / 退避只针对 QQ 主机（避坑清单 B19：550 限频）。 */
 const QQ_IMAP_HOST = 'imap.qq.com';
 
-export function readRateLimitConfig(account: MailAccountConfig): {
+export interface RateLimitSettings {
   minIntervalMs: number;
   maxIntervalMs: number;
   maxRetries: number;
-} {
+  backoffBaseMs: number;
+  backoffMaxMs: number;
+  batchSize: number;
+}
+
+export function readRateLimitConfig(account: MailAccountConfig): RateLimitSettings {
   const raw = (account as Record<string, unknown>).rateLimit;
   const cfg = raw && typeof raw === 'object' && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {};
   const num = (key: string, fallback: number): number => {
@@ -259,14 +264,15 @@ export function readRateLimitConfig(account: MailAccountConfig): {
   const hostRaw = account.imap?.host;
   const host = typeof hostRaw === 'string' && hostRaw.trim() !== '' ? hostRaw.trim().toLowerCase() : QQ_IMAP_HOST;
   const isQq = host === QQ_IMAP_HOST;
-  const minIntervalMs = num('minIntervalMs', isQq ? 60_000 : 0);
-  const maxIntervalMs = Math.max(minIntervalMs, num('maxIntervalMs', isQq ? 300_000 : 0));
+  const minIntervalMs = num('minIntervalMs', isQq ? 1_000 : 0);
+  const maxIntervalMs = Math.max(minIntervalMs, num('maxIntervalMs', isQq ? 3_000 : 0));
+  const backoffBaseMs = num('backoffBaseMs', isQq ? 60_000 : 1_000);
+  const backoffMaxMs = Math.max(backoffBaseMs, num('backoffMaxMs', isQq ? 300_000 : 30_000));
   const maxRetriesRaw = cfg.maxRetries;
   const maxRetries =
-    typeof maxRetriesRaw === 'number' && Number.isInteger(maxRetriesRaw) && maxRetriesRaw >= 0
-      ? maxRetriesRaw
-      : isQq
-        ? 3
-        : 0;
-  return { minIntervalMs, maxIntervalMs, maxRetries };
+    typeof maxRetriesRaw === 'number' && Number.isInteger(maxRetriesRaw) && maxRetriesRaw >= 0 ? maxRetriesRaw : 3;
+  const batchRaw = account.sync?.batchSize;
+  const batchSize =
+    typeof batchRaw === 'number' && Number.isInteger(batchRaw) && batchRaw >= 1 ? batchRaw : DEFAULT_BATCH_SIZE;
+  return { minIntervalMs, maxIntervalMs, maxRetries, backoffBaseMs, backoffMaxMs, batchSize };
 }

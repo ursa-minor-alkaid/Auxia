@@ -37,6 +37,8 @@ export const registerMailTools = (ctx: ToolCtx): ToolDef[] => [
       '仅同步收件箱（INBOX）邮件，不扫描垃圾箱 / 已删除 / 已发送 / 草稿 / 归档等其它文件夹；归档后邮件离开收件箱不会删除本地归档。',
       '返回短摘要：每个账号的新增 / 跳过 / 失败计数、同步模式（全量 / 增量）、游标是否回退及原因；不返回邮件正文或附件内容。',
       '游标失效（Gmail 404 / Graph 410 / IMAP UIDVALIDITY 变化）自动回退全量重扫，已归档 msgid 跳过、不产生重复。',
+      'IMAP 账号可配 rateLimit：minIntervalMs / maxIntervalMs 为每次请求前的随机间隔（QQ 主机 imap.qq.com 默认 1000–3000 毫秒；其它主机默认 0–0 不限速）；backoffBaseMs / backoffMaxMs 为遇 550 限频时的指数退避起点与上限（QQ 默认 60000 / 300000 毫秒；其它主机默认 1000 / 30000 毫秒）；maxRetries 为限频重试次数（默认 3）。',
+      'IMAP 批量拉取数量由账号 sync.batchSize 决定（默认 20，范围 1–100），一次请求取一批邮件的原文，请求数远少于邮件数。',
       '凭据仅从本地 secretRef 与 ~/.admin-assistant/tokens/ 读取，绝不回显；续期失败写 refresh_failed 标记并在结果与 status() 中显式告警。',
       UNTRUSTED_DESC,
       '本工具绝不发送邮件、不删除 / 移动 / 标记邮箱原件。',

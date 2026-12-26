@@ -8,7 +8,7 @@ import type { ToolCtx } from '../../src/tools/types.js';
 import { RefreshFailedError, ProviderHttpError } from '../../src/mail/errors.js';
 import { createGmailProvider, type GmailApi } from '../../src/mail/providers/gmail.js';
 import { createOutlookProvider, type OutlookApi, type OutlookDeltaPage } from '../../src/mail/providers/outlook.js';
-import { createImapProvider, type ImapApi } from '../../src/mail/providers/imap.js';
+import { createImapProvider, type ImapApi, type ImapFetchedMessage } from '../../src/mail/providers/imap.js';
 import { clearProviderOverrides, setProviderOverride } from '../../src/mail/providers/index.js';
 import {
   FakeMailProvider,
@@ -147,6 +147,8 @@ class FakeImapApi implements ImapApi {
   uidnext = 3;
   closed = false;
   listCalls = 0;
+  fetchManyCalls = 0;
+  fetchedBatches: number[][] = [];
 
   state(): Promise<{ uidvalidity: number; uidnext: number }> {
     return Promise.resolve({ uidvalidity: this.uidvalidity, uidnext: this.uidnext });
@@ -158,6 +160,17 @@ class FakeImapApi implements ImapApi {
       .filter((uid) => afterUid === null || uid >= afterUid)
       .sort((a, b) => a - b);
     return Promise.resolve(uids);
+  }
+
+  fetchMany(uids: number[]): Promise<ImapFetchedMessage[]> {
+    this.fetchManyCalls += 1;
+    this.fetchedBatches.push([...uids]);
+    const out: ImapFetchedMessage[] = [];
+    for (const uid of uids) {
+      const raw = this.messages.get(uid);
+      if (raw) out.push({ uid, raw });
+    }
+    return Promise.resolve(out);
   }
 
   fetchRaw(uid: number): Promise<Buffer> {

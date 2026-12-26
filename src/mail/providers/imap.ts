@@ -1,5 +1,5 @@
-// QQ / IMAP：imapflow（imap.qq.com:993 SSL + 授权码），单连接、低并发、请求间隔默认 1–5 分钟；
-// 遇 550 Connection frequency limited / Ip frequency limited 退避重试而非崩溃。
+// QQ / IMAP：imapflow（imap.qq.com:993 SSL + 授权码），单连接、低并发、QQ 默认请求间隔 1–3 秒，支持批量拉取；
+// 遇 550 Connection frequency limited / Ip frequency limited 按独立退避参数重试而非崩溃。
 // 增量游标：UIDVALIDITY + UIDNEXT（UIDVALIDITY 变化时回退全量，已存在 msgid 跳过不重复）。
 import { ImapFlow } from 'imapflow';
 import { resolveAccountProxy } from '../../core/config.js';
@@ -8,17 +8,26 @@ import type { ToolCtx } from '../../tools/types.js';
 import { CredentialError, ProviderError, RefreshFailedError } from '../errors.js';
 import { readAuthCode, readRateLimitConfig } from '../secret.js';
 import type { ProviderSyncResult } from '../types.js';
-import { ingestOne, newTally, type MailProvider } from './types.js';
+import { ingestOne, newTally, normalizeInternalDate, type MailProvider } from './types.js';
 
 export interface ImapMailboxState {
   uidvalidity: number;
   uidnext: number;
 }
 
+export interface ImapFetchedMessage {
+  uid: number;
+  raw: Buffer;
+  /** 服务器收到时间（ISO 8601）；服务器未返回时不带。 */
+  internalDate?: string;
+}
+
 export interface ImapApi {
   state(): Promise<ImapMailboxState>;
   /** afterUid 为 null 表示全量；否则返回 uid >= afterUid 的邮件 UID。 */
   listUidsSince(afterUid: number | null): Promise<number[]>;
+  /** 批量取一批 UID 的原文与服务器收到时间（按账号 batchSize 分块请求）；缺失的 UID 不返回。 */
+  fetchMany(uids: number[]): Promise<ImapFetchedMessage[]>;
   fetchRaw(uid: number): Promise<Buffer>;
   close(): Promise<void>;
 }
@@ -115,6 +124,9 @@ export class RealImapApi implements ImapApi {
   private readonly minIntervalMs: number;
   private readonly maxIntervalMs: number;
   private readonly maxRetries: number;
+  private readonly backoffBaseMs: number;
+  private readonly backoffMaxMs: number;
+  private readonly batchSize: number;
   private readonly redactFn: (input: unknown) => string;
   private readonly sleep: (ms: number) => Promise<void>;
   private client: ImapFlow | null = null;
@@ -138,6 +150,9 @@ export class RealImapApi implements ImapApi {
     this.minIntervalMs = rate.minIntervalMs;
     this.maxIntervalMs = rate.maxIntervalMs;
     this.maxRetries = rate.maxRetries;
+    this.backoffBaseMs = rate.backoffBaseMs;
+    this.backoffMaxMs = rate.backoffMaxMs;
+    this.batchSize = rate.batchSize;
     this.redactFn = (value) => ctx.guard.redact(value);
     this.sleep = (ms) => new Promise<void>((resolve) => setTimeout(resolve, ms));
   }
@@ -196,8 +211,8 @@ export class RealImapApi implements ImapApi {
         },
         {
           maxRetries: this.maxRetries,
-          baseDelayMs: this.minIntervalMs,
-          maxDelayMs: this.maxIntervalMs,
+          baseDelayMs: this.backoffBaseMs,
+          maxDelayMs: this.backoffMaxMs,
           sleep: this.sleep,
           onRetry: async () => {
             await this.disconnect();
@@ -247,12 +262,34 @@ export class RealImapApi implements ImapApi {
     });
   }
 
+  async fetchMany(uids: number[]): Promise<ImapFetchedMessage[]> {
+    const unique = Array.from(new Set(uids)).filter((uid) => Number.isFinite(uid));
+    const out: ImapFetchedMessage[] = [];
+    for (let offset = 0; offset < unique.length; offset += this.batchSize) {
+      const chunk = unique.slice(offset, offset + this.batchSize);
+      const fetched = await this.runRequest(async (client) => {
+        const results: ImapFetchedMessage[] = [];
+        for await (const msg of client.fetch(
+          chunk.join(','),
+          { uid: true, source: true, internalDate: true },
+          { uid: true },
+        )) {
+          if (!msg || typeof msg.uid !== 'number' || !msg.source) continue;
+          const raw = Buffer.isBuffer(msg.source) ? msg.source : Buffer.from(msg.source);
+          const internalDate = normalizeInternalDate(msg.internalDate);
+          results.push(internalDate !== undefined ? { uid: msg.uid, raw, internalDate } : { uid: msg.uid, raw });
+        }
+        return results;
+      });
+      out.push(...fetched);
+    }
+    return out;
+  }
+
   async fetchRaw(uid: number): Promise<Buffer> {
-    return this.runRequest(async (client) => {
-      const msg = await client.fetchOne(String(uid), { uid: true, source: true }, { uid: true });
-      if (!msg || !msg.source) throw new ProviderError('IMAP 未找到指定邮件');
-      return Buffer.isBuffer(msg.source) ? msg.source : Buffer.from(msg.source);
-    });
+    const [found] = await this.fetchMany([uid]);
+    if (!found) throw new ProviderError('IMAP 未找到指定邮件');
+    return found.raw;
   }
 
   async close(): Promise<void> {
@@ -284,7 +321,7 @@ function parseCursor(cursor: Record<string, unknown> | null): { uidvalidity: num
 export function createImapProvider(api: ImapApi): MailProvider {
   return {
     provider: 'imap',
-    async sync({ cursor, ingest }): Promise<ProviderSyncResult> {
+    async sync({ account, cursor, ingest }): Promise<ProviderSyncResult> {
       try {
         const state = await api.state();
         const prev = parseCursor(cursor);
@@ -306,14 +343,29 @@ export function createImapProvider(api: ImapApi): MailProvider {
 
         const uniqueUids = Array.from(new Set(uids)).sort((a, b) => a - b);
         const tally = newTally();
-        for (const uid of uniqueUids) {
+        const batchSize = readRateLimitConfig(account).batchSize;
+        for (let offset = 0; offset < uniqueUids.length; offset += batchSize) {
+          const chunk = uniqueUids.slice(offset, offset + batchSize);
+          let fetched: ImapFetchedMessage[];
           try {
-            const raw = await api.fetchRaw(uid);
-            await ingestOne(ingest, `uid:${uid}`, raw, tally);
+            fetched = await api.fetchMany(chunk);
           } catch (err) {
             if (err instanceof RefreshFailedError) throw err;
-            tally.checked += 1;
-            tally.failed += 1;
+            tally.checked += chunk.length;
+            tally.failed += chunk.length;
+            continue;
+          }
+          const byUid = new Map(fetched.map((message) => [message.uid, message]));
+          for (const uid of chunk) {
+            const message = byUid.get(uid);
+            if (!message) continue;
+            try {
+              await ingestOne(ingest, `uid:${uid}`, message.raw, tally);
+            } catch (err) {
+              if (err instanceof RefreshFailedError) throw err;
+              tally.checked += 1;
+              tally.failed += 1;
+            }
           }
         }
 

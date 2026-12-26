@@ -39,6 +39,29 @@ export async function ingestOne(
   else tally.failed += 1;
 }
 
+/** 服务器收到时间归一化为 ISO 8601；无效值返回 undefined（调用方按“没有”处理）。 */
+export function normalizeInternalDate(value: unknown): string | undefined {
+  if (value instanceof Date) {
+    return Number.isNaN(value.getTime()) ? undefined : value.toISOString();
+  }
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value)) return undefined;
+    const date = new Date(value);
+    return Number.isNaN(date.getTime()) ? undefined : date.toISOString();
+  }
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (trimmed === '') return undefined;
+    if (/^\d+$/.test(trimmed)) {
+      const date = new Date(Number(trimmed));
+      return Number.isNaN(date.getTime()) ? undefined : date.toISOString();
+    }
+    const date = new Date(trimmed);
+    return Number.isNaN(date.getTime()) ? undefined : date.toISOString();
+  }
+  return undefined;
+}
+
 export function dedupeStrings(values: string[]): string[] {
   const seen = new Set<string>();
   const out: string[] = [];
