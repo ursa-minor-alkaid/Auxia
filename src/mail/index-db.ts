@@ -40,6 +40,14 @@ CREATE TABLE IF NOT EXISTS sync_state (
   last_sync_at TEXT,
   last_result TEXT
 );
+CREATE TABLE IF NOT EXISTS message_refs (
+  account TEXT NOT NULL,
+  remote_id TEXT NOT NULL,
+  msgid TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (account, remote_id)
+);
+CREATE INDEX IF NOT EXISTS idx_message_refs_msgid ON message_refs(msgid);
 `;
 
 type Row = Record<string, unknown>;
@@ -221,6 +229,32 @@ export class MailIndex {
 
   countByAccount(account: string): number {
     const row = this.db.prepare('SELECT COUNT(*) AS c FROM messages WHERE account = ?').get(account) as Row | undefined;
+    return row ? asNumber(row.c) : 0;
+  }
+
+  hasRef(account: string, remoteId: string): boolean {
+    const row = this.db
+      .prepare('SELECT 1 AS one FROM message_refs WHERE account = ? AND remote_id = ?')
+      .get(account, remoteId) as Row | undefined;
+    return row !== undefined;
+  }
+
+  addRef(account: string, remoteId: string, msgid: string): void {
+    this.db
+      .prepare(
+        'INSERT INTO message_refs (account, remote_id, msgid, created_at) VALUES (?, ?, ?, ?) ON CONFLICT(account, remote_id) DO UPDATE SET msgid = excluded.msgid, created_at = excluded.created_at',
+      )
+      .run(account, remoteId, msgid, new Date().toISOString());
+  }
+
+  removeRefsByMsgid(msgid: string): void {
+    this.db.prepare('DELETE FROM message_refs WHERE msgid = ?').run(msgid);
+  }
+
+  countRefsByAccount(account: string): number {
+    const row = this.db
+      .prepare('SELECT COUNT(*) AS c FROM message_refs WHERE account = ?')
+      .get(account) as Row | undefined;
     return row ? asNumber(row.c) : 0;
   }
 

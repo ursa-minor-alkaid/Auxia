@@ -237,6 +237,7 @@ export function deleteArchived(ctx: ToolCtx, rawArgs: Record<string, unknown>): 
           notFound.push(id);
           continue;
         }
+        index.removeRefsByMsgid(id);
         filesRemoved += removedHere;
         deleted += 1;
         ctx.audit.record({

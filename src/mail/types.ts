@@ -95,6 +95,8 @@ export interface RawMailRef {
   providerId: string;
   raw: Buffer | NodeJS.ReadableStream;
   internalDate?: string;
+  /** 远端消息 ID（Gmail message id / Graph id / IMAP uidvalidity:uid），用于下载前判重 */
+  remoteId?: string;
 }
 
 export type IngestStatus = 'added' | 'skipped' | 'failed';
@@ -117,6 +119,8 @@ export interface ProviderSyncResult {
   added: number;
   skipped: number;
   failed: number;
+  /** 下载前按远端消息 ID 判重直接跳过的数量 */
+  preSkipped: number;
 }
 
 export interface AccountSyncSummary {
@@ -125,6 +129,8 @@ export interface AccountSyncSummary {
   mode: 'full' | 'incremental' | 'failed';
   added: number;
   skipped: number;
+  /** 下载前按远端消息 ID 判重直接跳过的数量 */
+  preSkipped: number;
   failed: number;
   cursor_reset: boolean;
   reset_reason?: string;
@@ -136,6 +142,7 @@ export interface SyncRunSummary {
   accounts: AccountSyncSummary[];
   added: number;
   skipped: number;
+  preSkipped: number;
   failed: number;
   untrusted_notice: string;
 }

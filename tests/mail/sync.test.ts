@@ -300,7 +300,8 @@ describe('mail_sync 同步、游标与告警', () => {
     expect(fallback.json.accounts[0].reset_reason).toBe('history_expired');
     expect(fallback.json.accounts[0].mode).toBe('full');
     expect(fallback.json.added).toBe(0);
-    expect(fallback.json.skipped).toBe(2);
+    expect(fallback.json.skipped).toBe(0);
+    expect(fallback.json.preSkipped).toBe(2);
     expect(fallback.json.failed).toBe(0);
     expect(listFiles(env.mailRoot).filter((file) => extname(file) === '.md')).toHaveLength(2);
 
@@ -331,7 +332,8 @@ describe('mail_sync 同步、游标与告警', () => {
     expect(fallback.json.accounts[0].cursor_reset).toBe(true);
     expect(fallback.json.accounts[0].reset_reason).toBe('delta_expired');
     expect(fallback.json.added).toBe(0);
-    expect(fallback.json.skipped).toBe(2);
+    expect(fallback.json.skipped).toBe(0);
+    expect(fallback.json.preSkipped).toBe(2);
     expect(listFiles(env.mailRoot).filter((file) => extname(file) === '.md')).toHaveLength(2);
 
     api.messages.set('o3', makeSimpleMail({ messageId: 'o-3@example.com', subject: 'Outlook 三', text: '三' }));
@@ -341,12 +343,13 @@ describe('mail_sync 同步、游标与告警', () => {
     expect(incremental.json.added).toBe(1);
     expect(incremental.json.accounts[0].mode).toBe('incremental');
 
-    // 再模拟 410：全量 3 封全部已存在，新增 0、跳过 3
+    // 再模拟 410：全量 3 封全部已存在，新增 0、下载前判重跳过 3
     api.expired.add('delta-3');
     api.fullDeltaLink = 'delta-4';
     const fallback2 = await callTool(env.ctx, 'mail_sync', {});
     expect(fallback2.json.added).toBe(0);
-    expect(fallback2.json.skipped).toBe(3);
+    expect(fallback2.json.skipped).toBe(0);
+    expect(fallback2.json.preSkipped).toBe(3);
     expect(fallback2.json.failed).toBe(0);
     expect(listFiles(env.mailRoot).filter((file) => extname(file) === '.md')).toHaveLength(3);
 
@@ -488,7 +491,8 @@ describe('mail_sync 同步、游标与告警', () => {
     const next = await callTool(env.ctx, 'mail_sync', {});
     expect(next.json.accounts[0].mode).toBe('full');
     expect(next.json.added).toBe(0);
-    expect(next.json.skipped).toBe(1);
+    expect(next.json.skipped).toBe(0);
+    expect(next.json.preSkipped).toBe(1);
     expect((await readStatus()).accounts[0]?.cursorPresent).toBe(true);
 
     // 回退全量中途单封失败（partial）同样不残留旧全邮箱游标

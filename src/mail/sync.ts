@@ -66,6 +66,7 @@ export async function syncMail(ctx: ToolCtx, accountIdRaw?: unknown): Promise<Sy
         mode: 'failed',
         added: 0,
         skipped: 0,
+        preSkipped: 0,
         failed: 0,
         cursor_reset: false,
         last_sync_at: startedAt,
@@ -73,8 +74,8 @@ export async function syncMail(ctx: ToolCtx, accountIdRaw?: unknown): Promise<Sy
 
       try {
         const provider = createProvider(ctx, account);
-        const ingest = async (ref: RawMailRef): Promise<IngestResult> =>
-          archiveRawMessage({
+        const ingest = async (ref: RawMailRef): Promise<IngestResult> => {
+          const result = await archiveRawMessage({
             ctx,
             index,
             account: account.id,
@@ -83,15 +84,33 @@ export async function syncMail(ctx: ToolCtx, accountIdRaw?: unknown): Promise<Sy
             raw: ref.raw,
             internalDate: ref.internalDate,
           });
+          if (
+            ref.remoteId !== undefined &&
+            ref.remoteId !== '' &&
+            (result.status === 'added' || result.status === 'skipped') &&
+            result.msgid !== undefined &&
+            index.hasMsgid(result.msgid)
+          ) {
+            index.addRef(account.id, ref.remoteId, result.msgid);
+          }
+          return result;
+        };
 
-        const result = await provider.sync({ account, cursor, ctx, ingest });
+        const result = await provider.sync({
+          account,
+          cursor,
+          ctx,
+          ingest,
+          isArchived: (remoteId) => index.hasRef(account.id, remoteId),
+        });
         let skipped = result.skipped;
-        if (result.added === 0 && skipped === 0 && result.failed === 0) {
+        if (result.added === 0 && skipped === 0 && result.failed === 0 && result.preSkipped === 0) {
           skipped = index.countByAccount(account.id);
         }
         summary.mode = result.mode;
         summary.added = result.added;
         summary.skipped = skipped;
+        summary.preSkipped = result.preSkipped;
         summary.failed = result.failed;
         summary.cursor_reset = result.reset !== undefined;
         if (result.reset !== undefined) summary.reset_reason = result.reset;
@@ -109,7 +128,7 @@ export async function syncMail(ctx: ToolCtx, accountIdRaw?: unknown): Promise<Sy
             action: 'mail_sync',
             target: account.id,
             result: 'partial',
-            detail: `mode=${result.mode} added=${result.added} skipped=${skipped} failed=${result.failed}`,
+            detail: `mode=${result.mode} added=${result.added} skipped=${skipped} preSkipped=${result.preSkipped} failed=${result.failed}`,
           });
         } else {
           index.setCursor(account.id, account.provider, result.cursor, startedAt, 'ok');
@@ -118,7 +137,7 @@ export async function syncMail(ctx: ToolCtx, accountIdRaw?: unknown): Promise<Sy
             action: 'mail_sync',
             target: account.id,
             result: 'ok',
-            detail: `mode=${result.mode} added=${result.added} skipped=${skipped} failed=0${
+            detail: `mode=${result.mode} added=${result.added} skipped=${skipped} preSkipped=${result.preSkipped} failed=0${
               result.reset ? ` reset=${result.reset}` : ''
             }`,
           });
@@ -158,12 +177,14 @@ export async function syncMail(ctx: ToolCtx, accountIdRaw?: unknown): Promise<Sy
 
   const added = outcomes.reduce((sum, item) => sum + item.added, 0);
   const skipped = outcomes.reduce((sum, item) => sum + item.skipped, 0);
+  const preSkipped = outcomes.reduce((sum, item) => sum + item.preSkipped, 0);
   const failed = outcomes.reduce((sum, item) => sum + item.failed, 0);
 
   return {
     accounts: outcomes,
     added,
     skipped,
+    preSkipped,
     failed,
     untrusted_notice: UNTRUSTED_NOTICE,
   };

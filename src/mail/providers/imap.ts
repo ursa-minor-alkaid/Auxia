@@ -321,7 +321,7 @@ function parseCursor(cursor: Record<string, unknown> | null): { uidvalidity: num
 export function createImapProvider(api: ImapApi): MailProvider {
   return {
     provider: 'imap',
-    async sync({ account, cursor, ingest }): Promise<ProviderSyncResult> {
+    async sync({ account, cursor, ingest, isArchived }): Promise<ProviderSyncResult> {
       try {
         const state = await api.state();
         const prev = parseCursor(cursor);
@@ -343,9 +343,18 @@ export function createImapProvider(api: ImapApi): MailProvider {
 
         const uniqueUids = Array.from(new Set(uids)).sort((a, b) => a - b);
         const tally = newTally();
+        const remoteIdFor = (uid: number): string => `${state.uidvalidity}:${uid}`;
+        const pendingUids: number[] = [];
+        for (const uid of uniqueUids) {
+          if (isArchived?.(remoteIdFor(uid))) {
+            tally.preSkipped += 1;
+            continue;
+          }
+          pendingUids.push(uid);
+        }
         const batchSize = readRateLimitConfig(account).batchSize;
-        for (let offset = 0; offset < uniqueUids.length; offset += batchSize) {
-          const chunk = uniqueUids.slice(offset, offset + batchSize);
+        for (let offset = 0; offset < pendingUids.length; offset += batchSize) {
+          const chunk = pendingUids.slice(offset, offset + batchSize);
           let fetched: ImapFetchedMessage[];
           try {
             fetched = await api.fetchMany(chunk);
@@ -360,7 +369,7 @@ export function createImapProvider(api: ImapApi): MailProvider {
             const message = byUid.get(uid);
             if (!message) continue;
             try {
-              await ingestOne(ingest, `uid:${uid}`, message.raw, tally);
+              await ingestOne(ingest, `uid:${uid}`, message.raw, tally, { remoteId: remoteIdFor(uid) });
             } catch (err) {
               if (err instanceof RefreshFailedError) throw err;
               tally.checked += 1;
@@ -377,6 +386,7 @@ export function createImapProvider(api: ImapApi): MailProvider {
           added: tally.added,
           skipped: tally.skipped,
           failed: tally.failed,
+          preSkipped: tally.preSkipped,
         };
       } finally {
         await api.close().catch(() => undefined);

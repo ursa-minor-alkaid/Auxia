@@ -237,7 +237,7 @@ export function isOutlookDeltaExpired(err: unknown): boolean {
 export function createOutlookProvider(api: OutlookApi): MailProvider {
   return {
     provider: 'outlook',
-    async sync({ cursor, ingest }): Promise<ProviderSyncResult> {
+    async sync({ cursor, ingest, isArchived }): Promise<ProviderSyncResult> {
       const prevDelta = cursor && typeof cursor.deltaLink === 'string' ? cursor.deltaLink : '';
       const legacyDelta = prevDelta !== '' && isLegacyFullMailboxDeltaLink(prevDelta);
       let mode: 'full' | 'incremental' = prevDelta !== '' && !legacyDelta ? 'incremental' : 'full';
@@ -272,9 +272,13 @@ export function createOutlookProvider(api: OutlookApi): MailProvider {
       ids = dedupeStrings(ids);
       const tally = newTally();
       for (const id of ids) {
+        if (isArchived?.(id)) {
+          tally.preSkipped += 1;
+          continue;
+        }
         try {
           const raw = await api.getRaw(id);
-          await ingestOne(ingest, id, raw, tally);
+          await ingestOne(ingest, id, raw, tally, { remoteId: id });
         } catch (err) {
           if (err instanceof RefreshFailedError) throw err;
           tally.checked += 1;
@@ -290,6 +294,7 @@ export function createOutlookProvider(api: OutlookApi): MailProvider {
         added: tally.added,
         skipped: tally.skipped,
         failed: tally.failed,
+        preSkipped: tally.preSkipped,
       };
     },
   };

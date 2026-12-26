@@ -7,6 +7,8 @@ export interface ProviderSyncInput {
   cursor: Record<string, unknown> | null;
   ctx: ToolCtx;
   ingest: IngestFn;
+  /** 远端消息 ID 是否已归档（用于下载前判重） */
+  isArchived?: (remoteId: string) => boolean;
 }
 
 export interface MailProvider {
@@ -19,10 +21,11 @@ export interface SyncTally {
   added: number;
   skipped: number;
   failed: number;
+  preSkipped: number;
 }
 
 export function newTally(): SyncTally {
-  return { checked: 0, added: 0, skipped: 0, failed: 0 };
+  return { checked: 0, added: 0, skipped: 0, failed: 0, preSkipped: 0 };
 }
 
 /** 逐条拉取并与归档器计数；令牌续期失败立即向上抛出（不得静默跳过）。 */
@@ -31,9 +34,15 @@ export async function ingestOne(
   providerId: string,
   raw: Buffer | NodeJS.ReadableStream,
   tally: SyncTally,
+  options: { remoteId?: string; internalDate?: string } = {},
 ): Promise<void> {
   tally.checked += 1;
-  const result = await ingest({ providerId, raw });
+  const result = await ingest({
+    providerId,
+    raw,
+    ...(options.internalDate !== undefined ? { internalDate: options.internalDate } : {}),
+    ...(options.remoteId !== undefined ? { remoteId: options.remoteId } : {}),
+  });
   if (result.status === 'added') tally.added += 1;
   else if (result.status === 'skipped') tally.skipped += 1;
   else tally.failed += 1;

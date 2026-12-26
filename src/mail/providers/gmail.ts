@@ -268,7 +268,7 @@ function maxHistoryId(base: string, candidate: string | null | undefined): strin
 export function createGmailProvider(api: GmailApi): MailProvider {
   return {
     provider: 'gmail',
-    async sync({ cursor, ingest }): Promise<ProviderSyncResult> {
+    async sync({ cursor, ingest, isArchived }): Promise<ProviderSyncResult> {
       const prevHistory = cursor && typeof cursor.historyId === 'string' ? cursor.historyId : '';
       let mode: 'full' | 'incremental' = prevHistory !== '' ? 'incremental' : 'full';
       let reset: string | undefined;
@@ -301,9 +301,13 @@ export function createGmailProvider(api: GmailApi): MailProvider {
 
       const tally = newTally();
       for (const id of ids) {
+        if (isArchived?.(id)) {
+          tally.preSkipped += 1;
+          continue;
+        }
         try {
           const raw = await api.getRaw(id);
-          await ingestOne(ingest, id, raw, tally);
+          await ingestOne(ingest, id, raw, tally, { remoteId: id });
         } catch (err) {
           if (err instanceof RefreshFailedError) throw err;
           tally.checked += 1;
@@ -319,6 +323,7 @@ export function createGmailProvider(api: GmailApi): MailProvider {
         added: tally.added,
         skipped: tally.skipped,
         failed: tally.failed,
+        preSkipped: tally.preSkipped,
       };
     },
   };

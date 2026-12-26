@@ -291,6 +291,7 @@ export class FakeMailProvider implements MailProvider {
       added: tally.added,
       skipped: tally.skipped,
       failed: tally.failed,
+      preSkipped: tally.preSkipped,
     };
   }
 }
