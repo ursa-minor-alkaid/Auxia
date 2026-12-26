@@ -34,6 +34,7 @@ export const registerMailTools = (ctx: ToolCtx): ToolDef[] => [
     name: 'mail_sync',
     description: [
       '增量同步并归档邮箱（Gmail historyId / Outlook Graph deltaLink / IMAP UIDVALIDITY+UIDNEXT），正文转 Markdown，附件独立落盘，写入本地 SQLite FTS5(trigram) 索引。',
+      '仅同步收件箱（INBOX）邮件，不扫描垃圾箱 / 已删除 / 已发送 / 草稿 / 归档等其它文件夹；归档后邮件离开收件箱不会删除本地归档。',
       '返回短摘要：每个账号的新增 / 跳过 / 失败计数、同步模式（全量 / 增量）、游标是否回退及原因；不返回邮件正文或附件内容。',
       '游标失效（Gmail 404 / Graph 410 / IMAP UIDVALIDITY 变化）自动回退全量重扫，已归档 msgid 跳过、不产生重复。',
       '凭据仅从本地 secretRef 与 ~/.admin-assistant/tokens/ 读取，绝不回显；续期失败写 refresh_failed 标记并在结果与 status() 中显式告警。',

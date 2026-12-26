@@ -2,7 +2,7 @@
 
 为个人行政事务（多邮箱、微信文件、大量网站登录与在线表单）提供一套跑在现有 AI Agent 桌面软件里的助手能力：把邮件与微信文件归档到本地供后续按需查看，把常用密码安全地用于网站登录，并维护一套人和 AI 都能快速定位的记忆。
 
-**当前状态**：M0（骨架与接入）+ M1（归档三件套）**已编码完成**。`npm run typecheck`、`npm test`（83 项通过，1 项真实账号集成测试按设计跳过）、`npm run build`（Node SEA 单文件 `dist/admin-assistant.exe`）、`npm run test:artifact`（产物 stdio 冒烟）全部通过。M2（凭据与登录）与 M3（打磨）**未开始**。
+**当前状态**：M0（骨架与接入）+ M1（归档三件套）**已编码完成**。`npm run typecheck`、`npm test`（87 项通过，1 项真实账号集成测试按设计跳过）、`npm run build`（Node SEA 单文件 `dist/admin-assistant.exe`）、`npm run test:artifact`（产物 stdio 冒烟）全部通过。M2（凭据与登录）与 M3（打磨）**未开始**。
 
 > 真机验收仍有缺口：三邮箱需要真实账号与 OAuth 应用、微信需要真实数据目录、WorkBuddy 桌面端接入未验证。zcode 与 CodeBuddy IDE 已实测连通（CodeBuddy 需对 `command` 多转义一层，见 docs/host-config/）。详见下文「已知问题与未验证项」。
 
@@ -82,7 +82,7 @@ docs/host-config/         三家宿主接入配置示例与字段依据
 
 ### 落盘结构
 
-- **邮件**：`<account>/YYYY-MM/<msgid>.md` + `att/<msgid>/<附件>` + `index.db`（FTS5 trigram）+ `exports/`；**不产出 `.eml`**
+- **邮件**：`<account>/YYYY-MM/<msgid>.md` + `att/<msgid>/<附件>` + `index.db`（FTS5 trigram）+ `exports/`；**不产出 `.eml`**。三家（Gmail / Outlook / QQ）均**只扫收件箱（INBOX）**，不扫描垃圾箱 / 已删除 / 已发送 / 草稿 / 归档等其它文件夹；已归档邮件不因后续离开收件箱而删除（Gmail `labelIds=INBOX` + history `labelId=INBOX` 且不带 `includeSpamTrash`；Graph `/me/mailFolders/inbox/messages/delta`，旧的全邮箱 deltaLink 视为失效回退收件箱全量；IMAP 只读打开 `INBOX`）
 - **微信**：`wechat/raw/{3x|4x}/YYYY-MM/{file|video}/` + 月度 `manifest.csv`（原路径 / size / mtime / sha1 / 归档相对路径）；`wechat/derived/`（含 `notes/`、`exports/`）+ 派生层 `manifest.csv`
 - **记忆**：全局 `~/.admin-assistant/memory/` 与项目 `resources/文档汇总/memory/`，各含 `INDEX.md` + `topics/`（全局另有 `sources/` 原文指针）
 - **审计**：`~/.admin-assistant/audit.log`（JSONL，记录归档 / 删除 / 导出等操作，写入前统一脱敏）

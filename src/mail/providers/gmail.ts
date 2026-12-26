@@ -154,6 +154,8 @@ export class HttpGmailApi implements GmailApi {
     for (let page = 0; page < 10_000; page += 1) {
       const params = new URLSearchParams({
         startHistoryId,
+        // 只拉收件箱新增：其它标签 / 垃圾箱 / 已删除的变化不进入归档。
+        labelId: 'INBOX',
         historyTypes: 'messageAdded',
         maxResults: '500',
       });
@@ -191,7 +193,8 @@ export class HttpGmailApi implements GmailApi {
     const ids: string[] = [];
     let pageToken: string | undefined;
     for (let page = 0; page < 10_000; page += 1) {
-      const params = new URLSearchParams({ maxResults: '500', includeSpamTrash: 'true' });
+      // 仅收件箱：labelIds=INBOX，不带 includeSpamTrash（垃圾箱 / 已删除 / 其它标签均不扫）。
+      const params = new URLSearchParams({ maxResults: '500', labelIds: 'INBOX' });
       if (pageToken) params.set('pageToken', pageToken);
       const data = await this.requestJson<{ messages?: Array<{ id?: unknown }>; nextPageToken?: unknown }>(
         `${GMAIL_API_BASE}/messages?${params.toString()}`,

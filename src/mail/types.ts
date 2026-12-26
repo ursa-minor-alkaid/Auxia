@@ -111,7 +111,7 @@ export type IngestFn = (ref: RawMailRef) => Promise<IngestResult>;
 export interface ProviderSyncResult {
   mode: 'full' | 'incremental';
   cursor: Record<string, unknown>;
-  /** 游标失效回退全量时的原因（history_expired / delta_expired / uidvalidity_changed） */
+  /** 游标失效回退全量时的原因（history_expired / delta_expired / delta_scope_changed / uidvalidity_changed） */
   reset?: string;
   checked: number;
   added: number;

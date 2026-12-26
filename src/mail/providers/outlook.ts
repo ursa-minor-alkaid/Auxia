@@ -1,5 +1,6 @@
 // Outlook：@azure/msal-node PublicClientApplication（authority 默认 common）+ cachePlugin 持久化 token，
 // 同步逻辑基于 Graph deltaLink 增量 / 410（syncStateNotFound）回退全量。
+// 仅收件箱：delta 走 /me/mailFolders/inbox/messages/delta（Graph 官方按文件夹 delta 的 well-known 名 inbox）。
 // 注意：msal-node 没有 SerializableTokenCache 类（那是 MSAL Python 的），这里用 TokenCache serializer + cachePlugin。
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
@@ -19,6 +20,21 @@ import { dedupeStrings, ingestOne, newTally, type MailProvider } from './types.j
 export const OUTLOOK_SCOPES = ['Mail.Read', 'User.Read', 'offline_access'];
 const GRAPH_BASE = 'https://graph.microsoft.com/v1.0';
 const GRAPH_HOST = 'graph.microsoft.com';
+/** 收件箱文件夹的初始 delta 地址（well-known 文件夹名 inbox，$select 保持不变）。 */
+export const OUTLOOK_INBOX_DELTA_URL = `${GRAPH_BASE}/me/mailFolders/inbox/messages/delta?$select=id,receivedDateTime,hasAttachments`;
+
+/**
+ * 旧版全邮箱 delta 游标（/me/messages/delta）不能用于收件箱增量：
+ * 识别出就当作游标失效，重新走一次收件箱全量（靠 msgid 去重）。
+ */
+export function isLegacyFullMailboxDeltaLink(deltaLink: string): boolean {
+  try {
+    const url = new URL(deltaLink);
+    return url.protocol === 'https:' && url.hostname === GRAPH_HOST && url.pathname.endsWith('/me/messages/delta');
+  } catch {
+    return false;
+  }
+}
 
 export function createMsalApp(settings: OAuthSettings): PublicClientApplication {
   const cachePlugin: ICachePlugin = {
@@ -85,7 +101,7 @@ export class HttpOutlookApi implements OutlookApi {
       throw new CredentialError('Outlook 凭据缺失：请先运行授权 CLI（src/cli/auth.ts）完成 OAuth 授权');
     }
     this.pca = createMsalApp(settings);
-    this.initialDeltaUrl = `${GRAPH_BASE}/me/messages/delta?$select=id,receivedDateTime,hasAttachments`;
+    this.initialDeltaUrl = OUTLOOK_INBOX_DELTA_URL;
   }
 
   private async getToken(forceRefresh = false): Promise<string> {
@@ -199,11 +215,12 @@ export function createOutlookProvider(api: OutlookApi): MailProvider {
     provider: 'outlook',
     async sync({ cursor, ingest }): Promise<ProviderSyncResult> {
       const prevDelta = cursor && typeof cursor.deltaLink === 'string' ? cursor.deltaLink : '';
-      let mode: 'full' | 'incremental' = prevDelta !== '' ? 'incremental' : 'full';
-      let reset: string | undefined;
+      const legacyDelta = prevDelta !== '' && isLegacyFullMailboxDeltaLink(prevDelta);
+      let mode: 'full' | 'incremental' = prevDelta !== '' && !legacyDelta ? 'incremental' : 'full';
+      let reset: string | undefined = legacyDelta ? 'delta_scope_changed' : undefined;
       let ids: string[] = [];
-      let newDelta: string | null = prevDelta !== '' ? prevDelta : null;
-      let request: OutlookDeltaRequest = prevDelta !== '' ? { deltaLink: prevDelta } : {};
+      let newDelta: string | null = prevDelta !== '' && !legacyDelta ? prevDelta : null;
+      let request: OutlookDeltaRequest = prevDelta !== '' && !legacyDelta ? { deltaLink: prevDelta } : {};
 
       for (let pages = 0; pages < 1000; pages += 1) {
         let page: OutlookDeltaPage;
