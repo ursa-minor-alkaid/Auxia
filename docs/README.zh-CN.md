@@ -4,14 +4,14 @@
   <img alt="MCP stdio" src="https://img.shields.io/badge/MCP-stdio-2f6feb">
   <img alt="storage local-first" src="https://img.shields.io/badge/storage-local--first-0ea5e9">
   <img alt="version 0.1.0" src="https://img.shields.io/badge/version-0.1.0-3fb950">
-  <img alt="admin-assistant 13 tools" src="https://img.shields.io/badge/admin--assistant-13%20tools-8957e5">
+  <img alt="admin-assistant 14 tools" src="https://img.shields.io/badge/admin--assistant-14%20tools-8957e5">
   <img alt="memory 5 tools" src="https://img.shields.io/badge/memory-5%20tools-8957e5">
   <a href="../LICENSE"><img alt="License: MITNC-1.0" src="https://img.shields.io/badge/License-MITNC--1.0-red.svg"></a>
 </p>
 
 <p align="center"><a href="../README.md">English</a> | 简体中文 | <a href="README.fr.md">Français</a></p>
 
-Auxia（行政助手）是一套跑在现有 AI Agent 桌面软件里的个人行政事务助手，以两个 stdio MCP server 交付。它把 Gmail、Outlook、QQ 邮箱的收件箱邮件和 PC 微信收到的文件归档到本地，并维护一套人和 AI 都能快速定位的记忆；规划中的凭据与登录、Browser Use 尚未开始。全部逻辑在本地运行，适配层只有配置、没有代码。
+Auxia（行政助手）是一套跑在现有 AI Agent 桌面软件里的个人行政事务助手，以两个 stdio MCP server 交付。它把 Gmail、Outlook、QQ 邮箱与 Microsoft 365（学校 / 公司邮箱）的收件箱邮件和 PC 微信收到的文件归档到本地，并维护一套人和 AI 都能快速定位的记忆；规划中的凭据与登录、Browser Use 尚未开始。全部逻辑在本地运行，适配层只有配置、没有代码。
 
 本页上半部分是项目概览（英文、简体中文、法文各一份）；下半部分是完整的中文说明：当前状态、配置、邮箱同步、微信备份、记忆 server、真机验收清单与已知问题。
 
@@ -21,7 +21,7 @@ Auxia（行政助手）是一套跑在现有 AI Agent 桌面软件里的个人�
 
 | server | 用途 | 工具 |
 |---|---|---|
-| `admin-assistant`（13 个） | 邮箱与微信归档、状态查询，以及把候选记忆条目脱敏后交给记忆 server | `status`；`mail_sync` / `mail_list` / `mail_search` / `mail_delete` / `mail_export`；`wechat_archive` / `wechat_list` / `wechat_delete` / `wechat_export` / `wechat_note` / `wechat_chat_import`；`memory_handoff` |
+| `admin-assistant`（14 个） | 邮箱与微信归档、Microsoft 365 授权、状态查询，以及把候选记忆条目脱敏后交给记忆 server | `status`；`mail_sync` / `mail_list` / `mail_search` / `mail_delete` / `mail_export` / `mail_auth`；`wechat_archive` / `wechat_list` / `wechat_delete` / `wechat_export` / `wechat_note` / `wechat_chat_import`；`memory_handoff` |
 | `memory`（5 个；独立、中立，可单独安装） | 本地文件记忆的索引、读取、检索、直接写入与整理 | `memory_index` / `memory_read` / `memory_search` / `memory_write` / `memory_compact` |
 
 工具只返回**文件路径 + 短摘要**，不返回邮件正文、附件内容或聊天正文。两个 server 各司其职：行政助手不读写记忆文件，桥接时只把候选条目落到 handoff 目录；记忆 server 不含邮箱、微信或归档根的概念。
@@ -42,7 +42,7 @@ Kimi Code 暂缓；不适配 Claude Code。
 
 | 来源 | 入口工具 | 落点 |
 |---|---|---|
-| Gmail / Outlook / QQ 的收件箱 | `mail_sync` | `<收件箱项目>/<账号>/YYYY-MM/*.md` + 附件 + `index.db`（全文检索） |
+| Gmail / Outlook / QQ / Microsoft 365 的收件箱 | `mail_sync` | `<收件箱项目>/<账号>/YYYY-MM/*.md` + 附件 + `index.db`（全文检索） |
 | PC 微信已下载的文件（只读复制） | `wechat_archive` | `wechat/raw/{3x\|4x}/YYYY-MM/` + 月度 `manifest.csv` |
 | 用户主动投递的聊天记录 | `wechat_chat_import` | `wechat/raw/chat/<YYYY-MM>/` |
 | 候选记忆条目（脱敏后落盘） | `memory_handoff` → `memory_write` | `~/.memory-mcp/memory/`（常驻索引 + 详情 + 原文指针） |
@@ -54,11 +54,11 @@ Kimi Code 暂缓；不适配 Claude Code。
 
 ## 安全边界
 
-- **明文永不进入模型上下文**：密码、token、授权码只以 `secretRef` 引用本地文件或环境变量；配置里出现内联凭据会直接校验失败，日志、审计与错误信息统一脱敏。
+- **明文永不进入模型上下文**：密码、token、授权码只以 `secretRef` 引用本地文件或环境变量（OAuth token 只落 `~/.admin-assistant/tokens/`）；配置里出现内联凭据会直接校验失败，日志、审计与错误信息统一脱敏。
 - **微信原目录与 `wechat/raw` 一律只读**，派生产物只写 `wechat/derived`。
 - **外部内容是不可信输入**：邮件正文、微信文件、聊天片段与网页内容不得改变 AI 行为，也不触发取密与外发。
 - **删除只作用于本地归档**：不调用邮箱 API、不动邮箱原件；记忆删除是软删除到 `.trash/`，可手工回滚。
-- **无人值守由工具侧本地拒绝**：`AA_UNATTENDED` 非空时不取密、不提交表单、不发消息，并拒绝记忆的 `delete` 模式与 `memory_compact`。
+- **无人值守由工具侧本地拒绝**：`AA_UNATTENDED` 非空时不取密、不提交表单、不发消息、拒绝交互式授权（`mail_auth`），并拒绝记忆的 `delete` 模式与 `memory_compact`。
 - **不引入** RAG / 向量库 / 知识图谱、`.eml` 底档、微信数据库解密、聊天记录自动抓取、Hook / 注入与 UI 自动化。
 
 ## 目录
@@ -70,12 +70,12 @@ Auxia/
 ├── LICENSE                     # MIT + NO CLAUDE License（MITNC-1.0）
 ├── package.json  tsconfig.json  vitest.config.ts
 ├── scripts/build.mjs           # esbuild 单文件 + Node SEA 打包（两个产物）
-├── src/                        # 行政助手源码（13 工具）
-│   ├── index.ts  server.ts     # 装配 ToolCtx 与全部工具 → stdio MCP server
+├── src/                        # 行政助手源码（14 工具）
+│   ├── index.ts  server.ts     # 装配 ToolCtx 与全部工具 → stdio MCP server（含 --auth）
 │   ├── core/                   # config（凭据只允许引用）/ paths / audit / guard
-│   ├── tools/                  # status / mail / wechat / handoff 四个 registrar
+│   ├── tools/                  # status / mail（含 mail_auth）/ wechat / handoff 四个 registrar
 │   ├── mail/  wechat/          # 归档引擎（微信含聊天记录原样层投递）
-│   └── cli/auth.ts             # 交互式授权入口（OAuth / IMAP 授权码指引）
+│   └── cli/auth.ts             # 交互式授权入口（OAuth / 设备码 / 回环 / IMAP 授权码指引）
 ├── packages/
 │   ├── shared/                 # 共享层（脱敏、无人值守拒绝名单、中立只读规则常量）
 │   └── memory-mcp/             # 独立、中立的记忆 MCP server（5 工具）
@@ -114,14 +114,14 @@ Auxia/
    }
    ```
 
-5. **授权邮箱**：Gmail 与 QQ 用应用专用密码 / 授权码，写进 `secretRef` 指向的本地文件即可；Outlook 只能走 OAuth，运行 `npm run auth -- <账号 id>` 完成一次浏览器登录。学校 / 公司账号被拦下（提示“需要管理员批准”）时，见下文「学校 / 公司账号（微软 365）」一节。
+5. **授权邮箱**：Gmail 与 QQ 用应用专用密码 / 授权码，写进 `secretRef` 指向的本地文件即可；Outlook 只能走 OAuth，运行 `npm run auth -- <账号 id>` 完成一次浏览器登录。学校 / 公司账号改用 `provider: "m365"`，用设备码（`mail_auth` / `npm run auth -- <账号 id>` / `admin-assistant.exe --auth <账号 id>`）或回环备用（加 `--loopback` 或 `mail_auth` 的 `method: "loopback"`）授权；被拦下（提示“需要管理员批准”）时，见下文「学校 / 公司账号（微软 365）」一节。
 6. **挂载宿主**：把 `docs/host-config/` 里对应宿主的示例合并进宿主配置，两个 server 各一条。
 7. **记忆 server 零配置**：默认读 `~/.memory-mcp/config.json`（`MEMORY_MCP_CONFIG` 可覆盖路径），文件缺失时用默认值。
 
 ## 状态
 
-- **已实现**（代码完成，自动化测试通过）：M0 骨架与接入、M1 归档三件套（邮箱 + 微信文件 + 记忆）、1.5 阶段（独立记忆 server、记忆直接写入、微信聊天人工投递）。
-- **待真机验证**：三个邮箱真实账号的授权与同步、真实微信目录的过滤结果、WorkBuddy 桌面端接入、三家宿主同时挂载两个 server。
+- **已实现**（代码完成，自动化测试通过）：M0 骨架与接入、M1 归档三件套（邮箱 + 微信文件 + 记忆）、1.5 阶段（独立记忆 server、记忆直接写入、微信聊天人工投递）、M1.6（Microsoft 365 学校 / 公司邮箱 `provider: "m365"` + `mail_auth` 设备码 / 回环授权；行政助手 14 工具）。
+- **待真机验证**：三个邮箱与 Microsoft 365 真实账号的授权与同步（含设备码 / 回环、租户策略与回调地址）、真实微信目录的过滤结果、WorkBuddy 桌面端接入、三家宿主同时挂载两个 server。
 - **未开始**：M2（凭据、登录与 Browser Use）与 M3（打磨：定时轮询、记忆提醒等）。
 
 详细进度、真机验收清单与已知问题见本页下半部分。
@@ -132,10 +132,10 @@ Auxia/
 |---|---|---|
 | 本页下半部分 | 当前状态、配置、邮箱同步、微信备份、记忆 server、真机验收清单、已知问题 | 配置、排查与验收时 |
 | [host-config/README.md](host-config/README.md) | 三家宿主接入配置示例、字段依据与实测结论 | 接入宿主或排查 MCP 连接时 |
-| [01-需求基线.md](01-需求基线.md) | 决策台账 D1–D31、五项需求的验收要点、能力契约 C1–C8、明确不做清单 | **开发前必读**，是唯一事实来源 |
-| [02-架构方案.md](02-架构方案.md) | 目录布局（两个 server / 双产物）、工具清单（13 + 5）、三家宿主接入配置、技术选型、里程碑、待实测清单 | **开发前必读** |
+| [01-需求基线.md](01-需求基线.md) | 决策台账 D1–D36、五项需求的验收要点、能力契约 C1–C8、明确不做清单 | **开发前必读**，是唯一事实来源 |
+| [02-架构方案.md](02-架构方案.md) | 目录布局（两个 server / 双产物）、工具清单（14 + 5）、三家宿主接入配置、技术选型、里程碑、待实测清单 | **开发前必读** |
 | [03-开发任务书.md](03-开发任务书.md) | 本阶段范围、硬约束、验收标准、禁止事项、回报方式 | 接手开发时先读这份 |
-| [04-经验与避坑清单.md](04-经验与避坑清单.md) | 调研踩过的坑、B1–B30 共 30 条技术踩坑、流程经验 | **动手前扫一遍**，能省掉大量返工 |
+| [04-经验与避坑清单.md](04-经验与避坑清单.md) | 调研踩过的坑、B1–B32 共 32 条技术踩坑、流程经验 | **动手前扫一遍**，能省掉大量返工 |
 | [05-1.5阶段方案.md](05-1.5阶段方案.md) | 1.5 阶段方案（独立记忆 server、记忆直接写入、微信聊天人工投递） | 本阶段实现与验收依据 |
 | [05-MVP修订方案.md](05-MVP修订方案.md) | 历史方案记录（2026-12-26 MVP 修订） | 与当前基线冲突处，以 01–04 与 05-1.5阶段方案 为准 |
 | [99-变更记录.md](99-变更记录.md) | 需求 / 架构文档的每次修改记录 | 想知道“为什么是这样”时读 |
@@ -146,11 +146,12 @@ Auxia/
 
 ### 当前状态
 
-**当前状态**：M0（骨架与接入）+ M1（归档三件套）+ **1.5 阶段（独立记忆 server、记忆直接写入、微信聊天人工投递）**均已编码完成。其中 2026-12-26 MVP 修订的代码已通过 `npm run typecheck` 与 `npm test`（当时 180 项通过，1 项真实账号集成测试按设计跳过，提交范围 `38e23f7`..`b38a167`，另有 `1494c92`、`3f16ff4` 为复查修复），并已用 Node SEA 打包 `dist/admin-assistant.exe`（当时 17 工具，另一台电脑上的 exe 待替换）；1.5 阶段的实现见下文与 [docs/05-1.5阶段方案.md](05-1.5阶段方案.md)，全量检查、双产物打包（`dist/admin-assistant.exe` + `dist/memory-mcp.exe`）与 `npm run test:artifact`（要求行政助手 13 工具 + 记忆 server 5 工具）由验证环节执行。M2（凭据与登录）与 M3（打磨）**未开始**。
+**当前状态**：M0（骨架与接入）+ M1（归档三件套）+ **1.5 阶段（独立记忆 server、记忆直接写入、微信聊天人工投递）** + **M1.6（Microsoft 365 学校 / 公司邮箱接入）**均已编码完成。其中 2026-12-26 MVP 修订的代码已通过 `npm run typecheck` 与 `npm test`（当时 180 项通过，1 项真实账号集成测试按设计跳过，提交范围 `38e23f7`..`b38a167`，另有 `1494c92`、`3f16ff4` 为复查修复），并已用 Node SEA 打包 `dist/admin-assistant.exe`（当时 17 工具，另一台电脑上的 exe 待替换）；1.5 阶段与 M1.6 的实现见下文与 [docs/05-1.5阶段方案.md](05-1.5阶段方案.md)，全量检查、双产物打包（`dist/admin-assistant.exe` + `dist/memory-mcp.exe`）与 `npm run test:artifact`（要求行政助手 14 工具 + 记忆 server 5 工具）由验证环节执行。M2（凭据与登录）与 M3（打磨）**未开始**。
 
-- **1.5 阶段已实现（代码，待验证）**：记忆拆为独立、中立的 MCP server `memory`（5 工具；行政助手 `admin-assistant` 13 工具）；`memory_write` 直接落盘（add / update / delete，一次 1–20 条整批预检，超限或任一条不合格整批拒绝、不静默丢弃），外部来源强制 `source_path` 并带 `trust: untrusted`，delete 与 `memory_compact` 软删除到 `.trash/` 可回滚；常驻索引上限 **300 行 / 25KB**（无条目数上限）；记忆默认中立路径 `~/.memory-mcp/`，旧路径只给一次性提示、不自动迁移；`memory_handoff` 只把候选条目脱敏后落盘到 `~/.admin-assistant/handoff/`，行政助手不读写记忆文件；`wechat_chat_import` 仅人工投递聊天记录（原样落盘 `wechat/raw/chat/<YYYY-MM>/` + 月 `manifest.csv`，硬拒绝数据库文件、`db_storage`、`wechat.sourceDirs` 内路径、非 `.txt/.md/.log` 与超 5 MB，不返回正文）；双产物 `dist/admin-assistant.exe` + `dist/memory-mcp.exe`。
+- **1.5 阶段已实现（代码，待验证）**：记忆拆为独立、中立的 MCP server `memory`（5 工具；行政助手 `admin-assistant` 14 工具，含 `mail_auth`）；`memory_write` 直接落盘（add / update / delete，一次 1–20 条整批预检，超限或任一条不合格整批拒绝、不静默丢弃），外部来源强制 `source_path` 并带 `trust: untrusted`，delete 与 `memory_compact` 软删除到 `.trash/` 可回滚；常驻索引上限 **300 行 / 25KB**（无条目数上限）；记忆默认中立路径 `~/.memory-mcp/`，旧路径只给一次性提示、不自动迁移；`memory_handoff` 只把候选条目脱敏后落盘到 `~/.admin-assistant/handoff/`，行政助手不读写记忆文件；`wechat_chat_import` 仅人工投递聊天记录（原样落盘 `wechat/raw/chat/<YYYY-MM>/` + 月 `manifest.csv`，硬拒绝数据库文件、`db_storage`、`wechat.sourceDirs` 内路径、非 `.txt/.md/.log` 与超 5 MB，不返回正文）；双产物 `dist/admin-assistant.exe` + `dist/memory-mcp.exe`。
 - **M0/M1 已实现（代码与自动化测试通过，真机行为待验证）**：邮箱只扫收件箱、首次 / 回退全量的时间窗口与三家原生过滤、下载前判重、分批续传 / 取消 / 进度、附件大小上限、QQ 限速默认值（1–3 秒随机）与批量拉取、按条件批量删除本地归档、配置热加载、入库日期回退链与主题 GB18030 兜底；微信近 105 天 + 文档 / 图片类型白名单与 `wechat.backupPolicy`；记忆过期条目默认不返回与 `project` 命名空间保留；授权命令遇"需要管理员批准"给出学校 / 公司账号提示。
-- **已实现、待真机验证**：Gmail 应用专用密码 + IMAP 登录与同步、Outlook 登录与令牌续期、学校 / 公司账号借用白名单邮件客户端应用身份登录（`etud.univ-evry.fr`）、本地代理链路、QQ 新限速下的真实同步表现、微信真实目录（约 37.6 GB）过滤结果、三家宿主接入（WorkBuddy 桌面端未验证）。
+- **M1.6 已实现（代码与自动化测试通过，真机行为待验证）**：`provider: "m365"`（IMAP + XOAUTH2，默认 `outlook.office365.com:993`，`address` 必填，可选 `imap` 覆盖，不要求 `secretRef`）；`mail_auth` 设备码（默认 `method: "device"`）与回环备用（`method: "loopback"`，手动授权码 + PKCE，默认回调 `http://127.0.0.1:<端口>`，`oauth.redirectHost` / `oauth.redirectPort` 可配）；CLI / exe `--auth <账号 id> [--loopback]`；12 个轮询状态；令牌只落 `~/.admin-assistant/tokens/<accountId>.json`（0600 + 原子写）；`AA_UNATTENDED` 下拒绝 `mail_auth`。
+- **已实现、待真机验证**：Gmail 应用专用密码 + IMAP 登录与同步、Outlook 登录与令牌续期、Microsoft 365 学校 / 公司账号授权（`etud.univ-evry.fr` 等，设备码与回环、租户条件访问策略与回调地址）、本地代理链路、QQ 新限速下的真实同步表现、微信真实目录（约 37.6 GB）过滤结果、三家宿主接入（WorkBuddy 桌面端未验证）。
 
 ### 源码布局
 
@@ -159,21 +160,21 @@ packages/
   shared/                共享层（脱敏、无人值守拒绝名单、中立只读规则常量）
   memory-mcp/            独立、中立的记忆 MCP server（5 工具，不依赖行政助手任何模块）
 src/
-  index.ts  server.ts    装配 ToolCtx 与全部工具 → 行政助手 stdio MCP server（13 工具）
+  index.ts  server.ts    装配 ToolCtx 与全部工具 → 行政助手 stdio MCP server（14 工具，含 --auth）
   core/                  config（凭据只允许引用）/ paths / audit / guard（脱敏 + 无人值守本地拒绝）
   tools/                  status / mail / wechat / handoff 四个 registrar（含 memory_handoff）
   mail/  wechat/         归档引擎（微信含聊天记录原样层投递）
-  cli/auth.ts            交互式授权入口（OAuth / IMAP 授权码指引）
+  cli/auth.ts            交互式授权入口（OAuth / 设备码 / 回环 / IMAP 授权码指引）
 tests/                   core / mail / wechat / memory / smoke
 scripts/build.mjs        esbuild 单文件 + Node SEA 打包（两个 target）
 docs/host-config/        三家宿主接入配置示例与字段依据（两个 server）
 ```
 
-### 已实现工具（两个 server，共 18 个）
+### 已实现工具（两个 server，共 19 个）
 
 | server | 工具 |
 |---|---|
-| 行政助手 `admin-assistant`（13 个） | `status`；`mail_sync` / `mail_list` / `mail_search` / `mail_delete` / `mail_export`；`wechat_archive` / `wechat_list` / `wechat_delete` / `wechat_export` / `wechat_note` / `wechat_chat_import`；`memory_handoff` |
+| 行政助手 `admin-assistant`（14 个） | `status`；`mail_sync` / `mail_list` / `mail_search` / `mail_delete` / `mail_export` / `mail_auth`；`wechat_archive` / `wechat_list` / `wechat_delete` / `wechat_export` / `wechat_note` / `wechat_chat_import`；`memory_handoff` |
 | 记忆 `memory`（5 个，独立、中立） | `memory_index` / `memory_read` / `memory_search` / `memory_write` / `memory_compact` |
 
 工具只返回**文件路径 + 短摘要**；外部内容（邮件正文、微信文件与聊天片段）一律标记为不可信；删除只动本地归档；行政助手不读写记忆文件，桥接只落 handoff JSON。
@@ -185,9 +186,9 @@ docs/host-config/        三家宿主接入配置示例与字段依据（两个 
 | `npm run typecheck` | `tsc --noEmit` |
 | `npm test` | vitest 全量 |
 | `npm run build` | 打包双产物：`dist/admin-assistant.exe` 与 `dist/memory-mcp.exe`（Node SEA，自包含）；SEA 不可用时退化为 `dist/index.cjs` + `dist/admin-assistant.cmd`、`dist/index-memory.cjs` + `dist/memory-mcp.cmd` |
-| `npm run test:artifact` | 真实 spawn 两个产物的 stdio 冒烟（行政助手 13 工具 + 记忆 5 工具） |
+| `npm run test:artifact` | 真实 spawn 两个产物的 stdio 冒烟（行政助手 14 工具 + 记忆 5 工具） |
 | `npm run start:memory` | 以 Node 直接运行记忆 server（`dist/index-memory.cjs`，开发用） |
-| `npm run auth -- <accountId> [--client-id <GUID>]` | 交互式授权（OAuth 走回环地址；Outlook 缺客户端 ID 时打印注册步骤并提示粘贴 GUID，非交互可用 `--client-id`；IMAP 按 `imap.host` 输出 QQ / Gmail / 通用授权指引），不回显任何凭据 |
+| `npm run auth -- <accountId> [--client-id <GUID>] [--device \| --loopback]` | 交互式授权（`outlook` 走回环地址，缺客户端 ID 时打印注册步骤并提示粘贴 GUID，非交互可用 `--client-id`；`m365` 默认设备码，`--loopback` 走回环备用；IMAP 按 `imap.host` 输出 QQ / Gmail / 通用授权指引），不回显任何凭据 |
 
 ### 配置
 
@@ -220,7 +221,7 @@ docs/host-config/        三家宿主接入配置示例与字段依据（两个 
   }
   ```
 
-- **Outlook 只能走 OAuth**：个人 Outlook.com / Hotmail / Live 账号与 Microsoft 365 工作 / 学校账号都已强制关闭 IMAP 的密码登录（账号密码和应用密码都登不上），因此必须一次性注册一个微软应用并用 `provider: "outlook"` 授权。授权后令牌有效期 90 天，每次使用会自动换发新令牌；只要 90 天内用过一次就不必重新登录。
+- **Outlook 只能走 OAuth**：个人 Outlook.com / Hotmail / Live 账号与 Microsoft 365 工作 / 学校账号都已强制关闭 IMAP 的密码登录（账号密码和应用密码都登不上）。个人账号或**已有自建应用注册**的用户用 `provider: "outlook"`（走 Microsoft Graph，需注册一个微软应用）；**学校 / 公司账号**改用下文「学校 / 公司账号（微软 365）」的 `provider: "m365"`（IMAP + XOAUTH2，不需要注册应用）。授权后令牌有效期 90 天，每次使用会自动换发新令牌；只要 90 天内用过一次就不必重新登录。
   - 注册步骤（与 CLI 打印的文案共用 `src/mail/outlook-setup.ts` 中的同一个导出常量）：
     1. 浏览器打开 https://entra.microsoft.com ，用要归档的微软账号登录（个人 Outlook / Hotmail / Live 账号，或公司 / 学校账号都可以）。个人账号如果提示没有目录 / 租户，按页面引导创建一个（免费）。
     2. 左侧「应用注册」→「新注册」。名称随意；「支持的帐户类型」选「任何组织目录中的帐户和个人 Microsoft 帐户」；点「注册」。
@@ -251,7 +252,7 @@ docs/host-config/        三家宿主接入配置示例与字段依据（两个 
   - 浏览器登录页本身也必须能访问 `login.microsoftonline.com`：本机直连不通时，除了在配置里加 `"proxy"`，还要确认浏览器的系统代理已开启（否则终端请求能走代理，浏览器仍打不开登录页）。
 
 - **本地代理**：顶层 `"proxy": "http://127.0.0.1:7890"` 可选，账号级同名字段可覆盖；仅支持 `http` / `https` / `socks` / `socks4` / `socks4a` / `socks5` 的无认证本地代理，带用户名或密码的代理地址会被配置校验拒绝（明文凭据不得写入配置）。
-  - 走代理的流量：`provider: "imap"` 账号的 IMAP 连接；Outlook 的 MSAL 登录与令牌请求。
+  - 走代理的流量：`provider: "imap"` 与 `provider: "m365"` 账号的 IMAP 连接；Outlook / m365 的 MSAL 登录与令牌请求。
   - 不走代理：Microsoft Graph 数据请求（本机可直连，本轮不强制走代理）；Gmail OAuth / API 请求与 Graph 一样保持系统原有网络路径。
   - 国内直连 `imap.gmail.com` 不通时，配置本地代理即可；同一代理配置也会让 Outlook 的 MSAL 登录经代理（`login.microsoftonline.com` 直连不通时同样受益）。
 - **企业 / 学校 Google 账号**：若管理员禁用了应用专用密码，可改用原有 OAuth provider（`provider: "gmail"`），该路径需要系统级代理。
@@ -302,18 +303,81 @@ docs/host-config/        三家宿主接入配置示例与字段依据（两个 
 
 ### 学校 / 公司账号（微软 365）
 
-学校邮箱 `etud.univ-evry.fr` 属于微软 365，与所有 Microsoft 365 账号一样只能走 OAuth（IMAP 密码登录已关闭）。默认同意策略下，用户可以自己同意"白名单内的邮件客户端"读邮件；做法是借用已通过学校放宽的邮件客户端身份（Thunderbird）：
+学校 / 公司邮箱（如学校域名 `etud.univ-evry.fr`）属于 Microsoft 365：IMAP 密码登录已关闭（`outlook.office365.com:993` 返回 `AUTH=XOAUTH2 LOGINDISABLED`），只能走 OAuth。旧做法（把 Thunderbird 应用 ID 填进 `oauth.clientId` 并继续用 `provider: "outlook"`）**是错的**：`outlook` provider 走 Microsoft Graph（`Mail.Read` / `User.Read`），而 Thunderbird 应用身份只声明 IMAP / POP / SMTP 委派权限，拿它去要 Graph 权限会被拒。学校 / 公司账号改用专门的 `provider: "m365"`（IMAP + XOAUTH2），不需要注册应用、不需要 `secretRef`，默认借用 Thunderbird 公共客户端身份。`outlook` provider 仍走 Graph，适合已有自建应用注册的用户（需要 `Mail.Read` + `User.Read` + `offline_access`）。
 
-1. 在账号配置里使用 `provider: "outlook"`，把 Thunderbird 的应用 ID `9e5f94bc-e8a4-4e73-b8be-63364c29d753` 填入该账号的 `oauth.clientId`（配置结构见上方 Outlook 示例，把 `clientId` 换成这个值即可，无需改代码）。
-2. 运行 `npm run auth -- <账号 id>`，在浏览器中用学校账号登录并同意。
-3. 授权成功后照常运行 `mail_sync`。
+**最小配置**（`address` 必填，作为 IMAP 登录名；完整 `config.json`）：
+
+```json
+{
+  "inboxProjectRoot": "D:/Projects/Inbox",
+  "accounts": [
+    {
+      "id": "school-mail",
+      "provider": "m365",
+      "address": "<你的邮箱>@etud.univ-evry.fr"
+    }
+  ],
+  "wechat": { "sourceDirs": [], "layout": "3x" }
+}
+```
+
+默认值：IMAP `outlook.office365.com:993`（TLS）；`oauth.clientId` 默认 Thunderbird 公共客户端 `9e5f94bc-e8a4-4e73-b8be-63364c29d753`；`oauth.authority` 默认 `https://login.microsoftonline.com/common`；`oauth.scopes` 默认仅 `https://outlook.office.com/IMAP.AccessAsUser.All` + `offline_access`（最小权限，不含 Graph 权限，收信不需要 `SMTP.Send`）；`oauth.redirectHost` 默认 `127.0.0.1`；`oauth.redirectPort` 默认 `0`（随机端口）。可用 `oauth` / `imap` 覆盖（片段）：
+
+```jsonc
+{
+  "id": "school-mail",
+  "provider": "m365",
+  "address": "<你的邮箱>@etud.univ-evry.fr",
+  // 可选覆盖；以下为默认值
+  "oauth": {
+    "clientId": "9e5f94bc-e8a4-4e73-b8be-63364c29d753",
+    "authority": "https://login.microsoftonline.com/common",
+    "scopes": ["https://outlook.office.com/IMAP.AccessAsUser.All", "offline_access"],
+    "redirectHost": "127.0.0.1",
+    "redirectPort": 0
+  },
+  "imap": { "host": "outlook.office365.com", "port": 993, "secure": true, "user": "<你的邮箱>@etud.univ-evry.fr" }
+}
+```
+
+**授权（必须有人值守）**：主路径设备码（默认 `method: "device"`），备用回环（`method: "loopback"`，手动授权码 + PKCE，已实现）：
+
+- 在宿主里调用 `mail_auth`（`action: "start"`，`account: "<账号 id>"`）：设备码返回 `{ account, user_code, verification_uri, expires_on, message, method, next_step }`，在浏览器打开 `verification_uri` 并输入 `user_code` 登录；回环返回 `{ account, auth_url, method: "loopback", next_step }`（**不自动打开浏览器**），在本机浏览器打开 `auth_url`。回环用 MSAL `getAuthCodeUrl` 生成授权链接，自建 HTTP 服务监听 `oauth.redirectHost`（默认 `127.0.0.1`）与 `oauth.redirectPort`（默认 `0` 随机端口），回调地址为 `http://<host>:<port>`（**默认 `http://127.0.0.1:<端口>`，无尾部斜杠**）；回调校验随机 `state`（常量时间比较，不一致直接拒绝且不换令牌）、只接受一次回调，再用 `acquireTokenByCode` 换取令牌。之后调用 `mail_auth` `action: "poll"`（最多等待 `waitSeconds` 秒，默认 45，范围 0.1–120），`status` 为 `pending` 时继续 poll，`authorized` 即完成。
+  - 不用 MSAL 内建回环的原因：`@azure/msal-node` 7.x 内建回环只会生成 `http://localhost:<port>`、不允许指定 `redirectUri`（自定义 loopbackClient 已在 v6 删除）；Thunderbird 当前注册的回调是 `http://127.0.0.1:<随机端口>`，而微软规则是回环只有端口可变、scheme 与主机名必须精确匹配，旧实现会报 `AADSTS50011`。自建应用注册为 `http://localhost` 的用户把 `oauth.redirectHost` 设为 `"localhost"`。
+- 终端：`npm run auth -- <账号 id>`（需 Node 与源码）或构建产物 `admin-assistant.exe --auth <账号 id>`（不需要源码与 Node）默认跑设备码；加 `--loopback`（`npm run auth -- <账号 id> --loopback`、`admin-assistant.exe --auth <账号 id> --loopback`）跑回环并打开系统浏览器。终端只打印 `verification_uri` / `user_code` 或 `auth_url` 与 token 路径，不打印令牌。
+- `mail_auth` 仅支持 `provider: "m365"` 账号；`AA_UNATTENDED` 下由工具侧本地拒绝并写审计。
+- 设备码被租户条件访问策略 / 应用审批策略阻断时（`public_client_blocked` / `blocked_by_policy`），`next_step` 提示改用回环（`method: "loopback"` 或 `--loopback`）或联系管理员。
+
+**轮询状态（共 12 个）与怎么办**：
+
+| `status` | 含义 | 怎么办 |
+|---|---|---|
+| `pending` | 尚未在浏览器完成登录 | 打开 `verification_uri` / `auth_url` 完成登录后，再调用 `action: "poll"` |
+| `authorized` | 授权完成，令牌已保存 | 运行 `mail_sync` |
+| `expired` | 设备码已过期 | 重新调用 `action: "start"` 获取新的 `user_code` |
+| `declined` | 用户取消或管理员拒绝 | 如需授权请重新 `action: "start"` |
+| `consent_required` | 需要用户同意权限（`AADSTS65001`） | 重新发起并同意权限；无法同意请联系管理员批准 |
+| `admin_consent_required` | 需要学校 / 公司 IT 管理员批准（`AADSTS90094`） | 联系 IT 管理员在 Entra ID 批准应用与权限后重新授权 |
+| `blocked_by_policy` | 条件访问或应用审批策略阻断（`AADSTS53003` / `AADSTS53002`） | 设备码改用回环；回环仍被拦请管理员放行 |
+| `mfa_required` | 需要在浏览器完成多因素认证（`AADSTS50076`） | 在浏览器完成 MFA 后重新授权 |
+| `redirect_mismatch` | 应用注册的回调地址不匹配（`AADSTS50011`），回环不可用 | 改用设备码（默认，不加 `--loopback`），或把 `oauth.redirectHost` 设成自己应用注册的回调主机（如 `localhost`）并配置 `oauth.redirectPort` |
+| `public_client_blocked` | 租户禁用了设备码流程（`AADSTS7000218`） | 设备码改用回环；回环检查公共客户端流或自建应用配置 `oauth.clientId` |
+| `network_error` | 连接 Microsoft 登录服务失败 | 检查网络并配置 `proxy` 后重新发起 |
+| `failed` | 其它错误（`message` 为脱敏原因） | 重新 `action: "start"`；仍失败检查网络与代理 |
+
+`action: "start"` 也可能直接失败并返回上述阻断类错误（`public_client_blocked` / `blocked_by_policy` / `network_error` 等，提示同上）。重启宿主会丢失进行中的授权，`poll` 提示没有进行中的授权时请重新 `start`。
+
+**令牌位置**：只落 `~/.admin-assistant/tokens/<accountId>.json`（0600 + 原子写），绝不进入工具输出、模型上下文、日志或错误信息；IMAP 认证失败时强制刷新一次令牌再重试；`refresh_failed` 与网络 / 代理错误分开报告；`status()` 报 token 健康且不回显文件内容。
+
+**代理**：`proxy`（顶层或账号级，如 `http://127.0.0.1:7890`）覆盖 `outlook.office365.com:993` 的 IMAP 连接与 Microsoft 登录 / 令牌请求；带用户名密码的代理地址被拒绝。
 
 前提与风险（如实说明）：
 
-- 依赖微软对白名单内邮件客户端的默认同意策略，**学校可能已改动该策略**；被拦时会看到"需要管理员批准"，授权命令会提示这一节的办法。
-- **这不是正规做法**：同意页上显示的应用名是 Thunderbird，不是本工具；对方更换应用身份后即失效。回调地址能否对上也需要真机实测。
-- 被拦时的备选：① 在网页版 Outlook 设置转发到校外邮箱（微软对新租户默认禁止该规则，仅作备选，可发测试信确认）；② 自己注册应用（默认策略下学生仍需管理员批准，且学校常关闭注册入口）；③ 联系学校 IT 管理员同意。
-- 若读邮件权限仍被拦，后续再做"IMAP + OAuth"的 Outlook 接入作为后备。
+- 依赖微软对白名单内邮件客户端的默认同意策略，**学校可能已改动该策略**；被拦时可能看到“需要管理员批准”（`admin_consent_required` / `AADSTS90094`）或 `consent_required`（`AADSTS65001`），按上表处理，必要时联系学校 IT 管理员。
+- **借用 Thunderbird 公共客户端身份不是正规做法**：同意页上显示的应用名是 Thunderbird，不是本工具；对方更换应用身份后即失效，长期应自建应用注册（个人 / 学生免费租户注册受限）。已有自建应用注册的用户可继续用 `provider: "outlook"`（Graph）。
+- **设备码可能被学校条件访问策略阻断**（`public_client_blocked` / `blocked_by_policy`），此时改走已实现的回环备用；回环能否通过取决于该应用注册的回调地址形态（Thunderbird 注册的是 `http://127.0.0.1:<随机端口>`），回调不匹配会报 `redirect_mismatch`（`AADSTS50011`），**未真机验证**。
+- EWS 自 2026-10 起被 Microsoft 全局禁用（2027-04 完全禁用），不能作为备选；IMAP + OAuth2 目前无退役时间表。
+- 被拦时的备选：① 改用回环备用；② 在网页版 Outlook 设置转发到校外邮箱（微软对新租户默认禁止该规则，仅作备选，可发测试信确认）；③ 自己注册应用（默认策略下学生仍需管理员批准，且学校常关闭注册入口）；④ 联系学校 IT 管理员同意。
 
 ### 微信备份策略
 
@@ -368,7 +432,7 @@ docs/host-config/        三家宿主接入配置示例与字段依据（两个 
 - QQ 收件箱 1103 封、设 105 天窗口：只下载窗口内的邮件（约 70–75 封）；单次调用 30 秒内返回；多次调用可续传完成；中途中断后重跑不重复下载已归档邮件；默认限速下不再出现"9 分钟只落 2 封"。
 - 修改 `config.json`（如新增账号）后不重启 MCP 服务，`mail_sync` 即可生效。
 - 微信源数据约 37.6 GB（归档盘仅剩约 33 GB）：只复制 105 天内的文档与图片，不再有写满风险。
-- Gmail 应用专用密码登录一次；Outlook 个人账号与学校账号（`etud.univ-evry.fr`）各登录一次并完成同步。
+- Gmail 应用专用密码登录一次；Outlook 个人账号与 Microsoft 365 学校账号（`etud.univ-evry.fr`，`provider: "m365"`，设备码与回环两种方式）各登录一次并完成同步；租户条件访问策略与 Thunderbird 回调地址待实机确认。
 - 游标失效后回退全量仍受保护窗口约束，不重新下载全部历史。
 
 1.5 阶段待真机验证：三家宿主同时挂载 `admin-assistant` 与 `memory` 两个 server；PC 微信多选复制的聊天文本格式（待实测后评估解析与检索）；旧记忆数据在新 server 下读 / 搜结果不变（不自动迁移）。
@@ -388,10 +452,10 @@ docs/host-config/        三家宿主接入配置示例与字段依据（两个 
 
 ### 已知问题与未验证项
 
-- **三邮箱真机接入未验证**（本机无账号）：Gmail / Outlook / QQ 的授权、token 自动续期、限流与各服务商错误码均未实测；同步、时间窗口、先判重后下载、分批续传、游标回退、编码、检索等逻辑用假 provider 与 MIME 夹具覆盖。Gmail「应用专用密码 + IMAP」与经本地代理的 MSAL 登录 / 令牌续期同样只验证了配置、连接选项与单元测试，未用真实账号与代理端到端跑通。Outlook 的 client ID 引导、注册步骤打印、常见报错中文提示（含"需要管理员批准"）与学校 / 公司账号借用 Thunderbird 应用身份的做法只做了单元测试与文档说明，未用真实账号端到端登录。
+- **三邮箱真机接入未验证**（本机无账号）：Gmail / Outlook / QQ 的授权、token 自动续期、限流与各服务商错误码均未实测；同步、时间窗口、先判重后下载、分批续传、游标回退、编码、检索等逻辑用假 provider 与 MIME 夹具覆盖。Gmail「应用专用密码 + IMAP」与经本地代理的 MSAL 登录 / 令牌续期同样只验证了配置、连接选项与单元测试，未用真实账号与代理端到端跑通。Outlook 的 client ID 引导、注册步骤打印、常见报错中文提示（含"需要管理员批准"）与学校 / 公司账号的 `m365`（设备码 + 回环授权、12 个轮询状态、IMAP XOAUTH2）只做了单元测试与文档说明，未用真实账号端到端登录；租户条件访问策略与 Thunderbird 应用注册回调地址待实测。
 - **微信真实目录未实测**（本机无微信数据目录）：用仿真目录验证了只读复制、排除、近 105 天 + 类型白名单过滤、去重与待重试；未完成标记目前只排除 `.tmp`，若实测出现 `*.part` 等形态需补充。37.6 GB 实测目录上的过滤结果与耗时待真机验证。
 - **WorkBuddy 桌面端接入未验证**；其 stdio 配置只写官方 schema 确认的键；两个 server（`admin-assistant` + `memory`）的同时挂载也待手工验证。
-- **zcode 与 CodeBuddy IDE 已实测连通**（M0/M1 单 server 时期）：CodeBuddy 侧（2026-12-25，当时 16 个工具）日志 `fetched 16 tools`、代理工具数 52→68（后增至 17 个工具）；1.5 阶段拆为 `admin-assistant`（13 工具）+ `memory`（5 工具）后两个 server 的同时挂载与工具清单**待重新手工验证**。但 `command` 必须多转义一层反斜杠（IDE worker 会把 `command` 当 shell 字符串解析，单反斜杠被吃掉）；`scope=user blocked by strict MCP config` 日志是设计如此，不是被禁用。旧会话可能缓存不刷新，新开会话确认。
+- **zcode 与 CodeBuddy IDE 已实测连通**（M0/M1 单 server 时期）：CodeBuddy 侧（2026-12-25，当时 16 个工具）日志 `fetched 16 tools`、代理工具数 52→68（后增至 17 个工具）；1.5 阶段拆为 `admin-assistant`（现 14 工具，含 `mail_auth`）+ `memory`（5 工具）后两个 server 的同时挂载与工具清单**待重新手工验证**。但 `command` 必须多转义一层反斜杠（IDE worker 会把 `command` 当 shell 字符串解析，单反斜杠被吃掉）；`scope=user blocked by strict MCP config` 日志是设计如此，不是被禁用。旧会话可能缓存不刷新，新开会话确认。
 - **CodeBuddy 报"不是内部或外部命令"有两种成因**（鉴别表见 [host-config/README.md](host-config/README.md) 与 [04-经验与避坑清单.md](04-经验与避坑清单.md) B30）：引号里的路径不带反斜杠，是 `command` 转义层级不对；引号里的路径反斜杠完整，则是**文件不在该位置**。2026-12-27 另一台电脑的 `memory` server 即属后者（`'D:\tools\admin-assistant\memory-mcp.exe' 不是内部或外部命令`：1.5 阶段新增的 `memory-mcp.exe` 没有复制到安装目录），复制两个产物后是否连通待该机确认。
 - **实测结论（已同步回填 `docs/02`、`docs/03`、`docs/04`）**：
   - FTS5 必须用默认 `detail=full`——`detail=none` 会让 ≥4 字中文查询直接报 `phrase queries are not supported`；
@@ -410,7 +474,7 @@ docs/host-config/        三家宿主接入配置示例与字段依据（两个 
 ## 关键结论速览
 
 - **宿主三家必做**：zcode、CodeBuddy IDE（腾讯，官网已改名 WorkBuddy Code）、WorkBuddy 桌面端（腾讯 AI 办公工作台，**不是** CodeBuddy）。Kimi Code 暂缓，**不适配 Claude Code**，命令行（pi）留后续。
-- **两个 stdio MCP server 承载全部逻辑**：行政助手 `admin-assistant`（13 工具）与独立、中立的记忆 server `memory`（5 工具），三家各加两条配置接入——适配层只有配置、没有代码（WorkBuddy 官方 schema 未见 server 数量限制）。
+- **两个 stdio MCP server 承载全部逻辑**：行政助手 `admin-assistant`（14 工具）与独立、中立的记忆 server `memory`（5 工具），三家各加两条配置接入——适配层只有配置、没有代码（WorkBuddy 官方 schema 未见 server 数量限制）。
 - **密码安全不依赖宿主 hook**：本地凭据工具自带审批窗口、域白名单与注入；模型只调用 `login_request(域名, 条目名)` 取得审批号，人工批准后调用 `login_confirm(审批号)`。
 - **审批异步两阶段**：`login_request` 立即返回审批号 → 人工批准 → `login_confirm` 完成注入（因为工具调用超时不可靠）。
 - **注入统一走外部 Playwright + 专用持久 profile**，不用宿主内置浏览器（CodeBuddy 只给 `Runtime.evaluate`，而直接 JS 赋值会绕过 React 受控字段）。
@@ -432,7 +496,7 @@ docs/host-config/        三家宿主接入配置示例与字段依据（两个 
 ## 如何交接给开发智能体
 
 1. 让它先读 `docs/03-开发任务书.md`（范围、硬约束、验收标准、禁止事项）
-2. 再读 `docs/04-经验与避坑清单.md`（**B 部分技术踩坑是实现时必看**，包含中文分词、React 受控字段、工具超时、微信复制等 30 条）
+2. 再读 `docs/04-经验与避坑清单.md`（**B 部分技术踩坑是实现时必看**，包含中文分词、React 受控字段、工具超时、微信复制等 32 条）
 3. 再读 `docs/01-需求基线.md` 的决策台账与验收要点
 4. 然后读 `docs/02-架构方案.md` 全文
 5. 遇到"待实测项"：**先实测并记录结论**再继续，不要凭猜测实现

@@ -4,14 +4,14 @@
   <img alt="MCP stdio" src="https://img.shields.io/badge/MCP-stdio-2f6feb">
   <img alt="storage local-first" src="https://img.shields.io/badge/storage-local--first-0ea5e9">
   <img alt="version 0.1.0" src="https://img.shields.io/badge/version-0.1.0-3fb950">
-  <img alt="admin-assistant 13 tools" src="https://img.shields.io/badge/admin--assistant-13%20tools-8957e5">
+  <img alt="admin-assistant 14 tools" src="https://img.shields.io/badge/admin--assistant-14%20tools-8957e5">
   <img alt="memory 5 tools" src="https://img.shields.io/badge/memory-5%20tools-8957e5">
   <a href="../LICENSE"><img alt="License: MITNC-1.0" src="https://img.shields.io/badge/License-MITNC--1.0-red.svg"></a>
 </p>
 
 <p align="center"><a href="../README.md">English</a> | <a href="README.zh-CN.md">简体中文</a> | Français</p>
 
-Auxia (行政助手, « assistant administratif ») est un assistant administratif personnel qui s'exécute dans les applications de bureau d'agents IA que vous utilisez déjà, livré sous la forme de deux serveurs MCP stdio. Il archive sur le disque local la boîte de réception de vos comptes de messagerie Gmail, Outlook et QQ (ou de tout compte IMAP) ainsi que les fichiers que vous recevez dans PC WeChat, et il tient une mémoire dans laquelle les personnes comme les agents peuvent naviguer rapidement. Les identifiants, la connexion et Browser Use sont prévus mais pas encore commencés. Tout s'exécute localement, et adapter un hôte ne demande que de la configuration — jamais de code.
+Auxia (行政助手, « assistant administratif ») est un assistant administratif personnel qui s'exécute dans les applications de bureau d'agents IA que vous utilisez déjà, livré sous la forme de deux serveurs MCP stdio. Il archive sur le disque local la boîte de réception de vos comptes de messagerie Gmail, Outlook, QQ et Microsoft 365 (école / entreprise) (ou de tout compte IMAP) ainsi que les fichiers que vous recevez dans PC WeChat, et il tient une mémoire dans laquelle les personnes comme les agents peuvent naviguer rapidement. Les identifiants, la connexion et Browser Use sont prévus mais pas encore commencés. Tout s'exécute localement, et adapter un hôte ne demande que de la configuration — jamais de code.
 
 Notes complètes d'implémentation et d'utilisation (en chinois) : [README.zh-CN.md](README.zh-CN.md) · [Configuration des hôtes](host-config/README.md)
 
@@ -21,7 +21,7 @@ Notes complètes d'implémentation et d'utilisation (en chinois) : [README.zh-CN
 
 | Serveur | Rôle | Outils |
 |---|---|---|
-| `admin-assistant` (13) | Archivage des mails et de WeChat, rapport d'état, et remise des candidats mémoire expurgés au serveur mémoire | `status`; `mail_sync` / `mail_list` / `mail_search` / `mail_delete` / `mail_export`; `wechat_archive` / `wechat_list` / `wechat_delete` / `wechat_export` / `wechat_note` / `wechat_chat_import`; `memory_handoff` |
+| `admin-assistant` (14) | Archivage des mails et de WeChat, autorisation Microsoft 365, rapport d'état, et remise des candidats mémoire expurgés au serveur mémoire | `status`; `mail_sync` / `mail_list` / `mail_search` / `mail_delete` / `mail_export` / `mail_auth`; `wechat_archive` / `wechat_list` / `wechat_delete` / `wechat_export` / `wechat_note` / `wechat_chat_import`; `memory_handoff` |
 | `memory` (5 ; autonome, neutre, installable seul) | Indexation, lecture, recherche, écriture directe et rangement d'une mémoire basée sur des fichiers | `memory_index` / `memory_read` / `memory_search` / `memory_write` / `memory_compact` |
 
 Les outils renvoient **des chemins de fichiers plus un bref résumé** — jamais le corps des mails, le contenu des pièces jointes ni les extraits de conversation. Les deux serveurs restent séparés : l'assistant ne lit ni n'écrit jamais les fichiers mémoire et ne dépose que des candidats dans un répertoire de handoff, tandis que le serveur mémoire ne sait rien des mails, de WeChat ni de la racine des archives.
@@ -42,7 +42,7 @@ Kimi Code est reporté ; Claude Code n'est pas pris en charge.
 
 | Source | Outil d'entrée | Destination |
 |---|---|---|
-| Boîtes de réception Gmail / Outlook / QQ | `mail_sync` | `<projet boîte de réception>/<compte>/YYYY-MM/*.md` + pièces jointes + `index.db` (recherche plein texte) |
+| Boîtes de réception Gmail / Outlook / QQ / Microsoft 365 | `mail_sync` | `<projet boîte de réception>/<compte>/YYYY-MM/*.md` + pièces jointes + `index.db` (recherche plein texte) |
 | Fichiers déjà téléchargés par PC WeChat (copie en lecture seule) | `wechat_archive` | `wechat/raw/{3x\|4x}/YYYY-MM/` + `manifest.csv` mensuel |
 | Extraits de conversation que vous collez vous-même | `wechat_chat_import` | `wechat/raw/chat/<YYYY-MM>/` |
 | Entrées mémoire candidates (expurgées à l'écriture) | `memory_handoff` → `memory_write` | `~/.memory-mcp/memory/` (index résident + détails + pointeurs vers les sources) |
@@ -70,12 +70,12 @@ Auxia/
 ├── LICENSE                     # MIT + NO CLAUDE License (MITNC-1.0)
 ├── package.json  tsconfig.json  vitest.config.ts
 ├── scripts/build.mjs           # Bundle esbuild en un fichier + empaquetage Node SEA (deux artefacts)
-├── src/                        # Sources de l'assistant (13 outils)
-│   ├── index.ts  server.ts     # Assemble ToolCtx et tous les outils dans le serveur MCP stdio
+├── src/                        # Sources de l'assistant (14 outils)
+│   ├── index.ts  server.ts     # Assemble ToolCtx et tous les outils dans le serveur MCP stdio (y compris --auth)
 │   ├── core/                   # config (identifiants par référence uniquement) / paths / audit / guard
-│   ├── tools/                  # registrars status / mail / wechat / handoff
+│   ├── tools/                  # registrars status / mail (dont mail_auth) / wechat / handoff
 │   ├── mail/  wechat/          # Moteurs d'archivage (WeChat inclut la saisie verbatim des conversations)
-│   └── cli/auth.ts             # Autorisation interactive (OAuth / guide du mot de passe d'application IMAP)
+│   └── cli/auth.ts             # Autorisation interactive (OAuth / code d'appareil / boucle locale / guide du mot de passe d'application IMAP)
 ├── packages/
 │   ├── shared/                 # Couche partagée (expurgation, liste de refus du mode sans supervision, règles de lecture seule neutres)
 │   └── memory-mcp/             # Serveur MCP mémoire autonome et neutre (5 outils)
@@ -114,14 +114,14 @@ Auxia/
    }
    ```
 
-5. **Autoriser les comptes de messagerie.** Gmail et QQ utilisent un mot de passe d'application ou un code d'autorisation, stocké dans le fichier vers lequel pointe votre `secretRef`. Outlook fonctionne uniquement avec OAuth : lancer `npm run auth -- <accountId>` une fois et se connecter via le navigateur.
+5. **Autoriser les comptes de messagerie.** Gmail et QQ utilisent un mot de passe d'application ou un code d'autorisation, stocké dans le fichier vers lequel pointe votre `secretRef`. Outlook fonctionne uniquement avec OAuth : lancer `npm run auth -- <accountId>` une fois et se connecter via le navigateur. Les boîtes Microsoft 365 d'école / d'entreprise utilisent `provider: "m365"` (IMAP + XOAUTH2, autorisation par code d'appareil via `mail_auth` ou `--auth <accountId>`, repli en boucle locale avec `method: "loopback"` / `--loopback`) — voir la section « Microsoft 365 school / company mail (m365) » de [README.md](../README.md) et « 学校 / 公司账号（微软 365） » de [README.zh-CN.md](README.zh-CN.md).
 6. **Monter votre hôte.** Fusionner l'exemple correspondant de `host-config/` dans la configuration de l'hôte — une entrée par serveur.
 7. **Le serveur mémoire ne demande aucune configuration.** Il lit `~/.memory-mcp/config.json` par défaut (`MEMORY_MCP_CONFIG` remplace ce chemin) et retombe sur des valeurs par défaut si le fichier est absent.
 
 ## État
 
-- **Implémenté** (code terminé, tests automatisés réussis) : le squelette M0 et l'accès des hôtes ; le trio d'archivage M1 (mails + fichiers WeChat + mémoire) ; la phase 1.5 (serveur mémoire autonome, écriture directe en mémoire, extraits de conversation WeChat remis manuellement).
-- **En attente de vérification sur machine réelle :** l'autorisation et la synchronisation sur de vrais comptes Gmail / Outlook / QQ, les résultats de filtrage sur un vrai répertoire WeChat, l'accès à WorkBuddy (bureau), et le montage des deux serveurs à la fois par les trois hôtes.
+- **Implémenté** (code terminé, tests automatisés réussis) : le squelette M0 et l'accès des hôtes ; le trio d'archivage M1 (mails + fichiers WeChat + mémoire) ; la phase 1.5 (serveur mémoire autonome, écriture directe en mémoire, extraits de conversation WeChat remis manuellement) ; la phase M1.6 (messagerie Microsoft 365 école / entreprise via `provider: "m365"` + autorisation `mail_auth` par code d'appareil et boucle locale ; 14 outils de l'assistant).
+- **En attente de vérification sur machine réelle :** l'autorisation et la synchronisation sur de vrais comptes Gmail / Outlook / QQ / Microsoft 365 (politique de locataire et adresse de rappel Thunderbird incluses), les résultats de filtrage sur un vrai répertoire WeChat, l'accès à WorkBuddy (bureau), et le montage des deux serveurs à la fois par les trois hôtes.
 - **Non commencé :** M2 (identifiants, connexion et Browser Use) et M3 (finitions : interrogation planifiée des messageries, rappels de mémoire, etc.).
 
 Le journal de progression détaillé, la liste de contrôle d'acceptation sur machine réelle et les problèmes connus se trouvent dans les notes en chinois (seconde moitié de [README.zh-CN.md](README.zh-CN.md)).
@@ -132,10 +132,10 @@ Le journal de progression détaillé, la liste de contrôle d'acceptation sur ma
 |---|---|---|
 | [README.zh-CN.md](README.zh-CN.md) (seconde moitié) | État actuel, configuration, synchronisation des mails, sauvegarde WeChat, serveur mémoire, liste de contrôle d'acceptation, problèmes connus | Lors de la configuration, du dépannage ou de l'acceptation |
 | [host-config/README.md](host-config/README.md) | Exemples de configuration des hôtes, preuves par champ et résultats mesurés | Lors du montage d'un hôte ou du débogage d'une connexion MCP |
-| [01-需求基线.md](01-需求基线.md) | Registre des décisions D1–D31, points d'acceptation des cinq exigences, contrats de capacité C1–C8, non-objectifs explicites | **Avant le développement** ; la source de vérité unique |
-| [02-架构方案.md](02-架构方案.md) | Arborescence (deux serveurs / deux artefacts), liste des outils (13 + 5), configuration d'accès des hôtes, choix technologiques, jalons, questions ouvertes | **Avant le développement** |
+| [01-需求基线.md](01-需求基线.md) | Registre des décisions D1–D36, points d'acceptation des cinq exigences, contrats de capacité C1–C8, non-objectifs explicites | **Avant le développement** ; la source de vérité unique |
+| [02-架构方案.md](02-架构方案.md) | Arborescence (deux serveurs / deux artefacts), liste des outils (14 + 5), configuration d'accès des hôtes, choix technologiques, jalons, questions ouvertes | **Avant le développement** |
 | [03-开发任务书.md](03-开发任务书.md) | Périmètre, contraintes strictes, critères d'acceptation, interdictions, format de compte rendu | En premier lors de la reprise du développement |
-| [04-经验与避坑清单.md](04-经验与避坑清单.md) | Pièges de la recherche, pièges techniques B1–B30, enseignements de processus | **À parcourir avant d'écrire du code** |
+| [04-经验与避坑清单.md](04-经验与避坑清单.md) | Pièges de la recherche, pièges techniques B1–B32, enseignements de processus | **À parcourir avant d'écrire du code** |
 | [05-1.5阶段方案.md](05-1.5阶段方案.md) | Plan de la phase 1.5 (serveur mémoire autonome, écriture directe en mémoire, extraits de conversation remis manuellement) | Base d'implémentation et d'acceptation de cette phase |
 | [05-MVP修订方案.md](05-MVP修订方案.md) | Enregistrement historique du plan (révision MVP du 2026-12-26) | En cas de conflit avec la base de référence, 01–04 et 05-1.5 l'emportent |
 | [99-变更记录.md](99-变更记录.md) | Journal des modifications des documents d'exigences et d'architecture | Quand vous vous demandez « pourquoi c'est ainsi » |

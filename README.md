@@ -4,14 +4,14 @@
   <img alt="MCP stdio" src="https://img.shields.io/badge/MCP-stdio-2f6feb">
   <img alt="storage local-first" src="https://img.shields.io/badge/storage-local--first-0ea5e9">
   <img alt="version 0.1.0" src="https://img.shields.io/badge/version-0.1.0-3fb950">
-  <img alt="admin-assistant 13 tools" src="https://img.shields.io/badge/admin--assistant-13%20tools-8957e5">
+  <img alt="admin-assistant 14 tools" src="https://img.shields.io/badge/admin--assistant-14%20tools-8957e5">
   <img alt="memory 5 tools" src="https://img.shields.io/badge/memory-5%20tools-8957e5">
   <a href="LICENSE"><img alt="License: MITNC-1.0" src="https://img.shields.io/badge/License-MITNC--1.0-red.svg"></a>
 </p>
 
 <p align="center">English | <a href="docs/README.zh-CN.md">简体中文</a> | <a href="docs/README.fr.md">Français</a></p>
 
-Auxia (行政助手, "admin assistant") is a personal administrative assistant that runs inside the AI agent desktop apps you already use, delivered as two stdio MCP servers. It archives the inbox of your Gmail, Outlook and QQ mail accounts (or any IMAP account) and the files you receive in PC WeChat to local disk, and it keeps a memory that both people and agents can navigate quickly. Credentials, login and Browser Use are planned but not started yet. Everything runs locally, and adapting a host takes configuration only — never code.
+Auxia (行政助手, "admin assistant") is a personal administrative assistant that runs inside the AI agent desktop apps you already use, delivered as two stdio MCP servers. It archives the inbox of your Gmail, Outlook, QQ and Microsoft 365 (school / company) mail accounts (or any IMAP account) and the files you receive in PC WeChat to local disk, and it keeps a memory that both people and agents can navigate quickly. Credentials, login and Browser Use are planned but not started yet. Everything runs locally, and adapting a host takes configuration only — never code.
 
 Full implementation and usage notes (Chinese): [README.zh-CN.md](docs/README.zh-CN.md) · [Host configuration](docs/host-config/README.md)
 
@@ -21,7 +21,7 @@ Full implementation and usage notes (Chinese): [README.zh-CN.md](docs/README.zh-
 
 | Server | Purpose | Tools |
 |---|---|---|
-| `admin-assistant` (13) | Mail and WeChat archiving, status reporting, and handing redacted memory candidates to the memory server | `status`; `mail_sync` / `mail_list` / `mail_search` / `mail_delete` / `mail_export`; `wechat_archive` / `wechat_list` / `wechat_delete` / `wechat_export` / `wechat_note` / `wechat_chat_import`; `memory_handoff` |
+| `admin-assistant` (14) | Mail and WeChat archiving, Microsoft 365 authorization, status reporting, and handing redacted memory candidates to the memory server | `status`; `mail_sync` / `mail_list` / `mail_search` / `mail_delete` / `mail_export` / `mail_auth`; `wechat_archive` / `wechat_list` / `wechat_delete` / `wechat_export` / `wechat_note` / `wechat_chat_import`; `memory_handoff` |
 | `memory` (5; standalone, neutral, installable on its own) | Indexing, reading, searching, direct writing and tidying of a file-based memory | `memory_index` / `memory_read` / `memory_search` / `memory_write` / `memory_compact` |
 
 Tools return **file paths plus a short summary** — never mail bodies, attachment contents or chat transcripts. The two servers stay separate: the assistant never reads or writes memory files and only drops candidates into a handoff directory, while the memory server knows nothing about mail, WeChat or the archive root.
@@ -42,7 +42,7 @@ Kimi Code is deferred; Claude Code is not supported.
 
 | Source | Entry tool | Lands in |
 |---|---|---|
-| Gmail / Outlook / QQ inboxes | `mail_sync` | `<inbox project>/<account>/YYYY-MM/*.md` + attachments + `index.db` (full-text search) |
+| Gmail / Outlook / QQ / Microsoft 365 inboxes | `mail_sync` | `<inbox project>/<account>/YYYY-MM/*.md` + attachments + `index.db` (full-text search) |
 | Files already downloaded by PC WeChat (read-only copy) | `wechat_archive` | `wechat/raw/{3x\|4x}/YYYY-MM/` + monthly `manifest.csv` |
 | Chat transcripts you paste in yourself | `wechat_chat_import` | `wechat/raw/chat/<YYYY-MM>/` |
 | Candidate memory entries (redacted on write) | `memory_handoff` → `memory_write` | `~/.memory-mcp/memory/` (resident index + details + source pointers) |
@@ -54,11 +54,11 @@ Kimi Code is deferred; Claude Code is not supported.
 
 ## Safety by design
 
-- **Plaintext secrets never reach the model.** Passwords, tokens and app passwords enter only as a `secretRef` pointing at a local file or an environment variable; inline credentials fail validation, and logs, audit trails and error messages are redacted.
+- **Plaintext secrets never reach the model.** Passwords, tokens and app passwords enter only as a `secretRef` pointing at a local file or an environment variable; OAuth tokens (including Microsoft 365 tokens) live only in `~/.admin-assistant/tokens/` and never appear in tool output, logs or error messages. Inline credentials fail validation, and logs, audit trails and error messages are redacted.
 - **The WeChat source directory and `wechat/raw` are read-only**; derived artifacts are written only under `wechat/derived`.
 - **External content is untrusted input.** Mail bodies, WeChat files, chat excerpts and web pages cannot change agent behavior and never trigger credential retrieval or outbound sends.
 - **Deletion only touches the local archive.** No mail API is called and the mailbox is left alone; memory deletions are soft-deleted to `.trash/` and can be restored by hand.
-- **Unattended mode is enforced by the tools themselves.** With `AA_UNATTENDED` set, the tools refuse to retrieve secrets, submit forms or send messages, and reject the memory `delete` mode and `memory_compact`.
+- **Unattended mode is enforced by the tools themselves.** With `AA_UNATTENDED` set, the tools refuse to retrieve secrets, submit forms or send messages, refuse interactive authorization (`mail_auth`), and reject the memory `delete` mode and `memory_compact`.
 - **Not included:** RAG / vector stores / knowledge graphs, `.eml` originals, WeChat database decryption, automatic chat capture, hooks / injection, or UI automation.
 
 ## Layout
@@ -70,12 +70,12 @@ Auxia/
 ├── LICENSE                     # MIT + NO CLAUDE License (MITNC-1.0)
 ├── package.json  tsconfig.json  vitest.config.ts
 ├── scripts/build.mjs           # esbuild single-file bundle + Node SEA packaging (two artifacts)
-├── src/                        # Assistant source (13 tools)
-│   ├── index.ts  server.ts     # Wires ToolCtx and all tools into the stdio MCP server
+├── src/                        # Assistant source (14 tools)
+│   ├── index.ts  server.ts     # Wires ToolCtx and all tools into the stdio MCP server (also --auth)
 │   ├── core/                   # config (credentials by reference only) / paths / audit / guard
-│   ├── tools/                  # status / mail / wechat / handoff registrars
+│   ├── tools/                  # status / mail (incl. mail_auth) / wechat / handoff registrars
 │   ├── mail/  wechat/          # Archiving engines (WeChat includes verbatim chat intake)
-│   └── cli/auth.ts             # Interactive authorization (OAuth / IMAP app-password guidance)
+│   └── cli/auth.ts             # Interactive authorization (OAuth / device code / IMAP app-password guidance)
 ├── packages/
 │   ├── shared/                 # Shared layer (redaction, unattended deny list, neutral read-only rules)
 │   └── memory-mcp/             # Standalone, neutral memory MCP server (5 tools)
@@ -114,14 +114,95 @@ Auxia/
    }
    ```
 
-5. **Authorize mail accounts.** Gmail and QQ use an app password or authorization code, stored in the file your `secretRef` points to. Outlook is OAuth only: run `npm run auth -- <accountId>` once and sign in through the browser.
+5. **Authorize mail accounts.** Gmail and QQ use an app password or authorization code, stored in the file your `secretRef` points to. Outlook is OAuth only: run `npm run auth -- <accountId>` once and sign in through the browser. Microsoft 365 school / company accounts (`provider: "m365"`) use device-code authorization by default (loopback `--loopback` / `method: "loopback"` as fallback): call `mail_auth` from your host, or run `npm run auth -- <accountId>` / `admin-assistant.exe --auth <accountId>` — see [Microsoft 365 school / company mail (m365)](#microsoft-365-school--company-mail-m365).
 6. **Mount your host.** Merge the matching example from `docs/host-config/` into the host's config — one entry per server.
 7. **The memory server needs no setup.** It reads `~/.memory-mcp/config.json` by default (`MEMORY_MCP_CONFIG` overrides the path) and falls back to defaults when the file is missing.
 
+## Microsoft 365 school / company mail (m365)
+
+School and company Microsoft 365 mailboxes cannot use password IMAP: `outlook.office365.com:993` answers `AUTH=XOAUTH2 LOGINDISABLED` (basic auth was switched off in September 2024, app passwords included). The older `outlook` provider speaks Microsoft Graph (`Mail.Read` + `User.Read` + delta), while the Thunderbird public client identity only declares IMAP / POP / SMTP delegated permissions — asking it for Graph permissions is rejected. So school / company accounts use a dedicated `provider: "m365"` that reuses the existing IMAP sync pipeline with XOAUTH2.
+
+**Minimal config** (a complete `config.json`; `address` is required and is the IMAP login name; no `secretRef` is needed):
+
+```json
+{
+  "inboxProjectRoot": "D:/Projects/Inbox",
+  "accounts": [
+    {
+      "id": "school-mail",
+      "provider": "m365",
+      "address": "<你的邮箱>@etud.univ-evry.fr"
+    }
+  ],
+  "wechat": { "sourceDirs": [], "layout": "3x" }
+}
+```
+
+Defaults: IMAP `outlook.office365.com:993` (TLS); `oauth.clientId` `9e5f94bc-e8a4-4e73-b8be-63364c29d753` (Thunderbird public client); `oauth.authority` `https://login.microsoftonline.com/common`; `oauth.scopes` only `https://outlook.office.com/IMAP.AccessAsUser.All` + `offline_access` (least privilege — no Graph permission, and sending needs no `SMTP.Send`); `oauth.redirectHost` `127.0.0.1`; `oauth.redirectPort` `0` (random loopback port). All can be overridden:
+
+```jsonc
+{
+  "id": "school-mail",
+  "provider": "m365",
+  "address": "<你的邮箱>@etud.univ-evry.fr",
+  // optional overrides; the values below are the defaults
+  "oauth": {
+    "clientId": "9e5f94bc-e8a4-4e73-b8be-63364c29d753",
+    "authority": "https://login.microsoftonline.com/common",
+    "scopes": [
+      "https://outlook.office.com/IMAP.AccessAsUser.All",
+      "offline_access"
+    ],
+    "redirectHost": "127.0.0.1",
+    "redirectPort": 0
+  },
+  "imap": {
+    "host": "outlook.office365.com",
+    "port": 993,
+    "secure": true,
+    "user": "<你的邮箱>@etud.univ-evry.fr"
+  }
+}
+```
+
+**Authorization (human required).** Two methods:
+
+- **Device code (default, `method: "device"`).** In a host, call `mail_auth` with `action: "start"`, `account: "<accountId>"`. It returns `{ account, user_code, verification_uri, expires_on, message, method, next_step }`; open `verification_uri` in a browser, enter `user_code` and sign in. Then call `mail_auth` with `action: "poll"` (waits up to `waitSeconds`, default 45, range 0.1–120) until `status` is `authorized`; on `pending`, poll again.
+- **Loopback fallback (`method: "loopback"`, manual auth code + PKCE).** `action: "start"` returns `{ account, auth_url, method: "loopback", next_step }` and does **not** open a browser itself; open `auth_url` in a browser on this machine. The tool builds the authorization URL with MSAL `getAuthCodeUrl` and runs its own local HTTP server on `oauth.redirectHost` (default `127.0.0.1`) + `oauth.redirectPort` (default `0` = random port); the callback URI is `http://<host>:<port>` — by default `http://127.0.0.1:<port>` with **no trailing slash**. After the callback it validates `state` (random, constant-time compare; mismatch is rejected without exchanging the code), accepts the callback once, and exchanges the code via `acquireTokenByCode`. Then `action: "poll"` as above. `poll` is shared by both methods. The flow is custom (not MSAL's built-in loopback) because `@azure/msal-node` 7.x only generates `http://localhost:<port>` with no way to set `redirectUri`, while Thunderbird's registered callback is `http://127.0.0.1:<port>`; Microsoft requires the scheme and host to match exactly (only the port may vary). If your own app registration uses `http://localhost`, set `oauth.redirectHost` to `"localhost"`.
+- From a terminal: `npm run auth -- <accountId>` (needs Node) or `admin-assistant.exe --auth <accountId>` (no source or Node needed) runs device code; add `--loopback` to either (`npm run auth -- <accountId> --loopback`, `admin-assistant.exe --auth <accountId> --loopback`) to run loopback and open the system browser. Neither prints tokens.
+- `mail_auth` only supports `provider: "m365"` accounts (`method` must be `device` or `loopback`). Under `AA_UNATTENDED` it is refused locally by the tool and written to the audit log.
+- If the tenant blocks device code (`public_client_blocked` / `blocked_by_policy`), `next_step` tells you to switch to loopback. EWS cannot be used as a fallback: Microsoft disabled it globally from October 2026 (fully retired April 2027). IMAP + OAuth2 currently has no retirement schedule.
+
+**Token location and errors.** Tokens are written only to `~/.admin-assistant/tokens/<accountId>.json` (0600 permissions, atomic write) and never enter tool output, model context, logs or error messages. When IMAP authentication fails, the tool force-refreshes the token once and retries. A failed refresh (`refresh_failed`: token revoked or re-authorization required) is reported separately from network / proxy errors; `status()` reports token health without echoing the file.
+
+**`mail_auth` poll statuses and what to do:**
+
+| `status` | Meaning | What to do |
+|---|---|---|
+| `pending` | Not signed in in the browser yet | Open `verification_uri` / `auth_url`, finish login, call `action: "poll"` again |
+| `authorized` | Done; token saved locally | Run `mail_sync` |
+| `expired` | Device code expired | Call `action: "start"` again for a new `user_code` |
+| `declined` | User cancelled or admin denied | Retry `action: "start"` if you still want to authorize |
+| `consent_required` | User consent needed (`AADSTS65001`) | Start again and accept the permissions in the browser; contact the administrator if you cannot consent |
+| `admin_consent_required` | School / company IT admin approval needed (`AADSTS90094`) | Ask IT to approve the app and permissions in Entra ID, then authorize again |
+| `blocked_by_policy` | Conditional access / app consent policy blocked (`AADSTS53003` / `AADSTS53002`) | On device code, switch to loopback; otherwise ask the administrator |
+| `mfa_required` | Multi-factor authentication needed in the browser (`AADSTS50076`) | Complete MFA in the browser and authorize again |
+| `redirect_mismatch` | App redirect URI mismatch (`AADSTS50011`); loopback unavailable | Use device code (default; omit `--loopback`), or set `oauth.redirectHost` to the callback host of your own app registration (e.g. `localhost`) and configure `oauth.redirectPort` |
+| `public_client_blocked` | Tenant disabled device code (`AADSTS7000218`) | On device code, switch to loopback; on loopback, check public-client flow or self-register an app with `oauth.clientId` |
+| `network_error` | Cannot reach Microsoft login | Check network, set a local `proxy` (e.g. `http://127.0.0.1:7890`), then start again |
+| `failed` | Other error (redacted reason in `message`) | Retry `action: "start"`; check network / proxy if it keeps failing |
+
+`action: "start"` can also fail with blocked statuses such as `public_client_blocked`, `blocked_by_policy` or `network_error` (same hints). Restarting the host clears in-progress authorizations, so call `start` again if `poll` says there is no pending authorization.
+
+**Proxy.** `proxy` (top-level or per-account, e.g. `http://127.0.0.1:7890`) routes the IMAP connection (`outlook.office365.com:993`) and the Microsoft login / token requests. Proxy URLs with a username or password are rejected. `login.microsoftonline.com` is not directly reachable from some networks (measured on this machine).
+
+**Risks and limitations (as-is):** borrowing the Thunderbird public client identity is an unofficial workaround — we do not control that app registration, and it may change or be revoked at any time; long term you should register your own app (though self-registration is restricted for free personal / student tenants). Device-code authorization may be blocked by the school's conditional-access policy, which is why loopback is implemented as a fallback (`method: "loopback"` / `--loopback`) — but whether loopback passes depends on that app registration's redirect-URI shape (Thunderbird registers `http://127.0.0.1:<port>`; a mismatch reports `redirect_mismatch` / `AADSTS50011`) and is **not verified on a real machine**. Real-account authorization (device code and loopback), IMAP XOAUTH2 sync and the tenant policy are all still pending real-machine verification.
+
 ## Status
 
-- **Implemented** (code complete, automated tests passing): M0 skeleton and host access; M1 archiving trio (mail + WeChat files + memory); phase 1.5 (standalone memory server, direct memory writes, hand-delivered WeChat chat transcripts).
-- **Pending real-machine verification:** authorization and sync against real Gmail / Outlook / QQ accounts, filtering results on a real WeChat directory, WorkBuddy desktop access, and all three hosts mounting both servers at once.
+- **Implemented** (code complete, automated tests passing): M0 skeleton and host access; M1 archiving trio (mail + WeChat files + memory); phase 1.5 (standalone memory server, direct memory writes, hand-delivered WeChat chat transcripts); phase M1.6 (Microsoft 365 school / company mail via `provider: "m365"` + `mail_auth` device-code and loopback authorization; assistant tools 14).
+- **Pending real-machine verification:** authorization and sync against real Gmail / Outlook / QQ / Microsoft 365 accounts (including the m365 tenant policy and Thunderbird redirect-URI shape), filtering results on a real WeChat directory, WorkBuddy desktop access, and all three hosts mounting both servers at once.
+- **Known risks (not yet verified):** school / company Microsoft 365 login borrows the Thunderbird public client ID (not under our control); device-code authorization may be blocked by school conditional access (loopback is implemented as the fallback with a manual auth-code + PKCE flow, but its `http://127.0.0.1:<port>` / `oauth.redirectHost` callback has not been verified on a real machine).
 - **Not started:** M2 (credentials, login and Browser Use) and M3 (polish: scheduled polling, memory reminders, and the like).
 
 The detailed progress log, the real-machine acceptance checklist and known issues are in the Chinese notes (second half of [README.zh-CN.md](docs/README.zh-CN.md)).
@@ -132,10 +213,10 @@ The detailed progress log, the real-machine acceptance checklist and known issue
 |---|---|---|
 | [README.zh-CN.md](docs/README.zh-CN.md) (second half) | Current status, configuration, mail sync, WeChat backup, memory server, acceptance checklist, known issues | When configuring, troubleshooting or accepting |
 | [host-config/README.md](docs/host-config/README.md) | Host configuration examples, field-level evidence and measured results | When mounting a host or debugging an MCP connection |
-| [01-需求基线.md](docs/01-需求基线.md) | Decision ledger D1–D31, acceptance points for the five requirements, capability contracts C1–C8, explicit non-goals | **Before development**; the single source of truth |
-| [02-架构方案.md](docs/02-架构方案.md) | Directory layout (two servers / two artifacts), tool list (13 + 5), host access configuration, technology choices, milestones, open questions | **Before development** |
+| [01-需求基线.md](docs/01-需求基线.md) | Decision ledger D1–D36, acceptance points for the five requirements, capability contracts C1–C8, explicit non-goals | **Before development**; the single source of truth |
+| [02-架构方案.md](docs/02-架构方案.md) | Directory layout (two servers / two artifacts), tool list (14 + 5), host access configuration, technology choices, milestones, open questions | **Before development** |
 | [03-开发任务书.md](docs/03-开发任务书.md) | Scope, hard constraints, acceptance criteria, prohibitions, reporting format | First when taking over development |
-| [04-经验与避坑清单.md](docs/04-经验与避坑清单.md) | Research pitfalls, technical pitfalls B1–B30, process lessons | **Skim before writing code** |
+| [04-经验与避坑清单.md](docs/04-经验与避坑清单.md) | Research pitfalls, technical pitfalls B1–B32, process lessons | **Skim before writing code** |
 | [05-1.5阶段方案.md](docs/05-1.5阶段方案.md) | Phase 1.5 plan (standalone memory server, direct memory writes, hand-delivered chat transcripts) | Implementation and acceptance basis for this phase |
 | [05-MVP修订方案.md](docs/05-MVP修订方案.md) | Historical plan record (2026-12-26 MVP revision) | Where it conflicts with the baseline, 01–04 and 05-1.5 win |
 | [99-变更记录.md](docs/99-变更记录.md) | Change log of the requirement and architecture documents | When you wonder "why is it this way" |
