@@ -19,7 +19,7 @@ export interface GuardOptions {
  *
  * 记忆 server 有自己的拒绝策略（见 packages/memory-mcp）。
  */
-const UNATTENDED_DENY_EXACT = new Set(['browser_submit']);
+const UNATTENDED_DENY_EXACT = new Set(['browser_submit', 'mail_auth']);
 const UNATTENDED_DENY_PREFIXES = ['login_'];
 
 export function isDeniedUnattendedTool(toolName: string): boolean {

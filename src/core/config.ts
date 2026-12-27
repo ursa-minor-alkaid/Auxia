@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { expandHome, resolveAppHome } from './paths.js';
 
-export type MailProvider = 'gmail' | 'outlook' | 'imap';
+export type MailProvider = 'gmail' | 'outlook' | 'imap' | 'm365';
 
 /** 凭据只允许引用，不允许在 config.json 内联取值。 */
 export type SecretRef =
@@ -226,8 +226,8 @@ function validateAccount(raw: unknown, index: number, seenIds: Set<string>): Mai
   seenIds.add(id);
 
   const providerRaw = raw.provider;
-  if (providerRaw !== 'gmail' && providerRaw !== 'outlook' && providerRaw !== 'imap') {
-    fail(`${where}.provider 必须是 "gmail" / "outlook" / "imap" 之一`);
+  if (providerRaw !== 'gmail' && providerRaw !== 'outlook' && providerRaw !== 'imap' && providerRaw !== 'm365') {
+    fail(`${where}.provider 必须是 "gmail" / "outlook" / "imap" / "m365" 之一`);
   }
   const provider: MailProvider = providerRaw;
 
@@ -239,6 +239,9 @@ function validateAccount(raw: unknown, index: number, seenIds: Set<string>): Mai
   }
   if (raw.address !== undefined && typeof raw.address !== 'string') {
     fail(`${where}.address 必须是字符串`);
+  }
+  if (provider === 'm365' && (typeof raw.address !== 'string' || raw.address.trim() === '')) {
+    fail(`${where}.address 缺失或为空（m365 账号必须提供 address 作为 IMAP 登录名）`);
   }
   if (raw.displayName !== undefined && typeof raw.displayName !== 'string') {
     fail(`${where}.displayName 必须是字符串`);

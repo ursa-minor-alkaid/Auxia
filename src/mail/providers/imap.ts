@@ -5,7 +5,8 @@ import { ImapFlow } from 'imapflow';
 import { resolveAccountProxy } from '../../core/config.js';
 import type { MailAccountConfig } from '../../core/config.js';
 import type { ToolCtx } from '../../tools/types.js';
-import { CredentialError, ProviderError, RefreshFailedError } from '../errors.js';
+import { CredentialError, MailNetworkError, ProviderError, RefreshFailedError } from '../errors.js';
+import { M365_DEFAULT_IMAP_HOST, M365_DEFAULT_IMAP_PORT, acquireM365AccessToken } from '../m365-auth.js';
 import { readAuthCode, readRateLimitConfig } from '../secret.js';
 import type { ProviderSyncResult } from '../types.js';
 import { ingestOne, newTally, normalizeInternalDate, type MailProvider } from './types.js';
@@ -86,14 +87,7 @@ export async function withFrequencyRetry<T>(
 
 function isImapAuthError(err: unknown): boolean {
   if (!err) return false;
-  if (typeof err === 'object') {
-    const record = err as Record<string, unknown>;
-    if (record.authenticationFailed === true) return true;
-    const code = typeof record.code === 'string' ? record.code : '';
-    if (/AUTHENTICATIONFAILED|AUTHORIZATIONFAILED/i.test(code)) return true;
-    const text = `${record.responseText ?? ''} ${record.message ?? ''}`;
-    if (/authentication failed|invalid credentials|login failed|AUTHENTICATIONFAILED/i.test(text)) return true;
-  }
+  if (typeof err === 'object') return isImapAuthErrorFor(err as Record<string, unknown>);
   return false;
 }
 
@@ -107,13 +101,25 @@ export interface ImapConnectOptions {
 /** 连接选项（host / port / secure，以及配置生效的代理）；未配置代理时不带 proxy 字段。 */
 export function buildImapConnectOptions(account: MailAccountConfig, proxy?: string): ImapConnectOptions {
   const imap = account.imap;
+  const isM365 = account.provider === 'm365';
   const options: ImapConnectOptions = {
-    host: imap?.host ?? 'imap.qq.com',
-    port: imap?.port ?? 993,
+    host: imap?.host ?? (isM365 ? M365_DEFAULT_IMAP_HOST : 'imap.qq.com'),
+    port: imap?.port ?? (isM365 ? M365_DEFAULT_IMAP_PORT : 993),
     secure: imap?.secure ?? true,
   };
   if (proxy !== undefined) options.proxy = proxy;
   return options;
+}
+
+/** 判断认证失败错误（XOAUTH2 / LOGIN 均覆盖）。 */
+function isImapAuthErrorFor(record: Record<string, unknown>): boolean {
+  if (record.authenticationFailed === true) return true;
+  const code = typeof record.code === 'string' ? record.code : '';
+  if (/AUTHENTICATIONFAILED|AUTHORIZATIONFAILED/i.test(code)) return true;
+  const text = `${record.responseText ?? ''} ${record.message ?? ''}`;
+  return /authentication\s*failed|invalid credentials|login failed|authenticate failed|authentication_failed|authorization_failed/i.test(
+    text,
+  );
 }
 
 export class RealImapApi implements ImapApi {
@@ -123,6 +129,8 @@ export class RealImapApi implements ImapApi {
   private readonly proxy?: string;
   private readonly user: string;
   private readonly authCode: string;
+  /** m365：每次连接前获取 XOAUTH2 access token（forceRefresh=true 表示强制续期一次）。 */
+  private readonly tokenProvider?: (forceRefresh: boolean) => Promise<string>;
   private readonly minIntervalMs: number;
   private readonly maxIntervalMs: number;
   private readonly maxRetries: number;
@@ -142,12 +150,21 @@ export class RealImapApi implements ImapApi {
     this.port = options.port;
     this.secure = options.secure;
     this.proxy = options.proxy;
+    const isM365 = account.provider === 'm365';
     const user = imap?.user ?? account.address ?? '';
     if (user === '') {
-      throw new CredentialError('IMAP 账号缺少用户名（请在账号配置中提供 address 或 imap.user）');
+      throw new CredentialError(
+        isM365
+          ? 'M365 账号缺少登录用户名（请在账号配置中提供 address 或 imap.user）'
+          : 'IMAP 账号缺少用户名（请在账号配置中提供 address 或 imap.user）',
+      );
     }
     this.user = user;
-    this.authCode = readAuthCode(account);
+    // m365 走 XOAUTH2（accessToken），不读取 secretRef 授权码。
+    this.authCode = isM365 ? '' : readAuthCode(account);
+    this.tokenProvider = isM365
+      ? (forceRefresh) => acquireM365AccessToken(ctx, account, { forceRefresh })
+      : undefined;
     const rate = readRateLimitConfig(account);
     this.minIntervalMs = rate.minIntervalMs;
     this.maxIntervalMs = rate.maxIntervalMs;
@@ -183,23 +200,58 @@ export class RealImapApi implements ImapApi {
     }
   }
 
-  private async ensureConnected(): Promise<ImapFlow> {
-    if (this.client && this.client.usable) return this.client;
-    this.client = null;
+  private async connectWithAuth(auth: { pass: string } | { accessToken: string }): Promise<ImapFlow> {
     const client = new ImapFlow({
       host: this.host,
       port: this.port,
       secure: this.secure,
       ...(this.proxy !== undefined ? { proxy: this.proxy } : {}),
-      auth: { user: this.user, pass: this.authCode },
+      auth: { user: this.user, ...auth },
       logger: false,
     });
     // 避免连接错误事件无人监听导致进程崩溃；具体错误由操作调用捕获。
     client.on('error', () => undefined);
-    await client.connect();
-    await client.mailboxOpen('INBOX', { readOnly: true });
-    this.client = client;
-    return client;
+    try {
+      await client.connect();
+      await client.mailboxOpen('INBOX', { readOnly: true });
+      return client;
+    } catch (err) {
+      try {
+        client.close();
+      } catch {
+        // 忽略关闭失败
+      }
+      throw err;
+    }
+  }
+
+  private async ensureConnected(): Promise<ImapFlow> {
+    if (this.client && this.client.usable) return this.client;
+    this.client = null;
+    if (this.tokenProvider) {
+      // m365：用 accessToken 走 XOAUTH2；认证失败时强制续期令牌一次再重试。
+      let accessToken = await this.tokenProvider(false);
+      try {
+        this.client = await this.connectWithAuth({ accessToken });
+        return this.client;
+      } catch (err) {
+        if (!isImapAuthError(err)) throw err;
+      }
+      accessToken = await this.tokenProvider(true);
+      try {
+        this.client = await this.connectWithAuth({ accessToken });
+        return this.client;
+      } catch (err) {
+        if (isImapAuthError(err)) {
+          throw new CredentialError(
+            'M365 IMAP 认证失败（XOAUTH2 令牌被拒绝或缺少 IMAP 权限）：请重新调用 mail_auth 或运行 admin-assistant --auth <accountId> 完成设备码授权',
+          );
+        }
+        throw err;
+      }
+    }
+    this.client = await this.connectWithAuth({ pass: this.authCode });
+    return this.client;
   }
 
   private async runRequest<T>(operation: (client: ImapFlow) => Promise<T>): Promise<T> {
@@ -222,6 +274,14 @@ export class RealImapApi implements ImapApi {
         },
       );
     } catch (err) {
+      // 令牌 / 凭据 / 网络类错误已带有区分明确的文案，原样上抛（不误归为 refresh_failed 或泛化 IMAP 失败）。
+      if (
+        err instanceof CredentialError ||
+        err instanceof RefreshFailedError ||
+        err instanceof MailNetworkError
+      ) {
+        throw err;
+      }
       if (isFrequencyLimitedError(err)) {
         const retryText =
           this.maxRetries > 0
@@ -372,10 +432,10 @@ function parseImapState(raw: Record<string, unknown> | null): ImapSyncState | nu
   };
 }
 
-/** 纯逻辑 provider：可注入 fake ImapApi 做 UIDVALIDITY 变化回退全量测试。 */
-export function createImapProvider(api: ImapApi): MailProvider {
+/** 纯逻辑 provider：可注入 fake ImapApi 做 UIDVALIDITY 变化回退全量测试。m365 复用同一管线。 */
+export function createImapProvider(api: ImapApi, providerKind: 'imap' | 'm365' = 'imap'): MailProvider {
   return {
-    provider: 'imap',
+    provider: providerKind,
     async sync({ account, cursor, ingest, isArchived, window, budget, signal, checkpoint }): Promise<ProviderSyncResult> {
       const tally = newTally();
       const processedBefore = checkpoint?.processedBefore ?? 0;

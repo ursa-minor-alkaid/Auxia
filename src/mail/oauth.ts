@@ -16,6 +16,7 @@ import {
 } from './outlook-setup.js';
 import { OUTLOOK_SCOPES, createMsalApp, writeMsalCacheWithClientId } from './providers/outlook.js';
 import { GMAIL_READONLY_SCOPE } from './providers/gmail.js';
+import { runM365DeviceAuthTerminal, runM365LoopbackAuthTerminal } from './m365-auth.js';
 import {
   clearRefreshFailed,
   readConfiguredClientId,
@@ -27,13 +28,17 @@ import {
 } from './secret.js';
 
 export type AccountAuthResult =
-  | { kind: 'gmail' | 'outlook'; tokenPath: string }
+  | { kind: 'gmail' | 'outlook' | 'm365'; tokenPath: string }
   | { kind: 'imap'; message: string }
   | { kind: 'cancelled' };
 
 export interface AccountAuthOptions {
   /** 命令行 `--client-id` 传入的客户端 ID（Outlook 非交互场景使用）。 */
   clientIdFlag?: string;
+  /** 命令行 `--device` 强制走设备码流程（m365 账号默认即设备码）。 */
+  device?: boolean;
+  /** 命令行 `--loopback` 走回环（auth code + PKCE）授权（m365 账号设备码被禁 / 被条件访问阻断时使用）。 */
+  loopback?: boolean;
   /** stdin 是否交互终端；默认取 process.stdin.isTTY。 */
   isTTY?: boolean;
   input?: NodeJS.ReadableStream;
@@ -42,6 +47,10 @@ export interface AccountAuthOptions {
   print?: (text: string) => void;
   /** 可注入授权函数，便于测试 mock。 */
   authorizeOutlook?: (ctx: ToolCtx, account: MailAccountConfig) => Promise<{ tokenPath: string }>;
+  /** 可注入 m365 设备码授权函数，便于测试 mock。 */
+  authorizeM365Device?: (ctx: ToolCtx, account: MailAccountConfig) => Promise<{ tokenPath: string }>;
+  /** 可注入 m365 回环授权函数，便于测试 mock。 */
+  authorizeM365Loopback?: (ctx: ToolCtx, account: MailAccountConfig) => Promise<{ tokenPath: string }>;
 }
 
 function launchBrowser(command: string, args: string[]): void {
@@ -252,6 +261,27 @@ export async function runAccountAuth(
   if (account.provider === 'gmail') {
     const { tokenPath } = await authorizeGmail(ctx, account);
     return { kind: 'gmail', tokenPath };
+  }
+  if (account.provider === 'm365') {
+    if (options.loopback === true) {
+      // --loopback：回环 auth code + PKCE（MSAL acquireTokenInteractive），不打开浏览器时无法用设备码时改走这里。
+      const authorize =
+        options.authorizeM365Loopback ??
+        ((authCtx: ToolCtx, authAccount: MailAccountConfig) =>
+          runM365LoopbackAuthTerminal(authCtx, authAccount, {
+            ...(options.print ? { print: options.print } : {}),
+            openBrowser: openExternalBrowser,
+          }));
+      const { tokenPath } = await authorize(ctx, account);
+      return { kind: 'm365', tokenPath };
+    }
+    // m365 默认走设备码流程（--device 同样走这里）；不需要注册应用或回环端口。
+    const authorize =
+      options.authorizeM365Device ??
+      ((authCtx: ToolCtx, authAccount: MailAccountConfig) =>
+        runM365DeviceAuthTerminal(authCtx, authAccount, options.print ? { print: options.print } : {}));
+    const { tokenPath } = await authorize(ctx, account);
+    return { kind: 'm365', tokenPath };
   }
   const prepared = await ensureOutlookClientId(ctx, account, options);
   if (prepared.kind === 'cancelled') return { kind: 'cancelled' };

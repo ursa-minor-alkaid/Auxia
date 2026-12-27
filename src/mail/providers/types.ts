@@ -52,7 +52,7 @@ export interface ProviderSyncInput {
 }
 
 export interface MailProvider {
-  readonly provider: 'gmail' | 'outlook' | 'imap';
+  readonly provider: 'gmail' | 'outlook' | 'imap' | 'm365';
   sync(input: ProviderSyncInput): Promise<ProviderSyncResult>;
 }
 

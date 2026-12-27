@@ -2,7 +2,7 @@ import { existsSync, readFileSync, statfsSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import type { MailAccountConfig } from '../core/config.js';
 import { expandHome } from '../core/paths.js';
-import { readAuthCodeSafe } from '../mail/secret.js';
+import { readAuthCodeSafe, resolveTokenPath } from '../mail/secret.js';
 import type { ToolCtx, ToolDef, ToolResult } from './types.js';
 
 type TokenHealth = 'ok' | 'missing' | 'refresh_failed' | 'invalid';
@@ -64,19 +64,24 @@ interface StatusSummary {
  * 续期失败的约定标记：token 文件同级的 `<path>.refresh_failed` 文件，
  * 或 token JSON 内 status/refresh_failed 字段（只读取这些状态字段）。
  */
-function tokenHealth(account: MailAccountConfig, env: NodeJS.ProcessEnv): TokenHealth {
+function tokenHealth(account: MailAccountConfig, env: NodeJS.ProcessEnv, ctx: ToolCtx): TokenHealth {
   const ref = account.secretRef;
-  if (!ref) return 'missing';
-  if (ref.type === 'env') {
+  let filePath: string;
+  if (!ref) {
+    // m365 不要求 secretRef：默认令牌文件为 ~/.admin-assistant/tokens/<accountId>.json。
+    if (account.provider !== 'm365') return 'missing';
+    filePath = resolveTokenPath(ctx, account);
+  } else if (ref.type === 'env') {
     const value = env[ref.name];
     if (typeof value !== 'string' || value.trim() === '') return 'missing';
     if (account.provider === 'imap') {
       return readAuthCodeSafe(account, env).kind === 'ok' ? 'ok' : 'invalid';
     }
     return 'ok';
+  } else {
+    filePath = expandHome(ref.path);
   }
 
-  const filePath = expandHome(ref.path);
   if (existsSync(`${filePath}.refresh_failed`)) return 'refresh_failed';
   if (!existsSync(filePath)) return 'missing';
   if (account.provider === 'imap') {
@@ -245,7 +250,11 @@ async function buildStatus(ctx: ToolCtx): Promise<StatusSummary> {
 
   const accounts: AccountStatus[] = config.configured
     ? config.accounts.map((account) => {
-        const refType = account.secretRef ? account.secretRef.type : 'none';
+        const refType = account.secretRef
+          ? account.secretRef.type
+          : account.provider === 'm365'
+            ? 'file'
+            : 'none';
         const row = syncStates?.get(account.id) ?? null;
         const progress = syncProgress?.get(account.id) ?? null;
         const syncState: SyncState = !mailIndexExists
@@ -259,7 +268,7 @@ async function buildStatus(ctx: ToolCtx): Promise<StatusSummary> {
           id: account.id,
           provider: account.provider,
           credentialRef: refType,
-          tokenHealth: tokenHealth(account, process.env),
+          tokenHealth: tokenHealth(account, process.env, ctx),
           syncState,
           lastSyncAt: row?.lastSyncAt ?? null,
           cursorPresent: !mailIndexExists ? false : syncStates === null ? null : (row?.cursorPresent ?? false),

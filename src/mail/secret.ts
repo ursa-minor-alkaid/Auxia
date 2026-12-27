@@ -262,7 +262,9 @@ export function readRateLimitConfig(account: MailAccountConfig): RateLimitSettin
     return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : fallback;
   };
   const hostRaw = account.imap?.host;
-  const host = typeof hostRaw === 'string' && hostRaw.trim() !== '' ? hostRaw.trim().toLowerCase() : QQ_IMAP_HOST;
+  // m365 默认主机是 Outlook 365，不按 QQ 主机加 1–3 秒节流。
+  const fallbackHost = account.provider === 'm365' ? 'outlook.office365.com' : QQ_IMAP_HOST;
+  const host = typeof hostRaw === 'string' && hostRaw.trim() !== '' ? hostRaw.trim().toLowerCase() : fallbackHost;
   const isQq = host === QQ_IMAP_HOST;
   const minIntervalMs = num('minIntervalMs', isQq ? 1_000 : 0);
   const maxIntervalMs = Math.max(minIntervalMs, num('maxIntervalMs', isQq ? 3_000 : 0));

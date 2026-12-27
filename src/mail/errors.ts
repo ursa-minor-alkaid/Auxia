@@ -22,6 +22,14 @@ export class CredentialError extends MailToolError {
   }
 }
 
+/** 邮箱请求网络 / 代理不可达（与凭据问题区分，避免误报 refresh_failed）。 */
+export class MailNetworkError extends MailToolError {
+  constructor(message: string) {
+    super(message);
+    this.name = 'MailNetworkError';
+  }
+}
+
 export class AuthConfigError extends MailToolError {
   constructor(message: string) {
     super(message);

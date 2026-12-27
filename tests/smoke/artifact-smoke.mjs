@@ -18,6 +18,7 @@ const ADMIN_TOOLS = [
   'mail_search',
   'mail_delete',
   'mail_export',
+  'mail_auth',
   'wechat_archive',
   'wechat_list',
   'wechat_delete',

@@ -9,6 +9,8 @@ export interface MailOAuthConfig {
   redirectPort?: number;
   /** Outlook 可用：默认 https://login.microsoftonline.com/common */
   authority?: string;
+  /** m365 可用：MSAL 请求的委托权限范围；默认仅 IMAP.AccessAsUser.All + offline_access。 */
+  scopes?: string[];
 }
 
 export interface MailRateLimitConfig {

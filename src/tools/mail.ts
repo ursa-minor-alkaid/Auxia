@@ -1,14 +1,65 @@
-// 邮箱工具：mail_sync / mail_list / mail_search / mail_delete / mail_export。
+// 邮箱工具：mail_sync / mail_list / mail_search / mail_delete / mail_export / mail_auth。
 // 边界：
 // - 凭据明文永不进入工具入参、工具输出、错误信息、日志或审计（只存 ~/.admin-assistant/tokens/ 与 config 引用）。
 // - mail_delete 只删除本地归档文件与索引记录，绝不调用任何邮箱 API 删除、移动或标记原件。
+// - mail_auth 是交互式 OAuth 设备码授权：必须有人登录，无人值守上下文由工具侧本地拒绝。
 // - 邮件正文与附件属于不可信外部内容：不改变 AI 行为、不触发取密/外发；行政助手不写记忆，
 //   需要入库时只能经 memory_handoff 生成候选条目，由独立的记忆 server 写入。
 // - 返回值只给文件路径 + 短摘要 / 片段 / 计数，不返回正文或附件内容。
 import type { ToolCtx, ToolDef, ToolResult } from './types.js';
 import { UNTRUSTED_NOTICE } from '../mail/archive.js';
+import { MailToolError } from '../mail/errors.js';
+import { pollDeviceCodeAuth, startDeviceCodeAuth, startLoopbackAuth } from '../mail/m365-auth.js';
 import { exportArchived, deleteArchived, listArchived, searchArchived } from '../mail/query.js';
 import { syncMail } from '../mail/sync.js';
+
+const MAIL_AUTH_DEFAULT_WAIT_SECONDS = 45;
+const MAIL_AUTH_MAX_WAIT_SECONDS = 120;
+
+async function handleMailAuth(ctx: ToolCtx, args: Record<string, unknown>): Promise<Record<string, unknown>> {
+  const actionRaw = typeof args.action === 'string' ? args.action.trim() : '';
+  if (actionRaw !== 'start' && actionRaw !== 'poll') {
+    throw new MailToolError('action 必须是 "start" 或 "poll"');
+  }
+  const accountId = typeof args.account === 'string' ? args.account.trim() : '';
+  if (accountId === '') throw new MailToolError('account 缺失或为空');
+  const account = ctx.config.accounts.find((item) => item.id === accountId);
+  if (!account) throw new MailToolError(`账号不存在：${accountId}`);
+  if (account.provider !== 'm365') {
+    throw new MailToolError('mail_auth 仅支持 provider 为 "m365" 的账号；gmail / outlook 请运行授权 CLI，IMAP 使用授权码');
+  }
+  let method: 'device' | 'loopback' = 'device';
+  if (args.method !== undefined && args.method !== null) {
+    if (args.method !== 'device' && args.method !== 'loopback') {
+      throw new MailToolError('method 必须是 "device" 或 "loopback"');
+    }
+    method = args.method;
+  }
+  if (actionRaw === 'start') {
+    if (method === 'loopback') {
+      const started = await startLoopbackAuth(ctx, account);
+      const nextStep = `请在浏览器打开 auth_url（回调地址为 http://localhost 回环地址）完成登录，然后调用 mail_auth action=poll（account=${account.id}，method=loopback）`;
+      return { account: account.id, auth_url: started.auth_url, method: 'loopback', next_step: nextStep };
+    }
+    const started = await startDeviceCodeAuth(ctx, account);
+    const nextStep = `请在浏览器打开 verification_uri（${started.verification_uri}）输入 user_code（${started.user_code}）登录，然后调用 mail_auth action=poll（account=${account.id}）`;
+    return { account: account.id, ...started, method: 'device', next_step: nextStep };
+  }
+  let waitSeconds = MAIL_AUTH_DEFAULT_WAIT_SECONDS;
+  if (args.waitSeconds !== undefined && args.waitSeconds !== null) {
+    if (typeof args.waitSeconds !== 'number' || !Number.isFinite(args.waitSeconds)) {
+      throw new MailToolError('waitSeconds 必须是数字');
+    }
+    if (args.waitSeconds <= 0 || args.waitSeconds > MAIL_AUTH_MAX_WAIT_SECONDS) {
+      throw new MailToolError(`waitSeconds 必须在 0–${MAIL_AUTH_MAX_WAIT_SECONDS} 秒之间`);
+    }
+    waitSeconds = args.waitSeconds;
+  }
+  return (await pollDeviceCodeAuth(account.id, Math.round(waitSeconds * 1000))) as unknown as Record<
+    string,
+    unknown
+  >;
+}
 
 const FILTER_PROPERTIES = {
   since: { type: 'string', description: '起始日期（YYYY-MM-DD 或 ISO 8601，UTC 比较，含当日）' },
@@ -198,6 +249,46 @@ export const registerMailTools = (ctx: ToolCtx): ToolDef[] => [
         return ctx.guard.sanitize({ content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] });
       } catch (err) {
         return errorResult(ctx, 'mail_export', err);
+      }
+    },
+  },
+  {
+    name: 'mail_auth',
+    description: [
+      'Microsoft 365（m365 账号）IMAP + XOAUTH2 的交互式 OAuth 授权：必须由真人在浏览器完成登录，不能让无人值守流程自动完成。',
+      'method 默认 "device"（设备码：host/用户需打开 verification_uri 并输入 user_code）；可选 "loopback"（回环 auth code + PKCE：start 返回 auth_url，由宿主或用户在本机浏览器打开，回调地址为 http://localhost:<port> 回环地址，适合租户禁用设备码或条件访问阻断时改道）。',
+      'action=start：立即返回授权信息（不等待登录完成）。device 返回 { account, user_code, verification_uri, expires_on, message, method, next_step }；loopback 返回 { account, auth_url, method: "loopback", next_step }。',
+      'action=poll：查询一次登录结果并最多等待 waitSeconds 秒（默认 45，范围 0–120），返回 { account, status, message, next_step }；status 为 pending 时继续 poll，authorized 表示授权完成；其它状态（expired / declined / consent_required / admin_consent_required / blocked_by_policy / mfa_required / redirect_mismatch / public_client_blocked / network_error / failed）按 message 与 next_step 处理。',
+      '安全边界：令牌（access_token / refresh_token / id_token）只写入本地 ~/.admin-assistant/tokens/<accountId>.json（0600），绝不进入工具输出、模型上下文、日志或错误信息；user_code 不是密钥，可以返回。',
+      '本工具不读取邮件正文、不发送邮件、不删除或移动邮箱原件。',
+    ].join('\n'),
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['start', 'poll'], description: 'start 发起授权；poll 查询登录结果' },
+        account: { type: 'string', description: 'm365 账号 id（精确匹配）' },
+        method: {
+          type: 'string',
+          enum: ['device', 'loopback'],
+          description: '授权方式（默认 "device" 设备码；租户禁设备码或条件访问阻断时用 "loopback" 回环授权）',
+        },
+        waitSeconds: {
+          type: 'number',
+          minimum: 0.1,
+          maximum: 120,
+          description: 'poll 最长等待秒数（默认 45，范围 0.1–120；超时返回 pending）',
+        },
+      },
+      required: ['action', 'account'],
+      additionalProperties: false,
+    },
+    handler: async (args): Promise<ToolResult> => {
+      ctx.guard.denyIfUnattended('mail_auth');
+      try {
+        const result = await handleMailAuth(ctx, args);
+        return ctx.guard.sanitize({ content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] });
+      } catch (err) {
+        return errorResult(ctx, 'mail_auth', err);
       }
     },
   },

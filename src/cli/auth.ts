@@ -10,11 +10,19 @@ import { runAccountAuth } from '../mail/oauth.js';
 import { extractAuthErrorText, formatOutlookAuthError } from '../mail/outlook-setup.js';
 import type { ToolCtx } from '../tools/types.js';
 
-const USAGE = '用法：node --import tsx src/cli/auth.ts <accountId> [--client-id <应用程序(客户端) ID>]';
+const USAGE =
+  '用法：node --import tsx src/cli/auth.ts <accountId> [--client-id <应用程序(客户端) ID>] [--device | --loopback]';
 
-function parseArgs(argv: string[]): { accountId: string; clientIdFlag?: string } {
+function parseArgs(argv: string[]): {
+  accountId: string;
+  clientIdFlag?: string;
+  device: boolean;
+  loopback: boolean;
+} {
   let accountId = '';
   let clientIdFlag: string | undefined;
+  let device = false;
+  let loopback = false;
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i] ?? '';
     if (arg === '--client-id') {
@@ -22,15 +30,19 @@ function parseArgs(argv: string[]): { accountId: string; clientIdFlag?: string }
       i += 1;
     } else if (arg.startsWith('--client-id=')) {
       clientIdFlag = arg.slice('--client-id='.length).trim();
+    } else if (arg === '--device') {
+      device = true;
+    } else if (arg === '--loopback') {
+      loopback = true;
     } else if (!arg.startsWith('--') && accountId === '') {
       accountId = arg.trim();
     }
   }
-  return clientIdFlag === undefined ? { accountId } : { accountId, clientIdFlag };
+  return { accountId, ...(clientIdFlag === undefined ? {} : { clientIdFlag }), device, loopback };
 }
 
 async function main(): Promise<void> {
-  const { accountId, clientIdFlag } = parseArgs(process.argv.slice(2));
+  const { accountId, clientIdFlag, device, loopback } = parseArgs(process.argv.slice(2));
   if (accountId === '') {
     console.error(USAGE);
     process.exitCode = 1;
@@ -66,6 +78,8 @@ async function main(): Promise<void> {
   try {
     const result = await runAccountAuth(ctx, account, {
       ...(clientIdFlag !== undefined ? { clientIdFlag } : {}),
+      ...(device ? { device: true } : {}),
+      ...(loopback ? { loopback: true } : {}),
       isTTY: Boolean(process.stdin.isTTY),
       input: process.stdin,
       output: process.stdout,

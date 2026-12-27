@@ -26,6 +26,9 @@ export function createProvider(ctx: ToolCtx, account: MailAccountConfig): MailPr
       return createOutlookProvider(new HttpOutlookApi(ctx, account));
     case 'imap':
       return createImapProvider(createRealImapApi(ctx, account));
+    case 'm365':
+      // 复用 IMAP 同步 / 窗口 / 批量 / 限频 / 归档管线，只替换认证为 XOAUTH2 accessToken。
+      return createImapProvider(createRealImapApi(ctx, account), 'm365');
     default: {
       const exhaustive: never = account.provider;
       throw new Error(`不支持的邮箱 provider：${String(exhaustive)}`);
