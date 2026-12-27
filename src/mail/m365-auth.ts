@@ -2,11 +2,12 @@
 // - 默认使用 Thunderbird 公共客户端身份，设备码流程不需要注册应用、不需要回环端口，可由 AI 宿主分步引导；
 // - 令牌文件落在 ~/.admin-assistant/tokens/<accountId>.json（0600 + 原子写），任何返回值都不含 access/refresh/id token；
 // - MSAL 请求经 proxy.ts 的网络客户端走本地代理（MSAL 7.x 没有 proxyUrl 配置项）。
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { existsSync } from 'node:fs';
+import { createServer, type Server, type ServerResponse } from 'node:http';
 import type {
   AuthenticationResult,
   DeviceCodeRequest,
-  InteractiveRequest,
   PublicClientApplication,
 } from '@azure/msal-node';
 import type { MailAccountConfig } from '../core/config.js';
@@ -35,6 +36,8 @@ export const M365_DEFAULT_IMAP_PORT = 993;
 
 export interface M365OAuthSettings extends OAuthSettings {
   scopes: string[];
+  /** 回环回调主机：默认 127.0.0.1；自建应用注册为 http://localhost 时可配置覆盖。 */
+  redirectHost: string;
 }
 
 function readRawOAuth(account: MailAccountConfig): Record<string, unknown> {
@@ -70,12 +73,16 @@ export function resolveM365OAuthSettings(ctx: ToolCtx, account: MailAccountConfi
     typeof redirectPortRaw === 'number' && Number.isFinite(redirectPortRaw) && redirectPortRaw >= 0
       ? Math.floor(redirectPortRaw)
       : undefined;
+  const redirectHostRaw = oauth.redirectHost;
+  const redirectHost =
+    typeof redirectHostRaw === 'string' && redirectHostRaw.trim() !== '' ? redirectHostRaw.trim() : '127.0.0.1';
   const proxy = resolveAccountProxy(account, ctx.config.proxy);
   return {
     tokenPath,
     clientId,
     clientSecret: '',
     redirectPort,
+    redirectHost,
     authority,
     scopes: readScopes(oauth),
     ...(proxy !== undefined ? { proxy } : {}),
@@ -188,7 +195,7 @@ function failureCopy(
     case 'redirect_mismatch':
       return {
         message: '应用注册的回调地址不匹配（AADSTS50011），回环授权不可用',
-        next_step: '改用设备码（默认 method=device，或 CLI 不加 --loopback），或使用自建应用并在 Entra ID 注册 http://localhost 回调地址后重试。',
+        next_step: '可改用设备码（默认 method=device，或 CLI 不加 --loopback）；或把 oauth.redirectHost 设为自己应用注册的回调主机（如 localhost）并配置 oauth.redirectPort 后重试。',
       };
     case 'public_client_blocked':
       return {
@@ -249,6 +256,8 @@ type DeviceAuthOutcome = { ok: true } | { ok: false; error: unknown };
 interface PendingAuthEntry {
   method: M365AuthMethod;
   outcome: Promise<DeviceAuthOutcome>;
+  /** 回环流程：覆盖/取消旧授权时关闭回调服务并结束待完成 promise。 */
+  cancel?: () => void;
 }
 
 export interface LoopbackStartResult {
@@ -333,53 +342,210 @@ export async function startDeviceCodeAuth(ctx: ToolCtx, account: MailAccountConf
   return started;
 }
 
+function randomBase64Url(byteLength: number): string {
+  return randomBytes(byteLength).toString('base64url');
+}
+
+function safeEqualText(a: string, b: string): boolean {
+  const left = Buffer.from(a, 'utf8');
+  const right = Buffer.from(b, 'utf8');
+  return left.length === right.length && timingSafeEqual(left, right);
+}
+
+function closeServer(server: Server): Promise<void> {
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = (): void => {
+      if (done) return;
+      done = true;
+      resolve();
+    };
+    try {
+      server.close(() => finish());
+    } catch {
+      finish();
+    }
+    try {
+      server.closeAllConnections();
+    } catch {
+      // 忽略关闭失败
+    }
+    const timer = setTimeout(finish, 500);
+    timer.unref();
+  });
+}
+
+function finishResponse(res: ServerResponse, status: number, body: string): Promise<void> {
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = (): void => {
+      if (done) return;
+      done = true;
+      resolve();
+    };
+    res.once('finish', finish);
+    res.once('close', finish);
+    try {
+      res.writeHead(status, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+      res.end(body);
+    } catch {
+      finish();
+    }
+  });
+}
+
 /**
- * 发起回环（auth code + PKCE）授权：用 MSAL acquireTokenInteractive 的 openBrowser 钩子捕获授权 URL，
- * 不自动打开浏览器，由调用方 / 宿主让用户打开。MSAL 按 preferredPort（oauth.redirectPort，缺省 0）
- * 监听 127.0.0.1 并生成 redirectUri `http://localhost:<port>`；回调收到后由结果 promise 写 token 缓存。
+ * 发起回环（auth code + PKCE）授权：
+ * - 自建 HTTP 服务监听 oauth.redirectHost（默认 127.0.0.1）与 oauth.redirectPort（0 为随机端口），
+ *   redirectUri 精确对齐 Thunderbird 注册形态 `http://<host>:<port>`（无尾部斜杠）；
+ * - 用 MSAL 手动授权码流程：getAuthCodeUrl 生成授权 URL；回调校验 state 后 acquireTokenByCode 换令牌；
+ * - 只接受一次回调，拿到 code 或错误后立即返回 HTML 并关闭服务；结果 promise 存入模块级 Map 由 poll 查询。
  */
 export async function startLoopbackAuth(ctx: ToolCtx, account: MailAccountConfig): Promise<LoopbackStartResult> {
   const settings = resolveM365OAuthSettings(ctx, account);
   const pca: PublicClientApplication = createMsalApp(settings);
-  let resolveReady!: (url: string) => void;
-  let rejectReady!: (reason: unknown) => void;
-  const ready = new Promise<string>((resolve, reject) => {
-    resolveReady = resolve;
-    rejectReady = reject;
-  });
+  const codeVerifier = randomBase64Url(32);
+  const codeChallenge = createHash('sha256').update(codeVerifier).digest('base64url');
+  const state = randomBase64Url(24);
 
-  const request: InteractiveRequest = {
-    scopes: settings.scopes,
-    // MSAL 不接受外部指定 redirectUri：按 preferredPort 监听 localhost，并生成 http://localhost:<port>。
-    preferredPort: settings.redirectPort ?? 0,
-    openBrowser: async (url: string) => {
-      resolveReady(url);
-    },
-    successTemplate: '<h1>授权完成，可关闭此页面。</h1>',
-    errorTemplate: '<h1>授权失败，请回到终端查看。</h1>',
+  let resolveOutcome!: (outcome: DeviceAuthOutcome) => void;
+  const outcomePromise = new Promise<DeviceAuthOutcome>((resolve) => {
+    resolveOutcome = resolve;
+  });
+  let settled = false;
+  const settle = (outcome: DeviceAuthOutcome): void => {
+    if (settled) return;
+    settled = true;
+    resolveOutcome(outcome);
   };
 
-  let tokenPromise: Promise<AuthenticationResult>;
+  const server = createServer();
   try {
-    tokenPromise = pca.acquireTokenInteractive(request);
+    await new Promise<void>((resolve, reject) => {
+      const onError = (err: Error): void => reject(err);
+      server.once('error', onError);
+      server.listen(settings.redirectPort ?? 0, settings.redirectHost, () => {
+        server.removeListener('error', onError);
+        resolve();
+      });
+    });
   } catch (err) {
-    throw authStartError('loopback', err);
+    await closeServer(server);
+    throw new AuthConfigError(
+      `回环回调地址监听失败（${settings.redirectHost}:${settings.redirectPort ?? 0}）：${sanitizeReason(collectErrorText(err))}。请确认 oauth.redirectHost / oauth.redirectPort 可用后重试。`,
+    );
   }
+  const address = server.address();
+  const actualPort = typeof address === 'object' && address !== null ? address.port : 0;
+  if (actualPort <= 0) {
+    await closeServer(server);
+    throw new AuthConfigError('无法分配回环回调端口，请检查 oauth.redirectHost / oauth.redirectPort 配置');
+  }
+  const redirectUri = `http://${settings.redirectHost}:${actualPort}`;
 
-  const outcomePromise = trackTokenPromise(pca, tokenPromise, settings);
-  pendingAuth.set(account.id, { method: 'loopback', outcome: outcomePromise });
+  const previous = pendingAuth.get(account.id);
+  if (previous?.cancel) previous.cancel();
 
-  void outcomePromise.then((outcome) => {
-    if (!outcome.ok) rejectReady(outcome.error);
+  let handled = false;
+  server.on('error', () => undefined);
+  server.on('request', (req, res) => {
+    void (async () => {
+      let parsed: URL;
+      try {
+        parsed = new URL(req.url ?? '/', redirectUri);
+      } catch {
+        res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' });
+        res.end('Bad request');
+        return;
+      }
+      if (req.method !== 'GET' || parsed.pathname !== '/') {
+        res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+        res.end('Not found');
+        return;
+      }
+      const isCallback =
+        parsed.searchParams.has('code') || parsed.searchParams.has('error') || parsed.searchParams.has('state');
+      if (!isCallback) {
+        res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' });
+        res.end('Bad request');
+        return;
+      }
+      if (handled) {
+        res.writeHead(409, { 'Content-Type': 'text/plain; charset=utf-8' });
+        res.end('Callback already handled');
+        return;
+      }
+      handled = true;
+
+      const returnedState = parsed.searchParams.get('state') ?? '';
+      if (!safeEqualText(returnedState, state)) {
+        await finishResponse(res, 400, '<h1>授权回调校验失败，请回到终端或工具查看。</h1>');
+        await closeServer(server);
+        settle({ ok: false, error: Object.assign(new Error('授权回调 state 校验失败'), { errorCode: 'state_mismatch' }) });
+        return;
+      }
+
+      const errorParam = parsed.searchParams.get('error');
+      if (errorParam !== null) {
+        const errorDescription = parsed.searchParams.get('error_description') ?? '';
+        const raw = errorDescription !== '' ? `${errorParam}: ${errorDescription}` : errorParam;
+        await finishResponse(res, 400, '<h1>授权失败，请回到终端或工具查看。</h1>');
+        await closeServer(server);
+        settle({ ok: false, error: Object.assign(new Error(raw), { errorCode: errorParam }) });
+        return;
+      }
+
+      const code = parsed.searchParams.get('code') ?? '';
+      if (code === '') {
+        await finishResponse(res, 400, '<h1>授权回调缺少 code，请重新发起授权。</h1>');
+        await closeServer(server);
+        settle({ ok: false, error: new Error('授权回调缺少 code') });
+        return;
+      }
+
+      await finishResponse(res, 200, '<h1>授权完成，可关闭此窗口。</h1>');
+      await closeServer(server);
+      try {
+        const tokenPromise = pca.acquireTokenByCode({
+          code,
+          scopes: settings.scopes,
+          redirectUri,
+          codeVerifier,
+        });
+        settle(await trackTokenPromise(pca, tokenPromise, settings));
+      } catch (err) {
+        settle({ ok: false, error: err });
+      }
+    })().catch((err: unknown) => {
+      settle({ ok: false, error: err });
+      void closeServer(server);
+    });
   });
 
   let authUrl: string;
   try {
-    authUrl = await ready;
+    authUrl = await pca.getAuthCodeUrl({
+      scopes: settings.scopes,
+      redirectUri,
+      codeChallenge,
+      codeChallengeMethod: 'S256',
+      state,
+      responseMode: 'query',
+    });
   } catch (err) {
-    pendingAuth.delete(account.id);
+    await closeServer(server);
+    settle({ ok: false, error: err });
     throw authStartError('loopback', err);
   }
+
+  pendingAuth.set(account.id, {
+    method: 'loopback',
+    outcome: outcomePromise,
+    cancel: () => {
+      void closeServer(server);
+      settle({ ok: false, error: Object.assign(new Error('授权已取消'), { errorCode: 'cancelled' }) });
+    },
+  });
   return { auth_url: authUrl };
 }
 

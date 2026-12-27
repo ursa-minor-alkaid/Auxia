@@ -1,5 +1,7 @@
 // Microsoft 365（IMAP + XOAUTH2）：配置 / provider 工厂与 XOAUTH2 认证 / 设备码 mail_auth 工具 / 错误区分。
+import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { createServer as createNetServer } from 'node:net';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { makeCtx } from '../core/helpers.js';
@@ -81,11 +83,15 @@ const msalMock = vi.hoisted(() => ({
   deviceDeferred: null as null | { resolve: (value: unknown) => void; reject: (reason: unknown) => void },
   deviceCalls: [] as Array<Record<string, unknown>>,
   deviceError: null as unknown,
-  interactiveCalls: [] as Array<Record<string, unknown>>,
-  interactiveDeferred: null as null | { resolve: (value: unknown) => void; reject: (reason: unknown) => void },
-  interactiveError: null as unknown,
-  interactiveUrl:
-    'https://login.microsoftonline.com/common/oauth2/v2.0/authorize?client_id=9e5f94bc-e8a4-4e73-b8be-63364c29d753&response_type=code&redirect_uri=http%3A%2F%2Flocalhost%3A54321&scope=https%3A%2F%2Foutlook.office.com%2FIMAP.AccessAsUser.All+offline_access&state=STATEVALUE1234567890abcdefghijklmnopqrstuv&code_challenge=CODE_CHALLENGE_VALUE_1234567890abcdefghijklmno&code_challenge_method=S256&response_mode=form_post',
+  authCodeUrlCalls: [] as Array<Record<string, unknown>>,
+  authCodeUrlError: null as unknown,
+  codeCalls: [] as Array<Record<string, unknown>>,
+  codeError: null as unknown,
+  codeResult: {
+    accessToken: 'LOOPBACK_ACCESS_TOKEN_SENTINEL',
+    idToken: 'LOOPBACK_ID_TOKEN_SENTINEL',
+    refreshToken: 'LOOPBACK_REFRESH_TOKEN_SENTINEL',
+  } as unknown,
   cacheSerialize: '{"AccessToken":{"fake":"CACHE_SECRET_SENTINEL"}}',
   lastConfig: null as unknown,
 }));
@@ -107,16 +113,39 @@ vi.mock('@azure/msal-node', () => ({
       });
     }
 
-    async acquireTokenInteractive(request: {
-      openBrowser: (url: string) => Promise<void>;
+    async getAuthCodeUrl(request: {
+      scopes: string[];
+      redirectUri: string;
+      codeChallenge?: string;
+      codeChallengeMethod?: string;
+      state?: string;
+      responseMode?: string;
+    }): Promise<string> {
+      msalMock.authCodeUrlCalls.push(request as unknown as Record<string, unknown>);
+      if (msalMock.authCodeUrlError) throw msalMock.authCodeUrlError;
+      const params = new URLSearchParams();
+      params.set('client_id', '9e5f94bc-e8a4-4e73-b8be-63364c29d753');
+      params.set('response_type', 'code');
+      params.set('redirect_uri', request.redirectUri);
+      params.set('scope', request.scopes.join(' '));
+      if (request.state !== undefined) params.set('state', request.state);
+      if (request.codeChallenge !== undefined) params.set('code_challenge', request.codeChallenge);
+      if (request.codeChallengeMethod !== undefined) {
+        params.set('code_challenge_method', request.codeChallengeMethod);
+      }
+      if (request.responseMode !== undefined) params.set('response_mode', request.responseMode);
+      return `https://login.microsoftonline.com/common/oauth2/v2.0/authorize?${params.toString()}`;
+    }
+
+    async acquireTokenByCode(request: {
+      code: string;
+      scopes: string[];
+      redirectUri: string;
+      codeVerifier?: string;
     }): Promise<unknown> {
-      msalMock.interactiveCalls.push(request as unknown as Record<string, unknown>);
-      if (msalMock.interactiveError) throw msalMock.interactiveError;
-      const deferred = new Promise<unknown>((resolve, reject) => {
-        msalMock.interactiveDeferred = { resolve, reject };
-      });
-      await request.openBrowser(msalMock.interactiveUrl);
-      return await deferred;
+      msalMock.codeCalls.push(request as unknown as Record<string, unknown>);
+      if (msalMock.codeError) throw msalMock.codeError;
+      return msalMock.codeResult;
     }
 
     async getAllAccounts(): Promise<unknown[]> {
@@ -147,9 +176,15 @@ function resetMocks(): void {
   msalMock.deviceCalls.length = 0;
   msalMock.deviceDeferred = null;
   msalMock.deviceError = null;
-  msalMock.interactiveCalls.length = 0;
-  msalMock.interactiveDeferred = null;
-  msalMock.interactiveError = null;
+  msalMock.authCodeUrlCalls.length = 0;
+  msalMock.authCodeUrlError = null;
+  msalMock.codeCalls.length = 0;
+  msalMock.codeError = null;
+  msalMock.codeResult = {
+    accessToken: 'LOOPBACK_ACCESS_TOKEN_SENTINEL',
+    idToken: 'LOOPBACK_ID_TOKEN_SENTINEL',
+    refreshToken: 'LOOPBACK_REFRESH_TOKEN_SENTINEL',
+  };
   msalMock.lastConfig = null;
 }
 
@@ -205,6 +240,38 @@ async function callMailAuth(
 
 function tokenFieldNames(json: Record<string, unknown>): string[] {
   return Object.keys(json).filter((key) => /token/i.test(key));
+}
+
+function parseLoopbackAuthUrl(json: Record<string, unknown>): {
+  authUrl: URL;
+  redirectUri: string;
+  state: string;
+} {
+  const authUrl = new URL(String(json.auth_url));
+  const redirectUri = authUrl.searchParams.get('redirect_uri') ?? '';
+  const state = authUrl.searchParams.get('state') ?? '';
+  return { authUrl, redirectUri, state };
+}
+
+async function sendLoopbackCallback(
+  redirectUri: string,
+  params: Record<string, string>,
+): Promise<Response> {
+  const url = new URL(redirectUri);
+  for (const [key, value] of Object.entries(params)) url.searchParams.set(key, value);
+  return await fetch(url);
+}
+
+async function freeLoopbackPort(): Promise<number> {
+  return await new Promise<number>((resolve, reject) => {
+    const server = createNetServer();
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      const address = server.address();
+      const port = typeof address === 'object' && address !== null ? address.port : 0;
+      server.close(() => resolve(port));
+    });
+  });
 }
 
 describe('m365 配置与 OAuth 参数', () => {
@@ -548,7 +615,7 @@ describe('mail_auth 设备码授权工具', () => {
     expect(blockedResult.text).toContain('回环');
   });
 
-  it('method=loopback 的 start 返回 auth_url（含 client_id/state/code_challenge）且不含任何 token', async () => {
+  it('method=loopback 的 start 返回 auth_url（redirect_uri=http://127.0.0.1:<port> 与 code_challenge）且不含 token', async () => {
     const env = makeM365Env('m365-loopback');
     const started = await callMailAuth(env.ctx, {
       action: 'start',
@@ -558,21 +625,41 @@ describe('mail_auth 设备码授权工具', () => {
     expect(started.isError).toBeUndefined();
     expect(started.json.account).toBe('m365-loopback');
     expect(started.json.method).toBe('loopback');
-    expect(started.json.auth_url).toBe(msalMock.interactiveUrl);
-    expect(String(started.json.auth_url)).toContain('client_id=9e5f94bc-e8a4-4e73-b8be-63364c29d753');
-    expect(String(started.json.auth_url)).toContain('code_challenge=CODE_CHALLENGE_VALUE_1234567890abcdefghijklmno');
+    const authUrlRaw = String(started.json.auth_url);
+    expect(authUrlRaw).toMatch(/redirect_uri=http%3A%2F%2F127\.0\.0\.1%3A\d+/);
+    expect(authUrlRaw).toContain('code_challenge=');
     expect(String(started.json.next_step)).toContain('mail_auth');
     expect(String(started.json.next_step)).toContain('method=loopback');
     expect(tokenFieldNames(started.json)).toEqual([]);
-    expect(started.text).not.toMatch(/access_token|refresh_token|id_token|accessToken|refreshToken|idToken/i);
+    expect(started.text).not.toMatch(
+      /code_verifier|access_token|refresh_token|id_token|accessToken|refreshToken|idToken/i,
+    );
     expect(started.text).not.toContain('CACHE_SECRET_SENTINEL');
 
-    const interactiveRequest = msalMock.interactiveCalls[0] as {
-      preferredPort?: number;
+    const { authUrl, redirectUri, state } = parseLoopbackAuthUrl(started.json);
+    expect(redirectUri).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/);
+    expect(redirectUri.endsWith('/')).toBe(false);
+    expect(authUrl.searchParams.get('client_id')).toBe(M365_DEFAULT_CLIENT_ID);
+    expect(authUrl.searchParams.get('code_challenge_method')).toBe('S256');
+    expect(authUrl.searchParams.get('response_mode')).toBe('query');
+    const challenge = authUrl.searchParams.get('code_challenge') ?? '';
+    expect(challenge).toMatch(/^[A-Za-z0-9_-]{43}$/);
+    expect(state).toMatch(/^[A-Za-z0-9_-]{16,}$/);
+
+    const request = msalMock.authCodeUrlCalls[0] as {
       scopes?: string[];
+      redirectUri?: string;
+      codeChallenge?: string;
+      codeChallengeMethod?: string;
+      state?: string;
+      responseMode?: string;
     };
-    expect(interactiveRequest.preferredPort).toBe(0);
-    expect(interactiveRequest.scopes).toEqual([...M365_DEFAULT_SCOPES]);
+    expect(request.scopes).toEqual([...M365_DEFAULT_SCOPES]);
+    expect(request.redirectUri).toBe(redirectUri);
+    expect(request.codeChallenge).toBe(challenge);
+    expect(request.codeChallengeMethod).toBe('S256');
+    expect(request.state).toBe(state);
+    expect(request.responseMode).toBe('query');
 
     const pending = await callMailAuth(env.ctx, {
       action: 'poll',
@@ -581,12 +668,13 @@ describe('mail_auth 设备码授权工具', () => {
     });
     expect(pending.json.status).toBe('pending');
 
-    if (!msalMock.interactiveDeferred) throw new Error('回环授权 Promise 未创建');
-    msalMock.interactiveDeferred.resolve({
-      accessToken: 'LOOPBACK_ACCESS_TOKEN_SENTINEL',
-      idToken: 'LOOPBACK_ID_TOKEN_SENTINEL',
-      refreshToken: 'LOOPBACK_REFRESH_TOKEN_SENTINEL',
+    const callbackRes = await sendLoopbackCallback(redirectUri, {
+      code: 'FAKE_AUTH_CODE_SENTINEL',
+      state,
     });
+    expect(callbackRes.status).toBe(200);
+    expect(await callbackRes.text()).toContain('授权完成，可关闭此窗口');
+
     const authorized = await callMailAuth(env.ctx, {
       action: 'poll',
       account: 'm365-loopback',
@@ -595,6 +683,7 @@ describe('mail_auth 设备码授权工具', () => {
     expect(authorized.json.status).toBe('authorized');
     expect(tokenFieldNames(authorized.json)).toEqual([]);
     for (const secret of [
+      'FAKE_AUTH_CODE_SENTINEL',
       'LOOPBACK_ACCESS_TOKEN_SENTINEL',
       'LOOPBACK_ID_TOKEN_SENTINEL',
       'LOOPBACK_REFRESH_TOKEN_SENTINEL',
@@ -602,22 +691,97 @@ describe('mail_auth 设备码授权工具', () => {
     ]) {
       expect(authorized.text).not.toContain(secret);
     }
+    expect(msalMock.codeCalls).toHaveLength(1);
+    const codeRequest = msalMock.codeCalls[0] as {
+      code?: string;
+      scopes?: string[];
+      redirectUri?: string;
+      codeVerifier?: string;
+    };
+    expect(codeRequest.code).toBe('FAKE_AUTH_CODE_SENTINEL');
+    expect(codeRequest.scopes).toEqual([...M365_DEFAULT_SCOPES]);
+    expect(codeRequest.redirectUri).toBe(redirectUri);
+    const verifier = codeRequest.codeVerifier ?? '';
+    expect(verifier.length).toBeGreaterThanOrEqual(43);
+    expect(verifier.length).toBeLessThanOrEqual(128);
+    expect(createHash('sha256').update(verifier).digest('base64url')).toBe(challenge);
     expect(existsSync(join(env.env.home, 'tokens', 'm365-loopback.json'))).toBe(true);
+
+    // 回调拿到 code 后服务已关闭，且只接受一次回调
+    await expect(
+      fetch(`${redirectUri}/?code=SECOND_CODE&state=${encodeURIComponent(state)}`),
+    ).rejects.toThrow();
+    expect(msalMock.codeCalls).toHaveLength(1);
   });
 
-  it('loopback 使用 oauth.redirectPort 作为 preferredPort；回环流程错误码也正确映射', async () => {
-    const env = makeM365Env('m365-loopback-policy', { oauth: { redirectPort: 4567 } });
+  it('回环回调 state 不一致时被拒、不换令牌并关闭服务', async () => {
+    const env = makeM365Env('m365-loopback-state');
+    const started = await callMailAuth(env.ctx, {
+      action: 'start',
+      account: 'm365-loopback-state',
+      method: 'loopback',
+    });
+    expect(started.isError).toBeUndefined();
+    const { redirectUri, state } = parseLoopbackAuthUrl(started.json);
+
+    const res = await sendLoopbackCallback(redirectUri, { code: 'SHOULD_NOT_EXCHANGE', state: 'wrong-state' });
+    expect(res.status).toBe(400);
+    expect(await res.text()).toContain('校验失败');
+    const polled = await callMailAuth(env.ctx, {
+      action: 'poll',
+      account: 'm365-loopback-state',
+      waitSeconds: 1,
+    });
+    expect(polled.json.status).toBe('failed');
+    expect(String(polled.json.message)).toContain('state');
+    expect(msalMock.codeCalls).toHaveLength(0);
+    expect(existsSync(join(env.env.home, 'tokens', 'm365-loopback-state.json'))).toBe(false);
+    await expect(
+      fetch(`${redirectUri}/?code=AGAIN&state=${encodeURIComponent(state)}`),
+    ).rejects.toThrow();
+  });
+
+  it('回环回调带 error=access_denied 时映射为 declined 且不换令牌', async () => {
+    const env = makeM365Env('m365-loopback-denied');
+    const started = await callMailAuth(env.ctx, {
+      action: 'start',
+      account: 'm365-loopback-denied',
+      method: 'loopback',
+    });
+    expect(started.isError).toBeUndefined();
+    const { redirectUri, state } = parseLoopbackAuthUrl(started.json);
+
+    const res = await sendLoopbackCallback(redirectUri, {
+      error: 'access_denied',
+      error_description: 'The user cancelled',
+      state,
+    });
+    expect(res.status).toBe(400);
+    const polled = await callMailAuth(env.ctx, {
+      action: 'poll',
+      account: 'm365-loopback-denied',
+      waitSeconds: 1,
+    });
+    expect(polled.json.status).toBe('declined');
+    expect(msalMock.codeCalls).toHaveLength(0);
+    expect(existsSync(join(env.env.home, 'tokens', 'm365-loopback-denied.json'))).toBe(false);
+  });
+
+  it('回环使用 oauth.redirectPort；换取令牌阶段错误码也正确映射（policy / redirect_mismatch）', async () => {
+    const port = await freeLoopbackPort();
+    const env = makeM365Env('m365-loopback-policy', { oauth: { redirectPort: port } });
     const started = await callMailAuth(env.ctx, {
       action: 'start',
       account: 'm365-loopback-policy',
       method: 'loopback',
     });
     expect(started.isError).toBeUndefined();
-    const request = msalMock.interactiveCalls[0] as { preferredPort?: number };
-    expect(request.preferredPort).toBe(4567);
+    const first = parseLoopbackAuthUrl(started.json);
+    expect(new URL(first.redirectUri).port).toBe(String(port));
 
-    if (!msalMock.interactiveDeferred) throw new Error('回环授权 Promise 未创建');
-    msalMock.interactiveDeferred.reject(new Error('AADSTS53003: blocked by conditional access'));
+    msalMock.codeError = new Error('AADSTS53003: blocked by conditional access');
+    const res = await sendLoopbackCallback(first.redirectUri, { code: 'POLICY_CODE', state: first.state });
+    expect(res.status).toBe(200);
     const blocked = await callMailAuth(env.ctx, {
       action: 'poll',
       account: 'm365-loopback-policy',
@@ -635,8 +799,10 @@ describe('mail_auth 设备码授权工具', () => {
       method: 'loopback',
     });
     expect(started2.isError).toBeUndefined();
-    if (!msalMock.interactiveDeferred) throw new Error('回环授权 Promise 未创建');
-    msalMock.interactiveDeferred.reject(new Error('AADSTS50011: redirect URI mismatch'));
+    const second = parseLoopbackAuthUrl(started2.json);
+    msalMock.codeError = new Error('AADSTS50011: redirect URI mismatch');
+    const res2 = await sendLoopbackCallback(second.redirectUri, { code: 'REDIRECT_CODE', state: second.state });
+    expect(res2.status).toBe(200);
     const mismatch = await callMailAuth(env2.ctx, {
       action: 'poll',
       account: 'm365-loopback-redirect',
@@ -644,6 +810,31 @@ describe('mail_auth 设备码授权工具', () => {
     });
     expect(mismatch.json.status).toBe('redirect_mismatch');
     expect(mismatch.text).toContain('设备码');
+    expect(mismatch.text).toContain('oauth.redirectHost');
+  });
+
+  it('oauth.redirectHost 生效：redirect_uri 与 auth_url 使用配置的主机', async () => {
+    const env = makeM365Env('m365-loopback-host', { oauth: { redirectHost: 'localhost' } });
+    const started = await callMailAuth(env.ctx, {
+      action: 'start',
+      account: 'm365-loopback-host',
+      method: 'loopback',
+    });
+    expect(started.isError).toBeUndefined();
+    const { redirectUri, state } = parseLoopbackAuthUrl(started.json);
+    expect(redirectUri).toMatch(/^http:\/\/localhost:\d+$/);
+    expect(String(started.json.auth_url)).toContain('redirect_uri=http%3A%2F%2Flocalhost%3A');
+    const request = msalMock.authCodeUrlCalls[0] as { redirectUri?: string };
+    expect(request.redirectUri).toBe(redirectUri);
+
+    const res = await sendLoopbackCallback(redirectUri, { code: 'HOST_CODE', state });
+    expect(res.status).toBe(200);
+    const polled = await callMailAuth(env.ctx, {
+      action: 'poll',
+      account: 'm365-loopback-host',
+      waitSeconds: 1,
+    });
+    expect(polled.json.status).toBe('authorized');
   });
 
   it('method 非法值给出明确错误', async () => {

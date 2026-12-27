@@ -38,7 +38,7 @@ async function handleMailAuth(ctx: ToolCtx, args: Record<string, unknown>): Prom
   if (actionRaw === 'start') {
     if (method === 'loopback') {
       const started = await startLoopbackAuth(ctx, account);
-      const nextStep = `请在浏览器打开 auth_url（回调地址为 http://localhost 回环地址）完成登录，然后调用 mail_auth action=poll（account=${account.id}，method=loopback）`;
+      const nextStep = `请在浏览器打开 auth_url 完成登录（回调地址为 http://127.0.0.1:<port>，可用 oauth.redirectHost 覆盖），然后调用 mail_auth action=poll（account=${account.id}，method=loopback）`;
       return { account: account.id, auth_url: started.auth_url, method: 'loopback', next_step: nextStep };
     }
     const started = await startDeviceCodeAuth(ctx, account);

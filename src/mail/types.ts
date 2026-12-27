@@ -11,6 +11,8 @@ export interface MailOAuthConfig {
   authority?: string;
   /** m365 可用：MSAL 请求的委托权限范围；默认仅 IMAP.AccessAsUser.All + offline_access。 */
   scopes?: string[];
+  /** m365 回环回调主机；默认 127.0.0.1（自建应用注册为 http://localhost 时可改为 localhost）。 */
+  redirectHost?: string;
 }
 
 export interface MailRateLimitConfig {
