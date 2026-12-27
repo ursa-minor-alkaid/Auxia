@@ -32,6 +32,11 @@ const SENSITIVE_KEY =
 // 否则 \s*[:=：] 只会绑定到最后一个备选项，其他键名（如 tokenHealth / api_key）会被误伤或漏遮。
 const QUOTED_ASSIGN_RE = new RegExp(`((?:${SENSITIVE_KEY})\\s*["']?\\s*[:=：]\\s*["'])([^"']*)(["'])`, 'gi');
 const ASSIGN_RE = new RegExp(`((?:${SENSITIVE_KEY})\\s*["']?\\s*[:=：]\\s*["']?)([^\\s"'&,;}]+)`, 'gi');
+// OAuth 授权 URL 的公开查询参数：包含 UUID / base64url 形态的值（client_id、code_challenge、state 等），
+// 不是凭据，且工具需要把授权 URL 原样交给用户打开，不能在脱敏时被遮掉。
+// 白名单只保留「用户打开授权链接所必需」的参数；code / access_token / client_secret / client_info 等一律不保护。
+const OAUTH_PUBLIC_QUERY_PARAM =
+  /([?&](?:client_id|code_challenge|code_challenge_method|domain_hint|nonce|prompt|redirect_uri|response_mode|response_type|scope|state)=)([^&#\s"']+)/gi;
 
 /**
  * 统一脱敏：用于错误信息、日志、审计 detail、工具输出。
@@ -42,6 +47,15 @@ const ASSIGN_RE = new RegExp(`((?:${SENSITIVE_KEY})\\s*["']?\\s*[:=：]\\s*["']?
 export function redact(input: unknown): string {
   let text = typeof input === 'string' ? input : input === undefined || input === null ? '' : String(input);
   if (text === '') return '';
+
+  // 先保护 OAuth 授权 URL 的公开参数值，脱敏结束后原样还原（避免 UUID / 长 base64 规则破坏授权链接）。
+  const protectedOAuthValues: string[] = [];
+  text = text.replace(OAUTH_PUBLIC_QUERY_PARAM, (match: string, prefix: string, value: string) => {
+    if (value.includes('@')) return match;
+    const index = protectedOAuthValues.length;
+    protectedOAuthValues.push(value);
+    return `${prefix}__safe${index}__`;
+  });
 
   // URL 内嵌凭据：scheme://user:pass@host
   text = text.replace(/(\b[a-z][a-z0-9+.-]*:\/\/)([^/\s:@]+):([^/\s@]+)@/gi, '$1[REDACTED]@');
@@ -62,16 +76,23 @@ export function redact(input: unknown): string {
     '[REDACTED]',
   );
   // 长 hex / base64 串与 16 位字母数字串（QQ 邮箱授权码形态）
-  text = text.replace(/[A-Za-z0-9+/=_-]{16,}/g, (token) => {
-    if (/^[0-9a-fA-F]{32,}$/.test(token)) return '[REDACTED]';
+  // 等号只作为结尾的 base64 填充，不并入串内：否则 `code=<32 位十六进制授权码>` 会被当成
+  // 一整段 `code=…`，既不是纯 hex、长度又不到 40，从而原样漏出。
+  text = text.replace(/[A-Za-z0-9+/_-]{16,}={0,2}/g, (token) => {
+    const core = token.replace(/=+$/, '');
+    if (/^[0-9a-fA-F]{32,}$/.test(core)) return '[REDACTED]';
     // 16 位串只在“数字+字母混合”或“全小写字母”（QQ 邮箱授权码形态）时遮盖，
     // 避免误伤 inboxProjectRoot 这类恰好 16 位的驼峰标识符。
-    if (/^[A-Za-z0-9]{16}$/.test(token) && (/[0-9]/.test(token) || /^[a-z]+$/.test(token))) {
+    if (/^[A-Za-z0-9]{16}$/.test(core) && (/[0-9]/.test(core) || /^[a-z]+$/.test(core))) {
       return '[REDACTED]';
     }
-    if (token.length >= 40 && /[0-9]/.test(token) && /[A-Za-z]/.test(token)) return '[REDACTED]';
+    if (core.length >= 40 && /[0-9]/.test(core) && /[A-Za-z]/.test(core)) return '[REDACTED]';
     return token;
   });
+
+  if (protectedOAuthValues.length > 0) {
+    text = text.replace(/__safe(\d+)__/g, (match: string, index: string) => protectedOAuthValues[Number(index)] ?? match);
+  }
 
   return text;
 }

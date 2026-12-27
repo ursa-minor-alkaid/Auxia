@@ -144,4 +144,23 @@ describe('denyIfUnattended 无人值守本地拒绝', () => {
     expect(sanitized.isError).toBe(true);
     expect(sanitized.content[0]?.text).not.toContain('dummyTokenValue123456');
   });
+
+  it('OAuth 授权 URL 的公开参数保留原样；同形值出现在非白名单参数名下仍被遮盖', () => {
+    const clientId = '9e5f94bc-e8a4-4e73-b8be-63364c29d753';
+    const codeChallenge = 'dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk';
+    const state = 'a1b2c3d4e5f60718293a4b5c6d7e8f90';
+    const url =
+      `https://login.microsoftonline.com/common/oauth2/v2.0/authorize?client_id=${clientId}` +
+      `&code_challenge=${codeChallenge}&code_challenge_method=S256&response_type=code` +
+      '&redirect_uri=http%3A%2F%2Flocalhost%3A53682&response_mode=query' +
+      '&scope=https%3A%2F%2Foutlook.office.com%2FIMAP.AccessAsUser.All%20offline_access' +
+      `&state=${state}`;
+    // 授权链接必须能原样交给用户打开（UUID / base64url / 长 scope 值不得被遮）。
+    expect(redact(url)).toBe(url);
+
+    // 保护只按参数名生效：同形值挂在 token= 这类敏感键下仍然必须被遮盖。
+    expect(redact(`https://example.invalid/cb?token=${state}`)).not.toContain(state);
+    // 授权码不在白名单内，不得因本次保护而被放行。
+    expect(redact(`https://example.invalid/cb?code=${state}`)).not.toContain(`code=${state}`);
+  });
 });
