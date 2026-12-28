@@ -1,14 +1,27 @@
 // QQ / IMAP：imapflow（imap.qq.com:993 SSL + 授权码），单连接、低并发、QQ 默认请求间隔 1–3 秒，支持批量拉取；
 // 遇 550 Connection frequency limited / Ip frequency limited 按独立退避参数重试而非崩溃。
 // 增量游标：UIDVALIDITY + UIDNEXT（UIDVALIDITY 变化时回退全量，已存在 msgid 跳过不重复）。
-import { ImapFlow } from 'imapflow';
+// 取信容错：批量取信有超时/取消上限；超时后已取回的邮件照常归档，慢邮件转为单封分段取信（BODY.PEEK[]<start.len>），
+// 原始字节缓存在本地临时目录、偏移写入续传状态，跨多次 mail_sync 调用续传，不因单封大邮件无限卡死。
+import {
+  appendFileSync,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs';
+import { dirname, join } from 'node:path';
+import { ImapFlow, type FetchMessageObject } from 'imapflow';
 import { resolveAccountProxy } from '../../core/config.js';
 import type { MailAccountConfig } from '../../core/config.js';
 import type { ToolCtx } from '../../tools/types.js';
 import { CredentialError, MailNetworkError, ProviderError, RefreshFailedError } from '../errors.js';
 import { M365_DEFAULT_IMAP_HOST, M365_DEFAULT_IMAP_PORT, acquireM365AccessToken } from '../m365-auth.js';
 import { readAuthCode, readRateLimitConfig } from '../secret.js';
-import type { ProviderSyncResult } from '../types.js';
+import type { PartialFetchProgress, ProviderSyncResult } from '../types.js';
 import { ingestOne, newTally, normalizeInternalDate, type MailProvider } from './types.js';
 
 export interface ImapMailboxState {
@@ -23,6 +36,25 @@ export interface ImapFetchedMessage {
   internalDate?: string;
 }
 
+export interface ImapFetchOptions {
+  /** 本次取信的超时上限（毫秒）；到点中断连接，不无限挂起 */
+  timeoutMs?: number;
+  /** 取消信号；触发后中断连接 */
+  signal?: AbortSignal;
+}
+
+export interface ImapFetchedChunk {
+  uid: number;
+  /** 邮件在服务器上不存在（FETCH 未返回该 UID） */
+  missing?: boolean;
+  /** 从请求 offset 起的原始字节；邮件不存在时为 undefined */
+  data?: Buffer;
+  /** 服务器报告的总字节数（RFC822.SIZE）；未返回时 undefined */
+  totalSize?: number;
+  /** 服务器收到时间（ISO 8601）；未返回时 undefined */
+  internalDate?: string;
+}
+
 export interface ImapApi {
   state(): Promise<ImapMailboxState>;
   /** afterUid 为 null 表示全量；否则返回 uid >= afterUid 的邮件 UID。 */
@@ -30,9 +62,32 @@ export interface ImapApi {
   /** 按服务器收到时间搜索：SINCE since / BEFORE until（日期 YYYY-MM-DD；null 表示该端不设界）。 */
   searchUids(range: { since: string | null; until: string | null }): Promise<number[]>;
   /** 批量取一批 UID 的原文与服务器收到时间（按账号 batchSize 分块请求）；缺失的 UID 不返回。 */
-  fetchMany(uids: number[]): Promise<ImapFetchedMessage[]>;
+  fetchMany(uids: number[], options?: ImapFetchOptions): Promise<ImapFetchedMessage[]>;
   fetchRaw(uid: number): Promise<Buffer>;
+  /**
+   * 分段取单封邮件的原始字节（从 offset 起最多 maxLength 字节）。可选实现；
+   * 未实现时 provider 退回 fetchMany 整封取信（测试里的 fake 可不实现）。
+   */
+  fetchRange?(
+    uid: number,
+    offset: number,
+    maxLength: number,
+    options?: ImapFetchOptions,
+  ): Promise<ImapFetchedChunk>;
   close(): Promise<void>;
+}
+
+/** 取信被超时/取消中断：连接已主动断开；fetched 是中断前已完整取回的邮件。 */
+export class ImapFetchInterruptedError extends Error {
+  readonly reason: 'timeout' | 'aborted';
+  readonly fetched: ImapFetchedMessage[];
+
+  constructor(reason: 'timeout' | 'aborted', fetched: ImapFetchedMessage[] = []) {
+    super(reason === 'timeout' ? 'IMAP 取信超时，已中断本次请求' : 'IMAP 取信已取消');
+    this.name = 'ImapFetchInterruptedError';
+    this.reason = reason;
+    this.fetched = fetched;
+  }
 }
 
 export function isFrequencyLimitedError(err: unknown): boolean {
@@ -200,6 +255,58 @@ export class RealImapApi implements ImapApi {
     }
   }
 
+  /** 立即断开连接（不等待 LOGOUT）：用于超时/取消时打断正在进行的 FETCH。 */
+  private abortConnection(client: ImapFlow): void {
+    if (this.client === client) this.client = null;
+    try {
+      client.close();
+    } catch {
+      // 忽略关闭失败
+    }
+  }
+
+  /** 让取信操作与超时/取消信号竞速；中断时主动关闭连接并抛出 ImapFetchInterruptedError。 */
+  private async raceWithInterrupt<T>(
+    client: ImapFlow,
+    operation: Promise<T>,
+    options: ImapFetchOptions | undefined,
+    makeError: (reason: 'timeout' | 'aborted') => ImapFetchInterruptedError,
+  ): Promise<T> {
+    const timeoutMs = options?.timeoutMs;
+    const signal = options?.signal;
+    if (signal?.aborted === true) {
+      const error = makeError('aborted');
+      this.abortConnection(client);
+      operation.catch(() => undefined);
+      throw error;
+    }
+    const hasTimeout = timeoutMs !== undefined && Number.isFinite(timeoutMs) && timeoutMs > 0;
+    if (!hasTimeout && signal === undefined) return operation;
+    let timer: NodeJS.Timeout | undefined;
+    let onAbort: (() => void) | undefined;
+    try {
+      return await new Promise<T>((resolve, reject) => {
+        operation.then(resolve, reject);
+        if (hasTimeout) {
+          timer = setTimeout(() => {
+            reject(makeError('timeout'));
+            this.abortConnection(client);
+          }, timeoutMs);
+        }
+        if (signal) {
+          onAbort = () => {
+            reject(makeError('aborted'));
+            this.abortConnection(client);
+          };
+          signal.addEventListener('abort', onAbort, { once: true });
+        }
+      });
+    } finally {
+      if (timer) clearTimeout(timer);
+      if (signal && onAbort) signal.removeEventListener('abort', onAbort);
+    }
+  }
+
   private async connectWithAuth(auth: { pass: string } | { accessToken: string }): Promise<ImapFlow> {
     const client = new ImapFlow({
       host: this.host,
@@ -278,7 +385,8 @@ export class RealImapApi implements ImapApi {
       if (
         err instanceof CredentialError ||
         err instanceof RefreshFailedError ||
-        err instanceof MailNetworkError
+        err instanceof MailNetworkError ||
+        err instanceof ImapFetchInterruptedError
       ) {
         throw err;
       }
@@ -337,28 +445,87 @@ export class RealImapApi implements ImapApi {
     });
   }
 
-  async fetchMany(uids: number[]): Promise<ImapFetchedMessage[]> {
+  async fetchMany(uids: number[], options?: ImapFetchOptions): Promise<ImapFetchedMessage[]> {
     const unique = Array.from(new Set(uids)).filter((uid) => Number.isFinite(uid));
     const out: ImapFetchedMessage[] = [];
+    const deadline = options?.timeoutMs !== undefined ? Date.now() + options.timeoutMs : undefined;
     for (let offset = 0; offset < unique.length; offset += this.batchSize) {
+      if (options?.signal?.aborted === true) {
+        throw new ImapFetchInterruptedError('aborted', [...out]);
+      }
+      let remainingMs: number | undefined;
+      if (deadline !== undefined) {
+        remainingMs = deadline - Date.now();
+        if (remainingMs <= 0) throw new ImapFetchInterruptedError('timeout', [...out]);
+      }
       const chunk = unique.slice(offset, offset + this.batchSize);
       const fetched = await this.runRequest(async (client) => {
-        const results: ImapFetchedMessage[] = [];
-        for await (const msg of client.fetch(
-          chunk.join(','),
-          { uid: true, source: true, internalDate: true },
-          { uid: true },
-        )) {
-          if (!msg || typeof msg.uid !== 'number' || !msg.source) continue;
-          const raw = Buffer.isBuffer(msg.source) ? msg.source : Buffer.from(msg.source);
-          const internalDate = normalizeInternalDate(msg.internalDate);
-          results.push(internalDate !== undefined ? { uid: msg.uid, raw, internalDate } : { uid: msg.uid, raw });
-        }
-        return results;
+        const collected: ImapFetchedMessage[] = [];
+        const iterate = (async (): Promise<ImapFetchedMessage[]> => {
+          for await (const msg of client.fetch(
+            chunk.join(','),
+            { uid: true, source: true, internalDate: true },
+            { uid: true },
+          )) {
+            if (!msg || typeof msg.uid !== 'number' || !msg.source) continue;
+            const raw = Buffer.isBuffer(msg.source) ? msg.source : Buffer.from(msg.source);
+            const internalDate = normalizeInternalDate(msg.internalDate);
+            collected.push(internalDate !== undefined ? { uid: msg.uid, raw, internalDate } : { uid: msg.uid, raw });
+          }
+          return collected;
+        })();
+        return this.raceWithInterrupt(
+          client,
+          iterate,
+          remainingMs !== undefined || options?.signal !== undefined
+            ? {
+                ...(remainingMs !== undefined ? { timeoutMs: remainingMs } : {}),
+                ...(options?.signal !== undefined ? { signal: options.signal } : {}),
+              }
+            : undefined,
+          (reason) => new ImapFetchInterruptedError(reason, [...out, ...collected]),
+        );
       });
       out.push(...fetched);
     }
     return out;
+  }
+
+  async fetchRange(
+    uid: number,
+    offset: number,
+    maxLength: number,
+    options?: ImapFetchOptions,
+  ): Promise<ImapFetchedChunk> {
+    if (!Number.isFinite(offset) || offset < 0 || !Number.isFinite(maxLength) || maxLength <= 0) {
+      throw new ProviderError('IMAP 分段取信参数不合法');
+    }
+    return this.runRequest(async (client) => {
+      const query = {
+        uid: true,
+        internalDate: true,
+        size: true,
+        source: { start: offset, maxLength },
+      };
+      const pending = client.fetchOne(String(uid), query, { uid: true });
+      const msg: FetchMessageObject | false = await this.raceWithInterrupt(
+        client,
+        pending,
+        options,
+        (reason) => new ImapFetchInterruptedError(reason),
+      );
+      if (!msg) return { uid, missing: true };
+      const data = msg.source !== undefined ? (Buffer.isBuffer(msg.source) ? msg.source : Buffer.from(msg.source)) : undefined;
+      const totalSize =
+        typeof msg.size === 'number' && Number.isFinite(msg.size) && msg.size >= 0 ? msg.size : undefined;
+      const internalDate = normalizeInternalDate(msg.internalDate);
+      return {
+        uid,
+        ...(data !== undefined ? { data } : {}),
+        ...(totalSize !== undefined ? { totalSize } : {}),
+        ...(internalDate !== undefined ? { internalDate } : {}),
+      };
+    });
   }
 
   async fetchRaw(uid: number): Promise<Buffer> {
@@ -392,6 +559,16 @@ function parseCursor(cursor: Record<string, unknown> | null): { uidvalidity: num
   return { uidvalidity, uidnext };
 }
 
+interface ImapPartialState {
+  uid: number;
+  /** 已缓存到本地分段文件的原始字节数 */
+  offset: number;
+  /** 服务器报告的总字节数（RFC822.SIZE）；未知时缺省 */
+  totalSize?: number;
+  /** 服务器收到时间（ISO 8601）；未知时缺省 */
+  internalDate?: string;
+}
+
 interface ImapSyncState {
   v: 1;
   mode: 'full' | 'incremental';
@@ -402,6 +579,34 @@ interface ImapSyncState {
   /** 已列举但尚未处理完的 UID */
   pendingUids: number[];
   listingDone: boolean;
+  /** 正在分段取信的大邮件进度（对应 pendingUids[0]） */
+  partial?: ImapPartialState;
+}
+
+/** 分段取信每块请求的字节数：小到单块能在一次调用的预算内完成，又能减少往返次数。 */
+export const IMAP_PARTIAL_CHUNK_BYTES = 64 * 1024;
+/** 批量取信的软超时：到点中断并为慢邮件切换到分段取信，给同一次调用留出继续分段取信的时间。 */
+export const IMAP_BATCH_FETCH_TIMEOUT_MS = 10_000;
+/** 剩余时间不足该值就不再发起新的分段请求。 */
+const IMAP_PARTIAL_MIN_REMAINING_MS = 1_000;
+
+function parsePartialState(raw: unknown): ImapPartialState | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const record = raw as Record<string, unknown>;
+  if (typeof record.uid !== 'number' || !Number.isFinite(record.uid)) return undefined;
+  if (typeof record.offset !== 'number' || !Number.isFinite(record.offset) || record.offset < 0) return undefined;
+  const totalSize =
+    typeof record.totalSize === 'number' && Number.isFinite(record.totalSize) && record.totalSize >= 0
+      ? record.totalSize
+      : undefined;
+  const internalDate =
+    typeof record.internalDate === 'string' && record.internalDate !== '' ? record.internalDate : undefined;
+  return {
+    uid: record.uid,
+    offset: record.offset,
+    ...(totalSize !== undefined ? { totalSize } : {}),
+    ...(internalDate !== undefined ? { internalDate } : {}),
+  };
 }
 
 function parseImapState(raw: Record<string, unknown> | null): ImapSyncState | null {
@@ -417,6 +622,7 @@ function parseImapState(raw: Record<string, unknown> | null): ImapSyncState | nu
     raw.window && typeof raw.window === 'object' && !Array.isArray(raw.window)
       ? (raw.window as Record<string, unknown>)
       : {};
+  const partial = parsePartialState(raw.partial);
   return {
     v: 1,
     mode: raw.mode,
@@ -429,14 +635,53 @@ function parseImapState(raw: Record<string, unknown> | null): ImapSyncState | nu
     },
     pendingUids,
     listingDone: true,
+    ...(partial !== undefined ? { partial } : {}),
   };
+}
+
+function accountFileKey(accountId: string): string {
+  return accountId.replace(/[^A-Za-z0-9._-]/g, '_');
+}
+
+function partialFilePath(
+  ctx: ToolCtx,
+  account: MailAccountConfig,
+  uidvalidity: number,
+  uid: number,
+): string {
+  return join(ctx.paths.home.root, 'mail-partial', `${accountFileKey(account.id)}-${uidvalidity}-${uid}.part`);
+}
+
+function removeFileQuietly(filePath: string): void {
+  try {
+    if (existsSync(filePath)) unlinkSync(filePath);
+  } catch {
+    // 忽略清理失败
+  }
+}
+
+/** 清掉该账号遗留的分段缓存（保留当前续传引用的那一个文件）。 */
+function cleanupStalePartials(ctx: ToolCtx, account: MailAccountConfig, keepPath: string | undefined): void {
+  const dir = join(ctx.paths.home.root, 'mail-partial');
+  const prefix = `${accountFileKey(account.id)}-`;
+  try {
+    if (!existsSync(dir)) return;
+    for (const name of readdirSync(dir)) {
+      if (!name.startsWith(prefix)) continue;
+      const full = join(dir, name);
+      if (keepPath !== undefined && full === keepPath) continue;
+      removeFileQuietly(full);
+    }
+  } catch {
+    // 忽略目录读取失败
+  }
 }
 
 /** 纯逻辑 provider：可注入 fake ImapApi 做 UIDVALIDITY 变化回退全量测试。m365 复用同一管线。 */
 export function createImapProvider(api: ImapApi, providerKind: 'imap' | 'm365' = 'imap'): MailProvider {
   return {
     provider: providerKind,
-    async sync({ account, cursor, ingest, isArchived, window, budget, signal, checkpoint }): Promise<ProviderSyncResult> {
+    async sync({ account, ctx, cursor, ingest, isArchived, window, budget, signal, checkpoint }): Promise<ProviderSyncResult> {
       const tally = newTally();
       const processedBefore = checkpoint?.processedBefore ?? 0;
       let processedRun = 0;
@@ -455,8 +700,15 @@ export function createImapProvider(api: ImapApi, providerKind: 'imap' | 'm365' =
         processedRun += 1;
         return true;
       };
+      /** 已取回邮件的归档计数：超时不能把已下载的邮件丢掉重下（只受数量上限约束）。 */
+      const consumeFetched = (): boolean => {
+        if (budget && !budget.consumeFetched()) return false;
+        processedRun += 1;
+        return true;
+      };
+      // 每处理完一封就落检查点：中途异常或超时不会丢掉已归档的进度。
       const afterOne = (): void => {
-        if (processedRun > 0 && processedRun % 20 === 0) saveState();
+        if (processedRun > 0) saveState();
       };
       const stopped = (): boolean => Boolean(signal?.aborted) || budget?.exhausted() === true;
 
@@ -465,6 +717,7 @@ export function createImapProvider(api: ImapApi, providerKind: 'imap' | 'm365' =
         const loaded = parseImapState(checkpoint?.load() ?? null);
         if (loaded && loaded.uidvalidity === state.uidvalidity) {
           st = { ...loaded, uidvalidity: state.uidvalidity, uidnext: state.uidnext };
+          if (st.partial && (st.pendingUids[0] !== st.partial.uid || !api.fetchRange)) delete st.partial;
         } else {
           const prev = parseCursor(cursor);
           let mode: 'full' | 'incremental' = 'full';
@@ -502,8 +755,23 @@ export function createImapProvider(api: ImapApi, providerKind: 'imap' | 'm365' =
           saveState();
         }
 
+        // 清掉上次遗留、不再被当前续传引用的分段缓存文件
+        cleanupStalePartials(
+          ctx,
+          account,
+          st.partial ? partialFilePath(ctx, account, st.uidvalidity, st.partial.uid) : undefined,
+        );
+
         const batchSize = readRateLimitConfig(account).batchSize;
         const remoteIdFor = (uid: number): string => `${st!.uidvalidity}:${uid}`;
+        const partialProgress = (): PartialFetchProgress | undefined =>
+          st?.partial
+            ? {
+                uid: st.partial.uid,
+                received_bytes: st.partial.offset,
+                total_bytes: st.partial.totalSize ?? null,
+              }
+            : undefined;
 
         while (st.pendingUids.length > 0) {
           if (stopped()) break;
@@ -512,80 +780,258 @@ export function createImapProvider(api: ImapApi, providerKind: 'imap' | 'm365' =
           if (isArchived?.(remoteIdFor(firstUid))) {
             if (!consumeOne()) break;
             st.pendingUids.shift();
+            if (st.partial?.uid === firstUid) {
+              removeFileQuietly(partialFilePath(ctx, account, st.uidvalidity, firstUid));
+              delete st.partial;
+            }
             tally.preSkipped += 1;
             afterOne();
             continue;
           }
+
+          // 分段取信：处理上次中断的大邮件，每块落盘并保存偏移，预算用尽后下次调用从 offset 续传
+          if (st.partial && (st.partial.uid !== firstUid || !api.fetchRange)) delete st.partial;
+          if (st.partial) {
+            const partial = st.partial;
+            const filePath = partialFilePath(ctx, account, st.uidvalidity, partial.uid);
+            if (partial.offset > 0) {
+              let sizeOk = false;
+              try {
+                sizeOk = existsSync(filePath) && statSync(filePath).size === partial.offset;
+              } catch {
+                sizeOk = false;
+              }
+              if (!sizeOk) {
+                // 本地缓存与偏移不一致：从头重新分段
+                partial.offset = 0;
+                removeFileQuietly(filePath);
+              }
+            } else {
+              removeFileQuietly(filePath);
+            }
+
+            let stopSync = false;
+            let missing = false;
+            let readyRaw: Buffer | undefined;
+            let readyFromFile = false;
+            while (!stopSync) {
+              if (signal?.aborted === true) {
+                stopSync = true;
+                break;
+              }
+              if (budget) {
+                if (
+                  budget.exhausted() ||
+                  budget.remainingMs() < IMAP_PARTIAL_MIN_REMAINING_MS ||
+                  budget.remainingMessages() <= 0
+                ) {
+                  stopSync = true;
+                  break;
+                }
+              }
+              const timeoutMs = budget ? budget.remainingMs() : undefined;
+              let chunk: ImapFetchedChunk;
+              try {
+                chunk = await api.fetchRange!(partial.uid, partial.offset, IMAP_PARTIAL_CHUNK_BYTES, {
+                  ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+                  ...(signal !== undefined ? { signal } : {}),
+                });
+              } catch (err) {
+                if (err instanceof ImapFetchInterruptedError) {
+                  stopSync = true;
+                  break;
+                }
+                // 其它错误（续期失败/网络/凭据）：保留已缓存的分段与偏移，交给 sync 层报错
+                saveState();
+                throw err;
+              }
+              const data = chunk.data;
+              if (chunk.missing === true || data === undefined || data.length === 0) {
+                if (chunk.missing !== true && partial.offset > 0) {
+                  // 服务器返回空片段（通常表示偏移已到末尾）：用已缓存分段完成整封
+                  readyFromFile = true;
+                  break;
+                }
+                missing = true;
+                break;
+              }
+              if (chunk.totalSize !== undefined) partial.totalSize = chunk.totalSize;
+              if (chunk.internalDate !== undefined && partial.internalDate === undefined) {
+                partial.internalDate = chunk.internalDate;
+              }
+              const totalSize = partial.totalSize;
+              // 服务器忽略分段参数直接返回了整封邮件：直接按整封处理，避免拼出重复前缀
+              const wholeMessageReturned =
+                data.length > IMAP_PARTIAL_CHUNK_BYTES ||
+                (partial.offset > 0 && totalSize !== undefined && data.length >= totalSize);
+              if (wholeMessageReturned) {
+                readyRaw = data;
+                break;
+              }
+              const nextOffset = partial.offset + data.length;
+              const isComplete =
+                (totalSize !== undefined && nextOffset >= totalSize) ||
+                (totalSize === undefined && data.length < IMAP_PARTIAL_CHUNK_BYTES);
+              if (isComplete) {
+                if (partial.offset === 0) {
+                  readyRaw = data;
+                } else {
+                  try {
+                    appendFileSync(filePath, data, { mode: 0o600 });
+                  } catch {
+                    throw new ProviderError('大邮件分段缓存写入失败，请检查磁盘与权限');
+                  }
+                  readyFromFile = true;
+                }
+                break;
+              }
+              try {
+                mkdirSync(dirname(filePath), { recursive: true });
+                writeFileSync(filePath, data, { flag: 'a', mode: 0o600 });
+              } catch {
+                throw new ProviderError('大邮件分段缓存写入失败，请检查磁盘与权限');
+              }
+              partial.offset = nextOffset;
+              // 每块都落检查点：进程中断/宿主超时后也不会丢掉已下载的部分
+              saveState();
+            }
+
+            if (missing) {
+              removeFileQuietly(filePath);
+              delete st.partial;
+              if (!consumeFetched()) {
+                stopSync = true;
+              } else {
+                st.pendingUids.shift();
+                afterOne();
+              }
+              if (stopSync) break;
+              continue;
+            }
+            if (readyRaw !== undefined || readyFromFile) {
+              if (!consumeFetched()) {
+                // 数量预算已满（进入分段循环前已确认有名额，理论上不会发生）：重置分段下次重来
+                partial.offset = 0;
+                removeFileQuietly(filePath);
+                saveState();
+                stopSync = true;
+              } else {
+                let raw: Buffer;
+                try {
+                  raw = readyFromFile ? readFileSync(filePath) : readyRaw!;
+                } catch {
+                  throw new ProviderError('大邮件分段缓存读取失败，请检查磁盘与权限');
+                }
+                const internalDate = partial.internalDate;
+                removeFileQuietly(filePath);
+                delete st.partial;
+                try {
+                  await ingestOne(ingest, `uid:${partial.uid}`, raw, tally, {
+                    remoteId: remoteIdFor(partial.uid),
+                    ...(internalDate !== undefined ? { internalDate } : {}),
+                  });
+                } catch (err) {
+                  if (err instanceof RefreshFailedError) {
+                    saveState();
+                    throw err;
+                  }
+                  tally.checked += 1;
+                  tally.failed += 1;
+                }
+                st.pendingUids.shift();
+                afterOne();
+              }
+              if (stopSync) break;
+              continue;
+            }
+            // 预算/信号中断：保存当前分段进度，等待下次调用从 offset 续传
+            saveState();
+            if (stopSync) break;
+            continue;
+          }
+
           if (budget && budget.remainingMessages() <= 0) break;
 
-          // 从队首收集最多 batchSize 个未归档 UID；途中遇到已归档的逐个移除并计数
+          // 从队首收集最多 batchSize 个未归档 UID（仍留在 pendingUids 中，处理成功后才逐个移除，保证检查点一致）
           const batch: number[] = [];
           let stoppedScan = false;
-          while (batch.length < batchSize && st.pendingUids.length > 0) {
-            const uid = st.pendingUids[0]!;
+          let scan = 0;
+          while (batch.length < batchSize && scan < st.pendingUids.length) {
+            const uid = st.pendingUids[scan]!;
             if (isArchived?.(remoteIdFor(uid))) {
               if (!consumeOne()) {
                 stoppedScan = true;
                 break;
               }
-              st.pendingUids.shift();
+              st.pendingUids.splice(scan, 1);
               tally.preSkipped += 1;
               afterOne();
               continue;
             }
             batch.push(uid);
-            st.pendingUids.shift();
+            scan += 1;
           }
           if (stoppedScan || batch.length === 0) break;
-          // 预取前按剩余数量预算截断（截断的 UID 放回队首，不丢）
+          // 预取前按剩余数量预算截断（未纳入本批的 UID 留在队列里）
           if (budget) {
             const remaining = budget.remainingMessages();
-            if (remaining <= 0) {
-              st.pendingUids = [...batch, ...st.pendingUids];
-              break;
-            }
-            if (batch.length > remaining) {
-              const overflow = batch.splice(remaining);
-              st.pendingUids = [...overflow, ...st.pendingUids];
-            }
+            if (remaining <= 0) break;
+            if (batch.length > remaining) batch.length = remaining;
           }
-          if (stopped()) {
-            st.pendingUids = [...batch, ...st.pendingUids];
-            break;
-          }
+          if (stopped()) break;
 
           let fetched: ImapFetchedMessage[];
+          let interrupted: ImapFetchInterruptedError | undefined;
           try {
-            fetched = await api.fetchMany(batch);
+            const remainingBudgetMs = budget ? budget.remainingMs() : undefined;
+            const timeoutMs =
+              remainingBudgetMs !== undefined ? Math.min(remainingBudgetMs, IMAP_BATCH_FETCH_TIMEOUT_MS) : undefined;
+            fetched = await api.fetchMany(batch, {
+              ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+              ...(signal !== undefined ? { signal } : {}),
+            });
           } catch (err) {
-            if (err instanceof RefreshFailedError) {
-              // 未处理完：把本批放回队首，保存后抛出
-              st.pendingUids = [...batch, ...st.pendingUids];
+            if (err instanceof ImapFetchInterruptedError) {
+              // 批量取信超时/取消：保留已完整取回的邮件，剩余 UID 交给分段取信续传
+              interrupted = err;
+              fetched = err.fetched;
+            } else if (err instanceof RefreshFailedError) {
               saveState();
               throw err;
-            }
-            for (const _uid of batch) {
-              if (!consumeOne()) {
-                // 预算/信号在失败计数过程中耗尽：把尚未计数的 UID 放回队首
-                const done = batch.indexOf(_uid);
-                st.pendingUids = [...batch.slice(done), ...st.pendingUids];
-                break;
+            } else if (signal?.aborted === true || budget?.exhausted() === true) {
+              // 普通错误发生在预算/取消之后：按未完成留在队列，下轮重试
+              saveState();
+              break;
+            } else {
+              for (let index = 0; index < batch.length; index += 1) {
+                if (!consumeFetched()) break;
+                st.pendingUids.shift();
+                tally.checked += 1;
+                tally.failed += 1;
+                afterOne();
               }
-              tally.checked += 1;
-              tally.failed += 1;
-              afterOne();
+              continue;
             }
-            continue;
           }
 
           const byUid = new Map(fetched.map((message) => [message.uid, message]));
-          const pendingBatch = [...batch];
-          while (pendingBatch.length > 0) {
-            const uid = pendingBatch[0]!;
-            if (!consumeOne()) break;
-            pendingBatch.shift();
+          let unprocessedIndex = -1;
+          for (let index = 0; index < batch.length; index += 1) {
+            const uid = batch[index]!;
             const message = byUid.get(uid);
+            // 取信被中断时，没取回的 UID 留在队列里，不记为失败
+            if (interrupted && !message) {
+              unprocessedIndex = index;
+              break;
+            }
+            // 取回后即使已超出时间预算也要归档（consumeFetched 只受数量上限约束）
+            if (!consumeFetched()) {
+              unprocessedIndex = index;
+              break;
+            }
             if (!message) {
+              // 服务器已不存在的 UID：按已处理计
+              st.pendingUids.shift();
               afterOne();
               continue;
             }
@@ -596,19 +1042,34 @@ export function createImapProvider(api: ImapApi, providerKind: 'imap' | 'm365' =
               });
             } catch (err) {
               if (err instanceof RefreshFailedError) {
-                st.pendingUids = [uid, ...pendingBatch, ...st.pendingUids];
                 saveState();
                 throw err;
               }
               tally.checked += 1;
               tally.failed += 1;
             }
+            st.pendingUids.shift();
             afterOne();
           }
-          // 本批尚未处理的 UID 放回队首（预算/信号中断时保留）
-          if (pendingBatch.length > 0) {
-            st.pendingUids = [...pendingBatch, ...st.pendingUids];
+          if (unprocessedIndex >= 0) {
+            const nextUid = batch[unprocessedIndex]!;
+            if (interrupted && !byUid.has(nextUid) && api.fetchRange) {
+              // 慢邮件下一轮直接走分段取信（从 0 开始），避免再次整封超时
+              st.partial = { uid: nextUid, offset: 0 };
+              saveState();
+              // 批量取信超时短于整次调用预算时，同一次调用里就能先取几块
+              if (!stopped() && (budget ? budget.remainingMs() >= IMAP_PARTIAL_MIN_REMAINING_MS : true)) {
+                continue;
+              }
+            } else {
+              saveState();
+            }
             break;
+          }
+          if (interrupted) {
+            saveState();
+            if (stopped()) break;
+            continue;
           }
         }
 
@@ -630,6 +1091,7 @@ export function createImapProvider(api: ImapApi, providerKind: 'imap' | 'm365' =
           };
         }
         saveState();
+        const partial = partialProgress();
         return {
           mode: st.mode,
           cursor: { uidvalidity: st.uidvalidity, uidnext: st.uidnext },
@@ -643,6 +1105,7 @@ export function createImapProvider(api: ImapApi, providerKind: 'imap' | 'm365' =
           complete: false,
           processed: processedRun,
           remaining: st.pendingUids.length,
+          ...(partial !== undefined ? { partial } : {}),
         };
       } finally {
         await api.close().catch(() => undefined);

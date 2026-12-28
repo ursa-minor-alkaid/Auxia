@@ -207,6 +207,13 @@ export async function syncMail(ctx: ToolCtx, arg?: unknown, req?: ToolReq): Prom
           if (callProcessed % 20 === 0) req?.onProgress?.(callProcessed);
           return true;
         },
+        consumeFetched: () => {
+          if (used >= maxMessages) return false;
+          used += 1;
+          callProcessed += 1;
+          if (callProcessed % 20 === 0) req?.onProgress?.(callProcessed);
+          return true;
+        },
       };
 
       try {
@@ -262,6 +269,7 @@ export async function syncMail(ctx: ToolCtx, arg?: unknown, req?: ToolReq): Prom
         summary.completed = complete;
         summary.processed = processed;
         summary.remaining = remaining;
+        if (result.partial !== undefined) summary.partial = result.partial;
 
         if (!complete) {
           const cancelled = Boolean(req?.signal?.aborted);

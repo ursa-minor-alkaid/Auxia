@@ -135,6 +135,15 @@ export interface EffectiveSyncWindow extends SyncWindow {
   until_source: 'call' | 'config' | null;
 }
 
+/** 正在分段续传的大邮件进度（IMAP 管线：慢邮件按块取回并跨调用续传；没有则为空）。 */
+export interface PartialFetchProgress {
+  uid: number;
+  /** 已落盘的原始字节数 */
+  received_bytes: number;
+  /** 服务器报告的总字节数（未知时为 null） */
+  total_bytes: number | null;
+}
+
 export interface ProviderSyncResult {
   mode: 'full' | 'incremental';
   cursor: Record<string, unknown>;
@@ -154,6 +163,8 @@ export interface ProviderSyncResult {
   processed?: number;
   /** 剩余待处理数（可知时；null 表示未知或已完成） */
   remaining?: number | null;
+  /** 正在分段续传的大邮件进度（没有则为空） */
+  partial?: PartialFetchProgress;
 }
 
 export interface AccountSyncSummary {
@@ -177,6 +188,8 @@ export interface AccountSyncSummary {
   processed: number;
   /** 剩余待处理数（可知时；null 表示未知或已完成） */
   remaining: number | null;
+  /** 正在分段续传的大邮件进度（没有则为空） */
+  partial?: PartialFetchProgress;
   /** 未完成原因：调用时长 / 数量预算用尽，被取消，或未轮到 */
   incomplete_reason?: 'budget' | 'cancelled' | 'not_processed';
   error?: string;

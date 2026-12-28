@@ -216,7 +216,7 @@ The detailed progress log, the real-machine acceptance checklist and known issue
 | [01-需求基线.md](docs/01-需求基线.md) | Decision ledger D1–D36, acceptance points for the five requirements, capability contracts C1–C8, explicit non-goals | **Before development**; the single source of truth |
 | [02-架构方案.md](docs/02-架构方案.md) | Directory layout (two servers / two artifacts), tool list (14 + 5), host access configuration, technology choices, milestones, open questions | **Before development** |
 | [03-开发任务书.md](docs/03-开发任务书.md) | Scope, hard constraints, acceptance criteria, prohibitions, reporting format | First when taking over development |
-| [04-经验与避坑清单.md](docs/04-经验与避坑清单.md) | Research pitfalls, technical pitfalls B1–B32, process lessons | **Skim before writing code** |
+| [04-经验与避坑清单.md](docs/04-经验与避坑清单.md) | Research pitfalls, technical pitfalls B1–B33, process lessons | **Skim before writing code** |
 | [05-1.5阶段方案.md](docs/05-1.5阶段方案.md) | Phase 1.5 plan (standalone memory server, direct memory writes, hand-delivered chat transcripts) | Implementation and acceptance basis for this phase |
 | [05-MVP修订方案.md](docs/05-MVP修订方案.md) | Historical plan record (2026-12-26 MVP revision) | Where it conflicts with the baseline, 01–04 and 05-1.5 win |
 | [99-变更记录.md](docs/99-变更记录.md) | Change log of the requirement and architecture documents | When you wonder "why is it this way" |

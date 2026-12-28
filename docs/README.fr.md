@@ -135,7 +135,7 @@ Le journal de progression détaillé, la liste de contrôle d'acceptation sur ma
 | [01-需求基线.md](01-需求基线.md) | Registre des décisions D1–D36, points d'acceptation des cinq exigences, contrats de capacité C1–C8, non-objectifs explicites | **Avant le développement** ; la source de vérité unique |
 | [02-架构方案.md](02-架构方案.md) | Arborescence (deux serveurs / deux artefacts), liste des outils (14 + 5), configuration d'accès des hôtes, choix technologiques, jalons, questions ouvertes | **Avant le développement** |
 | [03-开发任务书.md](03-开发任务书.md) | Périmètre, contraintes strictes, critères d'acceptation, interdictions, format de compte rendu | En premier lors de la reprise du développement |
-| [04-经验与避坑清单.md](04-经验与避坑清单.md) | Pièges de la recherche, pièges techniques B1–B32, enseignements de processus | **À parcourir avant d'écrire du code** |
+| [04-经验与避坑清单.md](04-经验与避坑清单.md) | Pièges de la recherche, pièges techniques B1–B33, enseignements de processus | **À parcourir avant d'écrire du code** |
 | [05-1.5阶段方案.md](05-1.5阶段方案.md) | Plan de la phase 1.5 (serveur mémoire autonome, écriture directe en mémoire, extraits de conversation remis manuellement) | Base d'implémentation et d'acceptation de cette phase |
 | [05-MVP修订方案.md](05-MVP修订方案.md) | Enregistrement historique du plan (révision MVP du 2026-12-26) | En cas de conflit avec la base de référence, 01–04 et 05-1.5 l'emportent |
 | [99-变更记录.md](99-变更记录.md) | Journal des modifications des documents d'exigences et d'architecture | Quand vous vous demandez « pourquoi c'est ainsi » |

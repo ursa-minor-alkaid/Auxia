@@ -12,8 +12,13 @@ export interface SyncBudget {
   exhausted(): boolean;
   /** 本批次已处理邮件数 */
   usedMessages(): number;
-  /** 消耗一封处理名额；预算已用尽返回 false */
+  /** 消耗一封处理名额；数量或时间预算已用尽返回 false */
   tryConsume(): boolean;
+  /**
+   * 已取回本地的邮件归档计数：只受数量上限约束，不受时间预算影响。
+   * 时间预算用于限制「是否还能发起新的取信请求」，已经下载完成的邮件不能因超预算被丢弃重下。
+   */
+  consumeFetched(): boolean;
 }
 
 export interface SyncCheckpointSave {
