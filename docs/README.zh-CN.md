@@ -70,6 +70,8 @@ Auxia/
 ├── LICENSE                     # MIT + NO CLAUDE License（MITNC-1.0）
 ├── package.json  tsconfig.json  vitest.config.ts
 ├── scripts/build.mjs           # esbuild 单文件 + Node SEA 打包（两个产物）
+├── scripts/package-release.mjs # Release zip（两个 exe + docs）与 SHA256SUMS
+├── .github/workflows/          # release.yml：windows-latest 构建 → 冒烟 → 发布 GitHub Release
 ├── src/                        # 行政助手源码（14 工具）
 │   ├── index.ts  server.ts     # 装配 ToolCtx 与全部工具 → stdio MCP server（含 --auth）
 │   ├── core/                   # config（凭据只允许引用）/ paths / audit / guard
@@ -92,9 +94,11 @@ Auxia/
 
 ## 快速开始
 
+**免构建安装（不需要本机装 Node）**：从 [Releases](https://github.com/ursa-minor-alkaid/Auxia/releases) 下载 `Auxia-<版本>-win-x64.zip`，解压后把两个 exe 一并复制到固定目录（如 `D:\tools\admin-assistant\`），直接从第 4 步开始配置；压缩包内附 `README.md`、`LICENSE` 与 `docs/`（含宿主配置示例）。第 1–3 步是从源码构建，供开发使用。
+
 1. **环境**：Node.js ≥ 22.5.0 与 npm。项目按 Windows 设计，在 Windows 10 上开发与测试；微信归档面向 PC 微信的目录结构。
 2. **构建**：`npm install` → `npm run build`，得到两个自包含的单文件可执行 `dist/admin-assistant.exe` 与 `dist/memory-mcp.exe`（Node SEA，运行时不依赖本机是否装了 Node）；SEA 不可用时退化为 `dist/index.cjs` + `admin-assistant.cmd`、`dist/index-memory.cjs` + `memory-mcp.cmd`。`dist/` 不入库。把产物复制到固定目录（如 `D:\tools\admin-assistant\`）再接入宿主时，**两个 exe 要一并复制**：只放旧的 `admin-assistant.exe` 会让 `memory` server 连不上（报错的鉴别见 [host-config/README.md](host-config/README.md) 与 [04-经验与避坑清单.md](04-经验与避坑清单.md) B30）。
-3. **检查**：`npm run typecheck`、`npm test`、`npm run test:artifact`（真实拉起两个产物做 stdio 冒烟）。
+3. **检查**：`npm run typecheck`、`npm test`、`npm run test:artifact`（真实拉起两个产物做 stdio 冒烟）。`npm run package:release`（需先构建）输出 `dist/Auxia-<版本>-win-x64.zip` 与 `dist/SHA256SUMS.txt`；推送 `package.json` 变更或 `v*` tag 会触发 `.github/workflows/release.yml` 自动构建并发布 GitHub Release。
 4. **配置行政助手**：写 `~/.admin-assistant/config.json`（或用环境变量 `AA_CONFIG` 指向别处）。凭据不写进配置，只写引用：
 
    ```json

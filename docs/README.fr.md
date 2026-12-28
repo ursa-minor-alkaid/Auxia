@@ -70,6 +70,8 @@ Auxia/
 ├── LICENSE                     # MIT + NO CLAUDE License (MITNC-1.0)
 ├── package.json  tsconfig.json  vitest.config.ts
 ├── scripts/build.mjs           # Bundle esbuild en un fichier + empaquetage Node SEA (deux artefacts)
+├── scripts/package-release.mjs # Archive Release zip (deux exécutables + docs) et SHA256SUMS
+├── .github/workflows/          # release.yml : build windows-latest → smoke test → GitHub Release
 ├── src/                        # Sources de l'assistant (14 outils)
 │   ├── index.ts  server.ts     # Assemble ToolCtx et tous les outils dans le serveur MCP stdio (y compris --auth)
 │   ├── core/                   # config (identifiants par référence uniquement) / paths / audit / guard
@@ -92,9 +94,11 @@ Auxia/
 
 ## Démarrage rapide
 
+**Préconstruit (sans Node).** Télécharger `Auxia-<version>-win-x64.zip` depuis [Releases](https://github.com/ursa-minor-alkaid/Auxia/releases), le décompresser et copier les deux exécutables dans un dossier fixe comme `D:\tools\admin-assistant\`, puis reprendre à l'étape 4. L'archive contient aussi `README.md`, `LICENSE` et `docs/` (y compris les exemples de configuration des hôtes). Les étapes 1 à 3 construisent depuis les sources, pour le développement.
+
 1. **Prérequis.** Node.js ≥ 22.5.0 et npm. Le projet est conçu pour Windows et développé et testé sur Windows 10 ; l'archivage WeChat cible l'arborescence de PC WeChat.
 2. **Construire.** `npm install`, puis `npm run build`. Cela produit deux exécutables autonomes à fichier unique, `dist/admin-assistant.exe` et `dist/memory-mcp.exe` (Node SEA, donc aucun Node local n'est nécessaire à l'exécution) ; si SEA n'est pas disponible, la construction se rabat sur `dist/index.cjs` + `admin-assistant.cmd` et `dist/index-memory.cjs` + `memory-mcp.cmd`. `dist/` n'est pas suivi par git. Lorsque vous les copiez dans un dossier fixe (par exemple `D:\tools\admin-assistant\`) pour le montage dans l'hôte, copiez **les deux** exécutables : un dossier qui ne contient que l'ancien `admin-assistant.exe` empêche le serveur `memory` de démarrer.
-3. **Vérifier.** `npm run typecheck`, `npm test` et `npm run test:artifact` (lance les deux artefacts construits via stdio).
+3. **Vérifier.** `npm run typecheck`, `npm test` et `npm run test:artifact` (lance les deux artefacts construits via stdio). `npm run package:release` (après une construction) produit `dist/Auxia-<version>-win-x64.zip` et `dist/SHA256SUMS.txt` ; pousser une modification de `package.json` ou un tag `v*` déclenche `.github/workflows/release.yml`, qui construit et publie la GitHub Release.
 4. **Configurer l'assistant.** Écrire `~/.admin-assistant/config.json` (ou pointer `AA_CONFIG` ailleurs). Les identifiants n'entrent jamais dans ce fichier — uniquement des références :
 
    ```json

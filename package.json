@@ -17,6 +17,7 @@
     "test": "vitest run",
     "test:artifact": "node tests/smoke/artifact-smoke.mjs",
     "build": "node scripts/build.mjs",
+    "package:release": "node scripts/package-release.mjs",
     "start": "node dist/index.cjs",
     "start:memory": "node dist/index-memory.cjs",
     "auth": "node --import tsx src/cli/auth.ts"

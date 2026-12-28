@@ -70,6 +70,8 @@ Auxia/
 ├── LICENSE                     # MIT + NO CLAUDE License (MITNC-1.0)
 ├── package.json  tsconfig.json  vitest.config.ts
 ├── scripts/build.mjs           # esbuild single-file bundle + Node SEA packaging (two artifacts)
+├── scripts/package-release.mjs # Release zip (two executables + docs) and SHA256SUMS
+├── .github/workflows/          # release.yml: build on windows-latest, smoke test, GitHub Release
 ├── src/                        # Assistant source (14 tools)
 │   ├── index.ts  server.ts     # Wires ToolCtx and all tools into the stdio MCP server (also --auth)
 │   ├── core/                   # config (credentials by reference only) / paths / audit / guard
@@ -92,9 +94,11 @@ Auxia/
 
 ## Quick start
 
+**Prebuilt (no Node required).** Download `Auxia-<version>-win-x64.zip` from [Releases](https://github.com/ursa-minor-alkaid/Auxia/releases), unzip it and copy both executables to a fixed folder such as `D:\tools\admin-assistant\`; then continue from step 4. The zip also bundles `README.md`, `LICENSE` and `docs/` (including the host configuration examples). Steps 1–3 build from source for development.
+
 1. **Requirements.** Node.js ≥ 22.5.0 and npm. The project is designed for Windows and developed and tested on Windows 10; WeChat archiving targets PC WeChat's directory layout.
 2. **Build.** `npm install`, then `npm run build`. This produces two self-contained single-file executables, `dist/admin-assistant.exe` and `dist/memory-mcp.exe` (Node SEA, so no local Node is needed at run time); when SEA is unavailable it falls back to `dist/index.cjs` + `admin-assistant.cmd` and `dist/index-memory.cjs` + `memory-mcp.cmd`. `dist/` is not committed. When copying them to a fixed folder such as `D:\tools\admin-assistant\` for host access, copy **both** executables — a folder that only holds the old `admin-assistant.exe` leaves the `memory` server unable to start.
-3. **Check.** `npm run typecheck`, `npm test`, and `npm run test:artifact` (spawns both built artifacts over stdio).
+3. **Check.** `npm run typecheck`, `npm test`, and `npm run test:artifact` (spawns both built artifacts over stdio). `npm run package:release` (after a build) writes `dist/Auxia-<version>-win-x64.zip` and `dist/SHA256SUMS.txt`; pushing a `package.json` change or a `v*` tag runs `.github/workflows/release.yml` to build and publish the GitHub Release.
 4. **Configure the assistant.** Write `~/.admin-assistant/config.json` (or point `AA_CONFIG` elsewhere). Credentials never go into this file — only references:
 
    ```json

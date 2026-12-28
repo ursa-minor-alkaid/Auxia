@@ -1,0 +1,78 @@
+name: Release package
+
+on:
+  push:
+    tags:
+      - 'v*'
+    paths:
+      - package.json
+      - .github/workflows/release.yml
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22.16.0'
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Test
+        run: npm test
+
+      - name: Build
+        run: npm run build
+
+      - name: Smoke test artifacts
+        run: npm run test:artifact
+
+      - name: Package release
+        run: npm run package:release
+
+      - name: Read version
+        id: version
+        shell: bash
+        run: echo "version=$(node -p "require('./package.json').version")" >> "$GITHUB_OUTPUT"
+
+      - name: Publish to GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          TAG="v${VERSION}"
+          if [[ "${GITHUB_REF_TYPE}" == "tag" && "${GITHUB_REF_NAME}" != "${TAG}" ]]; then
+            echo "Tag ${GITHUB_REF_NAME} does not match package.json version ${VERSION} (expected ${TAG})" >&2
+            exit 1
+          fi
+          ASSET="dist/Auxia-${VERSION}-win-x64.zip"
+          SUMS="dist/SHA256SUMS.txt"
+          test -f "$ASSET"
+          test -f "$SUMS"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$ASSET" "$SUMS" --clobber
+          elif git ls-remote --exit-code --tags origin "refs/tags/$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" "$ASSET" "$SUMS" --title "Auxia ${TAG}" --generate-notes
+          else
+            gh release create "$TAG" "$ASSET" "$SUMS" --target "$GITHUB_SHA" --title "Auxia ${TAG}" --generate-notes
+          fi
