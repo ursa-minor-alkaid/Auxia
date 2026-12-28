@@ -80,7 +80,7 @@ export function listFilesRecursive(root: string): string[] {
   if (!existsSync(root)) return [];
   const files: string[] = [];
   const walk = (dir: string): void => {
-    for (const entry of readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+    for (const entry of readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name, 'zh-CN'))) {
       const abs = join(dir, entry.name);
       if (entry.isDirectory()) walk(abs);
       else if (entry.isFile()) files.push(relative(root, abs).replace(/\\/g, '/'));
