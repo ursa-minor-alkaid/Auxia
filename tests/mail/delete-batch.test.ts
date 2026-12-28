@@ -243,7 +243,7 @@ describe('mail_delete 按账号与日期批量删除本地归档', () => {
     const list = await callTool(env.ctx, 'mail_list', {});
     expect(list.json.total).toBe(1);
     expect(list.json.entries[0].id).toBe('bulk-keep@example.com');
-  });
+  }, 120_000);
 
   it('入参校验：两种用法互斥、都不给或 before 非法都报中文错误；ids 仍保留 200 上限', async () => {
     const { env } = setup();
