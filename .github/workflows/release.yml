@@ -4,9 +4,6 @@ on:
   push:
     tags:
       - 'v*'
-    paths:
-      - package.json
-      - .github/workflows/release.yml
   workflow_dispatch:
 
 permissions:
@@ -67,12 +64,20 @@ jobs:
           fi
           ASSET="dist/Auxia-${VERSION}-win-x64.zip"
           SUMS="dist/SHA256SUMS.txt"
+          NOTES_FILE=".github/release-notes/${TAG}.md"
+          NOTES_ARGS=(--generate-notes)
+          if [[ -f "$NOTES_FILE" ]]; then
+            NOTES_ARGS=(--notes-file "$NOTES_FILE")
+          fi
           test -f "$ASSET"
           test -f "$SUMS"
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" "$ASSET" "$SUMS" --clobber
+            if [[ -f "$NOTES_FILE" ]]; then
+              gh release edit "$TAG" --notes-file "$NOTES_FILE"
+            fi
           elif git ls-remote --exit-code --tags origin "refs/tags/$TAG" >/dev/null 2>&1; then
-            gh release create "$TAG" "$ASSET" "$SUMS" --title "Auxia ${TAG}" --generate-notes
+            gh release create "$TAG" "$ASSET" "$SUMS" --title "Auxia ${TAG}" "${NOTES_ARGS[@]}"
           else
-            gh release create "$TAG" "$ASSET" "$SUMS" --target "$GITHUB_SHA" --title "Auxia ${TAG}" --generate-notes
+            gh release create "$TAG" "$ASSET" "$SUMS" --target "$GITHUB_SHA" --title "Auxia ${TAG}" "${NOTES_ARGS[@]}"
           fi
