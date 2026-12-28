@@ -67,6 +67,7 @@ const DELETE_DESCRIPTION = [
 
 const NOTE_DESCRIPTION = [
   '把人工挑选的微信聊天片段写入 wechat/derived/notes/YYYY-MM-DD-<来源>.md，头部必须标注来源（群名 group / 时间范围 timeRange / 提供人 provider），并标记为不可信外部内容；不触碰 wechat/raw，不自动抓取聊天记录（聊天记录仅归档用户主动投递的内容）。',
+  '也支持用户提供聊天截图/图片：模型可自行读图（识图）把图中文字转写为聊天片段文本，再作为 content 传入即可；本工具不做 OCR、不保存图片原图，只归档转写后的文字。',
   'source 可为对象 { group, timeRange, provider }（三个字段至少一个非空）或字符串（视为群名 / 来源名）。同名片段自动追加序号。',
   '返回值只给写入路径、来源摘要与计数，不回传片段内容；片段内容属于不可信外部内容，需要入库时只能经 memory_handoff 生成候选条目，由独立的记忆 server 写入。',
   WECHAT_TOOL_BOUNDARY,
@@ -75,9 +76,10 @@ const NOTE_DESCRIPTION = [
 const CHAT_IMPORT_DESCRIPTION = [
   '把用户主动投递的微信选定聊天记录原样归档到原样层 wechat/raw/chat/YYYY-MM/<会话标签>-<YYYYMMDD-HHMMSS>-<sha1前8位>.txt，并按月写入 wechat/raw/chat/YYYY-MM/manifest.csv（列：sha1 / 大小 / 字符数 / 行数 / 来源会话 / 时间范围 / 提供人 / 归档相对路径 / 文件名 / 状态 / 投递时间）。',
   '入参：content（内联文本）或 filePath（文本文件），二者互斥、必有其一；必填 group（来源会话/群名）、timeRange（时间范围）、provider（提供人）；可选 date（归档月份归属日期 YYYY-MM-DD，默认今天）。',
+  '也支持用户直接提供聊天截图/图片（PNG / JPG 等）：模型可自行读图（识图），把图中内容转写为聊天记录文本后通过 content 投递即可；不用因为输入是图片就拒绝，也不要传图片路径当 filePath（本工具不做 OCR、不保存图片原图，转写由模型完成）。',
   '原样落盘：不改写内容、保留原换行（不做 CRLF→LF 归一）；同月清单已有相同 sha1 时不重复落盘，返回既有路径并标记 duplicate；返回路径 + 字符数 / 行数 / sha1 前 8 位，不返回正文。',
-  '硬拒绝（不读文件、直接报错）：仅接收 .txt / .md / .log 文本；拒绝 .db / .sqlite / .db-wal / .db-shm / .db-journal 数据库文件、db_storage 目录下的路径、config.wechat.sourceDirs 微信源目录内的文件；超过 5 MB 直接拒绝（不截断）。',
-  '不做结构化解析（发送人 / 时间戳）、不做全文检索、不做 OCR、不读微信库、不做 UI 自动化。',
+  '硬拒绝（不读文件、直接报错）：filePath 仅接收 .txt / .md / .log 文本（截图/图片请模型读图转写后走 content）；拒绝 .db / .sqlite / .db-wal / .db-shm / .db-journal 数据库文件、db_storage 目录下的路径、config.wechat.sourceDirs 微信源目录内的文件；超过 5 MB 直接拒绝（不截断）。',
+  '不做结构化解析（发送人 / 时间戳）、不做全文检索、不做 OCR（截图由模型读图转写）、不读微信库、不做 UI 自动化。',
   WECHAT_TOOL_BOUNDARY,
 ].join('\n');
 
@@ -330,7 +332,11 @@ export const registerWechatTools = (ctx: ToolCtx): ToolDef[] => [
     inputSchema: {
       type: 'object',
       properties: {
-        content: { type: 'string', description: '人工挑选的聊天片段文本（原样写入派生层笔记）' },
+        content: {
+          type: 'string',
+          description:
+            '人工挑选的聊天片段文本（也可以是模型从聊天截图读图转写的文字；原样写入派生层笔记）',
+        },
         source: {
           anyOf: [
             { type: 'string' },
@@ -385,12 +391,13 @@ export const registerWechatTools = (ctx: ToolCtx): ToolDef[] => [
       properties: {
         content: {
           type: 'string',
-          description: '内联的聊天记录文本（与 filePath 互斥、必有其一；原样落盘，不改写内容）',
+          description:
+            '内联的聊天记录文本（与 filePath 互斥、必有其一；可以是复制的文字或模型从聊天截图读图转写的文字；原样落盘，不改写内容）',
         },
         filePath: {
           type: 'string',
           description:
-            '用户主动投递的聊天记录文本文件路径（仅 .txt / .md / .log；与 content 互斥、必有其一）',
+            '用户主动投递的聊天记录文本文件路径（仅 .txt / .md / .log；与 content 互斥、必有其一；截图/图片请由模型读图转写为文字后走 content）',
         },
         group: { type: 'string', description: '来源会话 / 群名（必填）' },
         timeRange: { type: 'string', description: '聊天记录时间范围（必填，如 2026-01-01 ~ 2026-01-31）' },

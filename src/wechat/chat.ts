@@ -31,6 +31,18 @@ import type { ChatManifestRow } from './types.js';
 
 /** 仅接收文本类投递文件。 */
 export const CHAT_IMPORT_ALLOWED_EXTENSIONS: ReadonlySet<string> = new Set(['.txt', '.md', '.log']);
+/** 图片类扩展名：不接受作为 filePath，提示改用模型读图转写后的 content。 */
+export const CHAT_IMPORT_IMAGE_EXTENSIONS: ReadonlySet<string> = new Set([
+  '.png',
+  '.jpg',
+  '.jpeg',
+  '.webp',
+  '.gif',
+  '.bmp',
+  '.heic',
+  '.tif',
+  '.tiff',
+]);
 /** 数据库 / SQLite 附属文件：一律拒绝，不解密。 */
 export const CHAT_IMPORT_DB_EXTENSIONS: ReadonlySet<string> = new Set([
   '.db',
@@ -116,7 +128,12 @@ async function resolveChatSourceFile(ctx: ToolCtx, rawPath: unknown): Promise<st
     throw new Error(`拒绝导入：不支持数据库文件（${ext}），不解密微信数据库`);
   }
   if (!CHAT_IMPORT_ALLOWED_EXTENSIONS.has(ext)) {
-    throw new Error('拒绝导入：仅支持 .txt / .md / .log 文本文件');
+    if (CHAT_IMPORT_IMAGE_EXTENSIONS.has(ext)) {
+      throw new Error(
+        '拒绝导入：filePath 不支持截图/图片；请由模型读图把图中文字转写为文本后通过 content 投递（本工具不做 OCR）',
+      );
+    }
+    throw new Error('拒绝导入：仅支持 .txt / .md / .log 文本文件（截图/图片请由模型读图转写后通过 content 投递）');
   }
   let info: import('node:fs').Stats;
   try {

@@ -889,6 +889,13 @@ describe('微信归档域', () => {
       expect(tool.description).toContain('不返回文件内容或长清单');
       expect(tool.inputSchema).toMatchObject({ type: 'object' });
     }
+    // 聊天内容工具明确说明可接收截图：由模型读图转写为文字后传入（工具不做 OCR）。
+    const noteTool = tools.find((tool) => tool.name === 'wechat_note');
+    const chatImportTool = tools.find((tool) => tool.name === 'wechat_chat_import');
+    expect(noteTool?.description).toContain('截图');
+    expect(noteTool?.description).toContain('读图');
+    expect(chatImportTool?.description).toContain('截图');
+    expect(chatImportTool?.description).toContain('读图');
     // 输出统一经过 guard.sanitize（路径 + 摘要，不含正文 / sha1）。
     const sanitizedProbe = ctx.guard.sanitize({
       content: [{ type: 'text', text: `sha1=${sha1Of('x')}` }],

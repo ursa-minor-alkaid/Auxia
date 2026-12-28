@@ -251,6 +251,8 @@ describe('微信聊天记录人工投递（wechat_chat_import）', () => {
     writeFixture(sqliteFile, 'SQLITE', new Date().toISOString());
     const pdfFile = join(incoming, '记录.pdf');
     writeFixture(pdfFile, 'PDF', new Date().toISOString());
+    const pngFile = join(incoming, '聊天截图.png');
+    writeFixture(pngFile, 'PNG-BYTES', new Date().toISOString());
     const hugeFile = join(incoming, '超大.txt');
     writeFileSync(hugeFile, Buffer.alloc(CHAT_IMPORT_MAX_BYTES + 1, 0x61));
     const dbStorageFile = join(env.root, 'fake-data', 'db_storage', 'msg.txt');
@@ -283,6 +285,7 @@ describe('微信聊天记录人工投递（wechat_chat_import）', () => {
       [walFile, 'message.db-wal', '数据库'],
       [sqliteFile, 'message.sqlite', '数据库'],
       [pdfFile, '记录.pdf', '.txt'],
+      [pngFile, '聊天截图.png', '读图'],
       [dbStorageFile, 'db_storage', 'db_storage'],
       [sourceTxt, '微信里来的.txt', 'sourceDirs'],
       [hugeFile, '超大.txt', '5 MB'],
