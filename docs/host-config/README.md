@@ -1,6 +1,6 @@
 # 三家宿主接入配置示例
 
-本目录是配置示例（M0-7，1.5 阶段已更新为两个 server）。三家宿主**只加配置、不写任何适配代码**：行政助手由 stdio MCP server `admin-assistant`（14 工具，含 2026-12-27 新增的 `mail_auth`）提供，记忆由独立、中立的 stdio MCP server `memory`（5 工具）提供；仓库里不存在按宿主分支的逻辑。学校 / 公司 Microsoft 365 邮箱用 `provider: "m365"`（IMAP + XOAUTH2，授权走 `mail_auth` 或 `admin-assistant --auth <账号 id> [--loopback]`），配置与授权说明见 [README.md](../../README.md) 与 [docs/README.zh-CN.md](../README.zh-CN.md) 的对应章节。
+本目录是配置示例（M0-7，1.5 阶段已更新为两个 server）。三家宿主**只加配置、不写任何适配代码**：行政助手由 stdio MCP server `admin-assistant`（14 工具，含 2026-12-27 新增的 `mail_auth`）提供，记忆由独立、中立的 stdio MCP server `memory`（5 工具）提供；仓库里不存在按宿主分支的逻辑。学校 / 公司 Microsoft 365 邮箱用 `provider: "m365"`（IMAP + XOAUTH2，授权走 `mail_auth` 或 `admin-assistant --auth <账号 id> [--loopback]`），配置与授权说明见 [README.md](../../README.md) 与 [docs/README.zh-CN.md](../README.zh-CN.md) 的对应章节；QQ / Gmail / Microsoft 365 的完整 IMAP 配置教程见 [06-邮箱IMAP配置教程.md](../06-邮箱IMAP配置教程.md)。
 
 ## 通用前提
 

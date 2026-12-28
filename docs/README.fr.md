@@ -85,7 +85,7 @@ Auxia/
 ├── docs/                       # Documentation (en chinois, hormis les trois aperçus)
 │   ├── README.zh-CN.md         # Chinois simplifié — version complète
 │   ├── README.fr.md            # Aperçu en français
-│   ├── 01-需求基线.md … 05-1.5阶段方案.md  99-变更记录.md
+│   ├── 01-需求基线.md … 05-1.5阶段方案.md  06-邮箱IMAP配置教程.md  99-变更记录.md
 │   └── host-config/            # Exemples de configuration des hôtes et justification champ par champ
 └── dist/                       # Sortie de construction (non suivie par git) : admin-assistant.exe + memory-mcp.exe
 ```
@@ -98,7 +98,7 @@ Auxia/
 
 1. **Prérequis.** Node.js ≥ 22.5.0 et npm. Le projet est conçu pour Windows et développé et testé sur Windows 10 ; l'archivage WeChat cible l'arborescence de PC WeChat.
 2. **Construire.** `npm install`, puis `npm run build`. Cela produit deux exécutables autonomes à fichier unique, `dist/admin-assistant.exe` et `dist/memory-mcp.exe` (Node SEA, donc aucun Node local n'est nécessaire à l'exécution) ; si SEA n'est pas disponible, la construction se rabat sur `dist/index.cjs` + `admin-assistant.cmd` et `dist/index-memory.cjs` + `memory-mcp.cmd`. `dist/` n'est pas suivi par git. Lorsque vous les copiez dans un dossier fixe (par exemple `D:\tools\admin-assistant\`) pour le montage dans l'hôte, copiez **les deux** exécutables : un dossier qui ne contient que l'ancien `admin-assistant.exe` empêche le serveur `memory` de démarrer.
-3. **Vérifier.** `npm run typecheck`, `npm test` et `npm run test:artifact` (lance les deux artefacts construits via stdio). `npm run package:release` (après une construction) produit `dist/Auxia-<version>-win-x64.zip` et `dist/SHA256SUMS.txt` ; pousser une modification de `package.json` ou un tag `v*` déclenche `.github/workflows/release.yml`, qui construit et publie la GitHub Release.
+3. **Vérifier.** `npm run typecheck`, `npm test` et `npm run test:artifact` (lance les deux artefacts construits via stdio). `npm run package:release` (après une construction) produit `dist/Auxia-<version>-win-x64.zip` et `dist/SHA256SUMS.txt` ; pousser un tag `v*` (ou lancer le workflow manuellement via `workflow_dispatch`) déclenche `.github/workflows/release.yml`, qui construit et publie la GitHub Release.
 4. **Configurer l'assistant.** Écrire `~/.admin-assistant/config.json` (ou pointer `AA_CONFIG` ailleurs). Les identifiants n'entrent jamais dans ce fichier — uniquement des références :
 
    ```json
@@ -118,7 +118,7 @@ Auxia/
    }
    ```
 
-5. **Autoriser les comptes de messagerie.** Gmail et QQ utilisent un mot de passe d'application ou un code d'autorisation, stocké dans le fichier vers lequel pointe votre `secretRef`. Outlook fonctionne uniquement avec OAuth : lancer `npm run auth -- <accountId>` une fois et se connecter via le navigateur. Les boîtes Microsoft 365 d'école / d'entreprise utilisent `provider: "m365"` (IMAP + XOAUTH2, autorisation par code d'appareil via `mail_auth` ou `--auth <accountId>`, repli en boucle locale avec `method: "loopback"` / `--loopback`) — voir la section « Microsoft 365 school / company mail (m365) » de [README.md](../README.md) et « 学校 / 公司账号（微软 365） » de [README.zh-CN.md](README.zh-CN.md).
+5. **Autoriser les comptes de messagerie.** Gmail et QQ utilisent un mot de passe d'application ou un code d'autorisation, stocké dans le fichier vers lequel pointe votre `secretRef`. Outlook fonctionne uniquement avec OAuth : lancer `npm run auth -- <accountId>` une fois et se connecter via le navigateur. Les boîtes Microsoft 365 d'école / d'entreprise utilisent `provider: "m365"` (IMAP + XOAUTH2, autorisation par code d'appareil via `mail_auth` ou `--auth <accountId>`, repli en boucle locale avec `method: "loopback"` / `--loopback`) — voir la section « Microsoft 365 school / company mail (m365) » de [README.md](../README.md) et « 学校 / 公司账号（微软 365） » de [README.zh-CN.md](README.zh-CN.md). Guide complet de configuration IMAP (QQ / Gmail / Microsoft 365, référent en cas de conflit) : [06-邮箱IMAP配置教程.md](06-邮箱IMAP配置教程.md).
 6. **Monter votre hôte.** Fusionner l'exemple correspondant de `host-config/` dans la configuration de l'hôte — une entrée par serveur.
 7. **Le serveur mémoire ne demande aucune configuration.** Il lit `~/.memory-mcp/config.json` par défaut (`MEMORY_MCP_CONFIG` remplace ce chemin) et retombe sur des valeurs par défaut si le fichier est absent.
 
@@ -136,6 +136,7 @@ Le journal de progression détaillé, la liste de contrôle d'acceptation sur ma
 |---|---|---|
 | [README.zh-CN.md](README.zh-CN.md) (seconde moitié) | État actuel, configuration, synchronisation des mails, sauvegarde WeChat, serveur mémoire, liste de contrôle d'acceptation, problèmes connus | Lors de la configuration, du dépannage ou de l'acceptation |
 | [host-config/README.md](host-config/README.md) | Exemples de configuration des hôtes, preuves par champ et résultats mesurés | Lors du montage d'un hôte ou du débogage d'une connexion MCP |
+| [06-邮箱IMAP配置教程.md](06-邮箱IMAP配置教程.md) | Tutoriel de configuration IMAP QQ / Gmail / Microsoft 365 (identifiants, serveurs, autorisation, dépannage ; référent pour la configuration des comptes) | Lors de la configuration d'un compte de messagerie |
 | [01-需求基线.md](01-需求基线.md) | Registre des décisions D1–D36, points d'acceptation des cinq exigences, contrats de capacité C1–C8, non-objectifs explicites | **Avant le développement** ; la source de vérité unique |
 | [02-架构方案.md](02-架构方案.md) | Arborescence (deux serveurs / deux artefacts), liste des outils (14 + 5), configuration d'accès des hôtes, choix technologiques, jalons, questions ouvertes | **Avant le développement** |
 | [03-开发任务书.md](03-开发任务书.md) | Périmètre, contraintes strictes, critères d'acceptation, interdictions, format de compte rendu | En premier lors de la reprise du développement |

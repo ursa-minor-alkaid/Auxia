@@ -85,7 +85,7 @@ Auxia/
 ├── docs/                       # 说明文档（除三语概览外均为中文）
 │   ├── README.zh-CN.md         # 简体中文（本文件）
 │   ├── README.fr.md            # 法文概览
-│   ├── 01-需求基线.md … 05-1.5阶段方案.md  99-变更记录.md
+│   ├── 01-需求基线.md … 05-1.5阶段方案.md  06-邮箱IMAP配置教程.md  99-变更记录.md
 │   └── host-config/            # 三家宿主接入配置示例与字段依据
 └── dist/                       # 构建产物（不入库）：admin-assistant.exe + memory-mcp.exe
 ```
@@ -98,7 +98,7 @@ Auxia/
 
 1. **环境**：Node.js ≥ 22.5.0 与 npm。项目按 Windows 设计，在 Windows 10 上开发与测试；微信归档面向 PC 微信的目录结构。
 2. **构建**：`npm install` → `npm run build`，得到两个自包含的单文件可执行 `dist/admin-assistant.exe` 与 `dist/memory-mcp.exe`（Node SEA，运行时不依赖本机是否装了 Node）；SEA 不可用时退化为 `dist/index.cjs` + `admin-assistant.cmd`、`dist/index-memory.cjs` + `memory-mcp.cmd`。`dist/` 不入库。把产物复制到固定目录（如 `D:\tools\admin-assistant\`）再接入宿主时，**两个 exe 要一并复制**：只放旧的 `admin-assistant.exe` 会让 `memory` server 连不上（报错的鉴别见 [host-config/README.md](host-config/README.md) 与 [04-经验与避坑清单.md](04-经验与避坑清单.md) B30）。
-3. **检查**：`npm run typecheck`、`npm test`、`npm run test:artifact`（真实拉起两个产物做 stdio 冒烟）。`npm run package:release`（需先构建）输出 `dist/Auxia-<版本>-win-x64.zip` 与 `dist/SHA256SUMS.txt`；推送 `package.json` 变更或 `v*` tag 会触发 `.github/workflows/release.yml` 自动构建并发布 GitHub Release。
+3. **检查**：`npm run typecheck`、`npm test`、`npm run test:artifact`（真实拉起两个产物做 stdio 冒烟）。`npm run package:release`（需先构建）输出 `dist/Auxia-<版本>-win-x64.zip` 与 `dist/SHA256SUMS.txt`；推送 `v*` tag（或在 Actions 页面手动运行 `workflow_dispatch`）会触发 `.github/workflows/release.yml` 自动构建并发布 GitHub Release。
 4. **配置行政助手**：写 `~/.admin-assistant/config.json`（或用环境变量 `AA_CONFIG` 指向别处）。凭据不写进配置，只写引用：
 
    ```json
@@ -118,7 +118,7 @@ Auxia/
    }
    ```
 
-5. **授权邮箱**：Gmail 与 QQ 用应用专用密码 / 授权码，写进 `secretRef` 指向的本地文件即可；Outlook 只能走 OAuth，运行 `npm run auth -- <账号 id>` 完成一次浏览器登录。学校 / 公司账号改用 `provider: "m365"`，用设备码（`mail_auth` / `npm run auth -- <账号 id>` / `admin-assistant.exe --auth <账号 id>`）或回环备用（加 `--loopback` 或 `mail_auth` 的 `method: "loopback"`）授权；被拦下（提示“需要管理员批准”）时，见下文「学校 / 公司账号（微软 365）」一节。
+5. **授权邮箱**：Gmail 与 QQ 用应用专用密码 / 授权码，写进 `secretRef` 指向的本地文件即可；Outlook 只能走 OAuth，运行 `npm run auth -- <账号 id>` 完成一次浏览器登录。学校 / 公司账号改用 `provider: "m365"`，用设备码（`mail_auth` / `npm run auth -- <账号 id>` / `admin-assistant.exe --auth <账号 id>`）或回环备用（加 `--loopback` 或 `mail_auth` 的 `method: "loopback"`）授权；被拦下（提示“需要管理员批准”）时，见下文「学校 / 公司账号（微软 365）」一节；QQ / Gmail / Microsoft 365 的完整 IMAP 配置教程见 [06-邮箱IMAP配置教程.md](06-邮箱IMAP配置教程.md)（冲突时以教程为准）。
 6. **挂载宿主**：把 `docs/host-config/` 里对应宿主的示例合并进宿主配置，两个 server 各一条。
 7. **记忆 server 零配置**：默认读 `~/.memory-mcp/config.json`（`MEMORY_MCP_CONFIG` 可覆盖路径），文件缺失时用默认值。
 
@@ -136,6 +136,7 @@ Auxia/
 |---|---|---|
 | 本页下半部分 | 当前状态、配置、邮箱同步、微信备份、记忆 server、真机验收清单、已知问题 | 配置、排查与验收时 |
 | [host-config/README.md](host-config/README.md) | 三家宿主接入配置示例、字段依据与实测结论 | 接入宿主或排查 MCP 连接时 |
+| [06-邮箱IMAP配置教程.md](06-邮箱IMAP配置教程.md) | QQ 邮箱 / Gmail / Microsoft 365 的 IMAP 配置教程（凭据、服务器、授权、排错；邮件账号配置以本教程为准） | 配置邮箱账号、生成凭据或排查登录 / 限速问题时 |
 | [01-需求基线.md](01-需求基线.md) | 决策台账 D1–D36、五项需求的验收要点、能力契约 C1–C8、明确不做清单 | **开发前必读**，是唯一事实来源 |
 | [02-架构方案.md](02-架构方案.md) | 目录布局（两个 server / 双产物）、工具清单（14 + 5）、三家宿主接入配置、技术选型、里程碑、待实测清单 | **开发前必读** |
 | [03-开发任务书.md](03-开发任务书.md) | 本阶段范围、硬约束、验收标准、禁止事项、回报方式 | 接手开发时先读这份 |
@@ -198,14 +199,15 @@ docs/host-config/        三家宿主接入配置示例与字段依据（两个 
 
 **行政助手**：`~/.admin-assistant/config.json`（或用 `AA_CONFIG` 指向别处）：`inboxProjectRoot`、可选顶层 `proxy`、`accounts[]`（`id` / `provider` / `secretRef` / `imap` / `oauth` / `sync` / `rateLimit` / `proxy`）、`wechat.sourceDirs` + `wechat.layout` + 可选 `wechat.backupPolicy`。原 `memory` / `memoryProjectRoot` 字段已随记忆拆为独立 server 而废弃（旧 `config.json` 仍可加载与通过校验，但行政助手不再使用，记忆请配置在记忆 server 的配置里）。
 
+- **邮箱配置教程**：QQ / Gmail / Microsoft 365 的完整 IMAP 配置步骤、凭据文件格式、服务器参数与排错清单见 [06-邮箱IMAP配置教程.md](06-邮箱IMAP配置教程.md)；邮件账号配置以该教程为准，与本节冲突时按教程执行。
 - **配置热加载**：改完 `config.json` 后**无需重启 MCP 服务**。每次工具调用前按配置文件修改时间与大小检查，变化则重新加载并校验；新配置无效时沿用上次有效配置，并在 `status()` 的 `config.reload_error` 报告原因（`status()` 同时给出 `config.loaded_at` 与 `config.mtime`）。
 - **凭据只写引用**：`secretRef: { "type": "file" | "env", ... }`。配置文件里出现 `password` / `token` / `授权码` 这类内联键会直接校验失败。
 - OAuth 账号的 token 落 `~/.admin-assistant/tokens/<id>.json`；续期失败会写 `refresh_failed` 标记，`status()` 显式告警。
-- **Gmail 推荐走「应用专用密码 + IMAP」**（不必建 Google Cloud 项目，配置和 QQ 授权码一样简单）：
+- **Gmail**：若客户端支持 OAuth 可优先用 OAuth；本工具两种都支持——`provider: "imap"` + 应用专用密码（配置最简单，不必建 Google Cloud 项目，和 QQ 授权码一样简单），或 `provider: "gmail"` OAuth（需要 Google Cloud 项目与系统级代理）。注意：自 2025 年 1 月起 Google 网页设置里不再有 IMAP 开关（IMAP 始终开启）；自 2025 年 3 月 14 日起不能用 Google 账号密码登录，只能 OAuth 或应用专用密码。应用专用密码步骤：
   1. 在 Google 账号中开启两步验证；
   2. 打开 Google 账号页「安全性 → 应用专用密码」生成 16 位应用专用密码；
-  3. 去掉空格后写入 `secretRef` 指向的本地文件（建议权限仅本人可读）或环境变量，**不要写进 `config.json`，也不要发给模型**；
-  4. 配置示例如下（`wechat` 等其它字段按原约定补全）：
+  3. 去掉空格后写入 `secretRef` 指向的本地文件（可为纯文本，或 JSON `{"authCode": "<密码>"}`；如 `~/.admin-assistant/tokens/gmail-1.json`；建议权限仅本人可读）或环境变量，**不要写进 `config.json`，也不要发给模型**；
+  4. 配置示例如下（`wechat` 等其它字段按原约定补全；限速等推荐参数见配置教程）：
 
   ```json
   {
@@ -281,7 +283,7 @@ docs/host-config/        三家宿主接入配置示例与字段依据（两个 
   - **慢邮件不卡死**（IMAP / m365）：批量取信有 10 秒软超时，到点中断连接，已完整取回的邮件即使超出时间预算也照常归档；未取回的慢邮件改为按 64KB 一块的分段取信（`BODY.PEEK[]<start.len>`），原始字节缓存在 `~/.admin-assistant/mail-partial/`、偏移写入续传状态，每次 `mail_sync` 从上次偏移继续直到取完，不会反复整封重下同一封。返回里账号项的 `partial`（`uid` / `received_bytes` / `total_bytes`）显示分段进度；完成后清理缓存文件。
   - **下载前判重**：索引里记录“账号 + 平台 + 远端消息 ID → 已归档”。下载前先查映射，已归档的邮件直接跳过、不产生流量（汇总字段 `preSkipped`）；旧归档首次仍会下载一遍，入库判重后补上映射。用 `mail_delete` 删掉的邮件会重新从服务器取回。
   - 账号 `sync` 配置：`lookbackDays`（默认 105，`0` 为全量）、`since`、`until`（均为 `YYYY-MM-DD`）、`maxAttachmentMB`（大于 0 的数，可选，默认不限制；单个附件超限时在写入中停止并删除已写部分、跳过该附件并计数 `skippedAttachments`，正文照常归档）、`batchSize`（IMAP 每批拉取的邮件数，默认 20，1–100）。
-  - 账号 `rateLimit` 配置（IMAP）：`minIntervalMs` / `maxIntervalMs` 为请求前随机间隔，`backoffBaseMs` / `backoffMaxMs` 为遇 550 限频时的指数退避起点与上限，`maxRetries` 为限频重试次数（0–10）。默认值：QQ 主机 `imap.qq.com` 为 **1–3 秒随机**、退避 **60–300 秒**、重试 **3 次**；其它主机默认**不等待**（0–0），退避 1–30 秒、重试 3 次。示例：
+  - 账号 `rateLimit` 配置（IMAP）：`minIntervalMs` / `maxIntervalMs` 为请求前随机间隔，`backoffBaseMs` / `backoffMaxMs` 为遇 550 限频时的指数退避起点与上限，`maxRetries` 为限频重试次数（0–10）。默认值：QQ 主机 `imap.qq.com` 为 **1–3 秒随机**、退避 **60–300 秒**、重试 **3 次**；其它主机默认**不等待**（0–0），退避 1–30 秒、重试 3 次。按 [06-邮箱IMAP配置教程.md](06-邮箱IMAP配置教程.md) 建议，首次同步可在账号配置里显式设置秒级间隔：QQ `600–1200` 毫秒、Gmail `300–600` 毫秒、`maxRetries: 4`。示例：
 
     ```json
     {
@@ -294,7 +296,7 @@ docs/host-config/        三家宿主接入配置示例与字段依据（两个 
           "imap": { "host": "imap.qq.com", "port": 993, "secure": true, "user": "someone@qq.com" },
           "secretRef": { "type": "file", "path": "~/.admin-assistant/tokens/qq-auth-code.txt" },
           "sync": { "lookbackDays": 105, "maxAttachmentMB": 25, "batchSize": 20 },
-          "rateLimit": { "minIntervalMs": 1000, "maxIntervalMs": 3000, "backoffBaseMs": 60000, "backoffMaxMs": 300000, "maxRetries": 3 }
+          "rateLimit": { "minIntervalMs": 600, "maxIntervalMs": 1200, "maxRetries": 4 }
         }
       ],
       "wechat": { "sourceDirs": [], "layout": "3x" }

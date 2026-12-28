@@ -85,7 +85,7 @@ Auxia/
 ├── docs/                       # Documentation (Chinese apart from the three overviews)
 │   ├── README.zh-CN.md         # Simplified Chinese — full version
 │   ├── README.fr.md            # French overview
-│   ├── 01-需求基线.md … 05-1.5阶段方案.md  99-变更记录.md
+│   ├── 01-需求基线.md … 05-1.5阶段方案.md  06-邮箱IMAP配置教程.md  99-变更记录.md
 │   └── host-config/            # Host configuration examples and field-level evidence
 └── dist/                       # Build output (not committed): admin-assistant.exe + memory-mcp.exe
 ```
@@ -98,7 +98,7 @@ Auxia/
 
 1. **Requirements.** Node.js ≥ 22.5.0 and npm. The project is designed for Windows and developed and tested on Windows 10; WeChat archiving targets PC WeChat's directory layout.
 2. **Build.** `npm install`, then `npm run build`. This produces two self-contained single-file executables, `dist/admin-assistant.exe` and `dist/memory-mcp.exe` (Node SEA, so no local Node is needed at run time); when SEA is unavailable it falls back to `dist/index.cjs` + `admin-assistant.cmd` and `dist/index-memory.cjs` + `memory-mcp.cmd`. `dist/` is not committed. When copying them to a fixed folder such as `D:\tools\admin-assistant\` for host access, copy **both** executables — a folder that only holds the old `admin-assistant.exe` leaves the `memory` server unable to start.
-3. **Check.** `npm run typecheck`, `npm test`, and `npm run test:artifact` (spawns both built artifacts over stdio). `npm run package:release` (after a build) writes `dist/Auxia-<version>-win-x64.zip` and `dist/SHA256SUMS.txt`; pushing a `package.json` change or a `v*` tag runs `.github/workflows/release.yml` to build and publish the GitHub Release.
+3. **Check.** `npm run typecheck`, `npm test`, and `npm run test:artifact` (spawns both built artifacts over stdio). `npm run package:release` (after a build) writes `dist/Auxia-<version>-win-x64.zip` and `dist/SHA256SUMS.txt`; pushing a `v*` tag (or running the workflow manually via `workflow_dispatch`) runs `.github/workflows/release.yml` to build and publish the GitHub Release.
 4. **Configure the assistant.** Write `~/.admin-assistant/config.json` (or point `AA_CONFIG` elsewhere). Credentials never go into this file — only references:
 
    ```json
@@ -118,7 +118,7 @@ Auxia/
    }
    ```
 
-5. **Authorize mail accounts.** Gmail and QQ use an app password or authorization code, stored in the file your `secretRef` points to. Outlook is OAuth only: run `npm run auth -- <accountId>` once and sign in through the browser. Microsoft 365 school / company accounts (`provider: "m365"`) use device-code authorization by default (loopback `--loopback` / `method: "loopback"` as fallback): call `mail_auth` from your host, or run `npm run auth -- <accountId>` / `admin-assistant.exe --auth <accountId>` — see [Microsoft 365 school / company mail (m365)](#microsoft-365-school--company-mail-m365).
+5. **Authorize mail accounts.** Gmail and QQ use an app password or authorization code, stored in the file your `secretRef` points to. Outlook is OAuth only: run `npm run auth -- <accountId>` once and sign in through the browser. Microsoft 365 school / company accounts (`provider: "m365"`) use device-code authorization by default (loopback `--loopback` / `method: "loopback"` as fallback): call `mail_auth` from your host, or run `npm run auth -- <accountId>` / `admin-assistant.exe --auth <accountId>` — see [Microsoft 365 school / company mail (m365)](#microsoft-365-school--company-mail-m365). For QQ / Gmail / Microsoft 365 IMAP setup details (credentials, servers, rate limits, troubleshooting), see [docs/06-邮箱IMAP配置教程.md](docs/06-邮箱IMAP配置教程.md).
 6. **Mount your host.** Merge the matching example from `docs/host-config/` into the host's config — one entry per server.
 7. **The memory server needs no setup.** It reads `~/.memory-mcp/config.json` by default (`MEMORY_MCP_CONFIG` overrides the path) and falls back to defaults when the file is missing.
 
@@ -217,6 +217,7 @@ The detailed progress log, the real-machine acceptance checklist and known issue
 |---|---|---|
 | [README.zh-CN.md](docs/README.zh-CN.md) (second half) | Current status, configuration, mail sync, WeChat backup, memory server, acceptance checklist, known issues | When configuring, troubleshooting or accepting |
 | [host-config/README.md](docs/host-config/README.md) | Host configuration examples, field-level evidence and measured results | When mounting a host or debugging an MCP connection |
+| [06-邮箱IMAP配置教程.md](docs/06-邮箱IMAP配置教程.md) | QQ / Gmail / Microsoft 365 IMAP setup tutorial (credentials, servers, authorization, troubleshooting; authoritative for mail account configuration) | When configuring a mail account |
 | [01-需求基线.md](docs/01-需求基线.md) | Decision ledger D1–D36, acceptance points for the five requirements, capability contracts C1–C8, explicit non-goals | **Before development**; the single source of truth |
 | [02-架构方案.md](docs/02-架构方案.md) | Directory layout (two servers / two artifacts), tool list (14 + 5), host access configuration, technology choices, milestones, open questions | **Before development** |
 | [03-开发任务书.md](docs/03-开发任务书.md) | Scope, hard constraints, acceptance criteria, prohibitions, reporting format | First when taking over development |
