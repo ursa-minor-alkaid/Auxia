@@ -1,6 +1,6 @@
 {
   "name": "admin-assistant-core",
-  "version": "0.1.0",
+  "version": "0.2.2",
   "private": true,
   "description": "行政助手（邮箱 / 微信归档）与独立记忆 server（packages/memory-mcp）",
   "license": "SEE LICENSE IN LICENSE",

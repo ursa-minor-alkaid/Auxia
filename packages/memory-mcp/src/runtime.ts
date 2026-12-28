@@ -129,7 +129,7 @@ function formatError(err: unknown): string {
   return String(err);
 }
 
-/** 单个 stdio MCP server（名称 memory，版本 0.1.0），只承载记忆工具。 */
+/** 单个 stdio MCP server（名称 memory，版本 0.2.2），只承载记忆工具。 */
 export async function startMemoryServer(
   ctx: MemoryToolCtx,
   tools: ToolDef[],
@@ -138,7 +138,7 @@ export async function startMemoryServer(
     serveStdio(
       () => {
         const server = new McpServer(
-          { name: 'memory', version: '0.1.0' },
+          { name: 'memory', version: '0.2.2' },
           { capabilities: { tools: {} } },
         );
         for (const def of tools) {

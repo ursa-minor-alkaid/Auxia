@@ -162,7 +162,7 @@ export async function startServer(ctx: ToolCtx, tools: ToolDef[]): Promise<Serve
     serveStdio(
       () => {
         const server = new McpServer(
-          { name: 'admin-assistant', version: '0.1.0' },
+          { name: 'admin-assistant', version: '0.2.2' },
           { capabilities: { tools: {} } },
         );
         for (const def of tools) {
