@@ -69,7 +69,8 @@ describe('status 工具', () => {
       expect(isError).toBeUndefined();
       expect(summary.configured).toBe(true);
       expect(summary.archive?.root).toBe(join(env.inbox, 'resources', '文档汇总'));
-      expect(summary.archive?.dirs).toMatchObject({ mail: true });
+      // 未配置 mailArchiveRoot：邮件根回退旧项目内根（来源 legacy），status 不再创建该目录。
+      expect(summary.archive?.dirs).toMatchObject({ mail: false });
       expect(summary.archive?.dirs).not.toHaveProperty('wechat/raw');
       expect(summary.archive?.dirs).not.toHaveProperty('qq/raw');
       expect(summary.archive?.dirs).not.toHaveProperty('memory');

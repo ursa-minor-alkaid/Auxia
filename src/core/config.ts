@@ -1,5 +1,7 @@
+import { isAbsolute, join, resolve, sep } from 'node:path';
 import { loadConfigForDomains as loadDomainConfigs } from '../../packages/admin-shared/config-file.js';
 import type { LoadedDomainConfigs } from '../../packages/admin-shared/config-file.js';
+import { expandHome, resolveAppHome } from '../../packages/admin-shared/paths.js';
 import {
   fail,
   isRecord,
@@ -277,9 +279,11 @@ function validateAccount(raw: unknown, index: number, seenIds: Set<string>): Mai
   return account as unknown as MailAccountConfig;
 }
 
-/** 邮箱域配置：inboxProjectRoot + accounts + 顶层 proxy + 账号级字段。 */
+/** 邮箱域配置：inboxProjectRoot + 可选邮件全局归档根 + accounts + 顶层 proxy + 账号级字段。 */
 export interface MailDomainConfig {
   inboxProjectRoot: string;
+  /** 邮件全局归档根（绝对路径）：配置后邮件归档写到 <mailArchiveRoot>/mail；未配置时只读工具回退旧项目内根。 */
+  mailArchiveRoot?: string;
   /** @deprecated 已迁移到独立的记忆 server；保留仅为兼容旧 config.json 的校验。 */
   memoryProjectRoot?: string;
   proxy?: string;
@@ -298,12 +302,84 @@ export function resolveAccountProxy(account: MailAccountConfig, appProxy?: strin
   return typeof appProxy === 'string' && appProxy.trim() !== '' ? appProxy.trim() : undefined;
 }
 
-/** 邮箱域校验：inboxProjectRoot、废弃 memoryProjectRoot、顶层 proxy、accounts。 */
+/** 规范化路径用于包含关系比较（Windows 下忽略大小写）。 */
+function normalizeComparePath(value: string): string {
+  return process.platform === 'win32' ? value.toLowerCase() : value;
+}
+
+/** target 等于 root 或位于 root 之内。 */
+function isSameOrInsidePath(target: string, root: string): boolean {
+  const t = normalizeComparePath(resolve(target));
+  const r = normalizeComparePath(resolve(root));
+  const prefix = r.endsWith(sep) ? r : `${r}${sep}`;
+  return t === r || t.startsWith(prefix);
+}
+
+export interface MailArchiveRootContext {
+  /** 配置根对象（用于把 inboxProjectRoot 下的 wechat/raw、qq/raw 与 wechat/qq sourceDirs 当禁止目录） */
+  configRoot?: Record<string, unknown> | null;
+  /** 额外的禁止目录（如运行时 home.tokens、归档根下的 wechat/qq raw 目录） */
+  extraForbidden?: readonly string[];
+  /** 解析 app home 用的环境（默认 process.env） */
+  env?: NodeJS.ProcessEnv;
+}
+
+/**
+ * 校验邮件全局归档根（或 archiveDir 入参）：必须是非空绝对路径，且不得指向或位于微信 / QQ 源目录、
+ * wechat/raw、qq/raw 或 app home 的 tokens 目录内。错误信息只给字段位置与原因，不回显取值。
+ */
+export function validateMailArchiveRoot(
+  raw: unknown,
+  where: string,
+  context: MailArchiveRootContext = {},
+): string {
+  if (typeof raw !== 'string' || raw.trim() === '') {
+    fail(`${where} 必须是非空字符串（绝对路径）`);
+  }
+  const trimmed = raw.trim();
+  const expanded =
+    trimmed === '~' || trimmed.startsWith('~/') || trimmed.startsWith('~\\') ? expandHome(trimmed) : trimmed;
+  // 只有 ~ 开头的路径允许展开；相对路径（含 ./、../、盘符相对）一律拒绝。
+  if (!isAbsolute(expanded)) fail(`${where} 必须是绝对路径`);
+  const target = resolve(expanded);
+  const env = context.env ?? process.env;
+  const forbidden: string[] = [join(resolveAppHome(env), 'tokens')];
+  const rootCfg = context.configRoot;
+  if (isRecord(rootCfg)) {
+    const inbox = rootCfg.inboxProjectRoot;
+    if (typeof inbox === 'string' && inbox.trim() !== '') {
+      const archiveRoot = join(expandHome(inbox.trim()), 'resources', '文档汇总');
+      forbidden.push(join(archiveRoot, 'wechat', 'raw'), join(archiveRoot, 'qq', 'raw'));
+    }
+    for (const key of ['wechat', 'qq'] as const) {
+      const section = rootCfg[key];
+      if (!isRecord(section) || !Array.isArray(section.sourceDirs)) continue;
+      for (const item of section.sourceDirs) {
+        if (typeof item === 'string' && item.trim() !== '') forbidden.push(expandHome(item.trim()));
+      }
+    }
+  }
+  for (const extra of context.extraForbidden ?? []) {
+    if (extra.trim() !== '') forbidden.push(expandHome(extra.trim()));
+  }
+  for (const dir of forbidden) {
+    if (isSameOrInsidePath(target, dir)) {
+      fail(`${where} 不能指向或位于微信 / QQ 源目录、wechat/raw、qq/raw 或凭据 tokens 目录内`);
+    }
+  }
+  return target;
+}
+
+/** 邮箱域校验：inboxProjectRoot、可选 mailArchiveRoot、废弃 memoryProjectRoot、顶层 proxy、accounts。 */
 function validateMailDomainRecord(raw: Record<string, unknown>): MailDomainConfig {
   const inboxProjectRoot = validateNonEmptyString(
     raw.inboxProjectRoot,
     '必填字段 "inboxProjectRoot" 缺失或不是非空字符串',
   );
+  const mailArchiveRoot =
+    raw.mailArchiveRoot !== undefined
+      ? validateMailArchiveRoot(raw.mailArchiveRoot, 'mailArchiveRoot', { configRoot: raw })
+      : undefined;
   const memoryProjectRoot = validateDeprecatedMemoryRoot(raw);
   const proxy = raw.proxy !== undefined ? validateProxy(raw.proxy, 'proxy') : undefined;
   const accountsRaw = raw.accounts;
@@ -312,6 +388,7 @@ function validateMailDomainRecord(raw: Record<string, unknown>): MailDomainConfi
   const accounts = accountsRaw.map((item, index) => validateAccount(item, index, seenIds));
   return {
     inboxProjectRoot,
+    ...(mailArchiveRoot !== undefined ? { mailArchiveRoot } : {}),
     ...(memoryProjectRoot !== undefined ? { memoryProjectRoot } : {}),
     ...(proxy !== undefined ? { proxy } : {}),
     accounts,

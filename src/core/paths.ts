@@ -8,6 +8,7 @@ export type {
   ArchivePaths,
   EnsureDirsResult,
   HomePaths,
+  MailRootSource,
   Paths,
   PathsConfigLike,
 } from '../../packages/admin-shared/paths.js';

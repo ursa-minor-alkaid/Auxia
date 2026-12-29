@@ -20,7 +20,8 @@ export interface GuardOptions {
  * 记忆 server 有自己的拒绝策略（见 packages/memory-mcp）。
  */
 export const MAIL_UNATTENDED_DENY_POLICY: UnattendedDenyPolicy = {
-  exact: ['browser_submit', 'mail_auth'],
+  // mail_sync 只在 archive 模式下由 handler 条件调用 denyIfUnattended（search 模式不受限）。
+  exact: ['browser_submit', 'mail_auth', 'mail_sync'],
   prefixes: ['login_'],
 };
 

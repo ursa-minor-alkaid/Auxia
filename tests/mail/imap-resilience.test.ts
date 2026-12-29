@@ -17,7 +17,7 @@ import { clearProviderOverrides, setProviderOverride } from '../../src/mail/prov
 import { SYNC_TIME_BUDGET_MS } from '../../src/mail/sync.js';
 import { registerMailTools } from '../../src/tools/mail.js';
 import type { ToolCtx } from '../../src/tools/types.js';
-import { listFiles, makeMailTestEnv, makeSimpleMail, type MailTestEnv } from './fixtures.js';
+import { listFiles, makeMailTestEnv, makeSimpleMail, withArchiveMode, type MailTestEnv } from './fixtures.js';
 
 async function callTool(
   ctx: ToolCtx,
@@ -26,7 +26,7 @@ async function callTool(
 ): Promise<{ text: string; json: Record<string, any>; isError?: boolean }> {
   const tool = registerMailTools(ctx).find((item) => item.name === name);
   if (!tool) throw new Error(`工具未注册：${name}`);
-  const result = await tool.handler(args);
+  const result = await tool.handler(name === 'mail_sync' ? withArchiveMode(args) : args);
   const text = result.content[0]?.text ?? '';
   let json: Record<string, any> = {};
   try {

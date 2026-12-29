@@ -1,5 +1,5 @@
 // IMAP 批量拉取、请求间隔与 550 退避参数：mock imapflow，统计 fetch 调用次数与退避时长。
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createImapProvider, ImapFetchInterruptedError, RealImapApi } from '../../src/mail/providers/imap.js';
@@ -14,7 +14,10 @@ const imapMock = vi.hoisted(() => ({
   closeCalls: 0,
   failFrequency: false,
   hangAfterUid: undefined as number | undefined,
-  messages: new Map<number, { source: Buffer; internalDate?: Date }>(),
+  messages: new Map<
+    number,
+    { source: Buffer; internalDate?: Date; envelope?: unknown; bodyStructure?: unknown; size?: number }
+  >(),
 }));
 
 vi.mock('imapflow', () => ({
@@ -77,7 +80,16 @@ vi.mock('imapflow', () => ({
           return;
         }
         const item = imapMock.messages.get(uid);
-        if (item) yield { uid, source: item.source, internalDate: item.internalDate };
+        if (item) {
+          yield {
+            uid,
+            source: item.source,
+            internalDate: item.internalDate,
+            envelope: item.envelope,
+            bodyStructure: item.bodyStructure,
+            size: item.size ?? item.source.length,
+          };
+        }
       }
     }
   },
@@ -201,7 +213,7 @@ describe('IMAP 批量拉取与限速', () => {
     setProviderOverride('imap-batch', createImapProvider(new RealImapApi(env.ctx, env.ctx.config.accounts[0]!)));
 
     const tool = registerMailTools(env.ctx).find((item) => item.name === 'mail_sync')!;
-    const res = await tool.handler({});
+    const res = await tool.handler({ mode: 'archive' });
     const json = JSON.parse(res.content[0]?.text ?? '{}') as { added: number; failed: number };
     expect(json.added).toBe(7);
     expect(json.failed).toBe(0);
@@ -274,5 +286,75 @@ describe('IMAP 批量拉取与限速', () => {
     expect(aborted).toBeInstanceOf(ImapFetchInterruptedError);
     expect((aborted as ImapFetchInterruptedError).reason).toBe('aborted');
     expect((aborted as ImapFetchInterruptedError).fetched).toEqual([]);
+  });
+
+  it('IMAP 元数据检索（mail_sync 默认 search）：请求 envelope/bodyStructure 不取 source，客户端按 from/subject 过滤', async () => {
+    const env = makeMailTestEnv((testEnv) => [
+      accountConfig(testEnv, { rateLimit: { minIntervalMs: 0, maxIntervalMs: 0, maxRetries: 0 } }),
+    ]);
+    envs.push(env);
+    const authPath = join(env.env.home, 'tokens', 'imap-batch.auth');
+    mkdirSync(dirname(authPath), { recursive: true });
+    writeFileSync(authPath, 'fake-auth-code\n', 'utf8');
+    imapMock.messages.set(1, {
+      source: makeSimpleMail({ messageId: 'meta-1@example.com', subject: '季度报告', text: '正文' }),
+      internalDate: new Date('2026-01-05T00:00:00.000Z'),
+      envelope: {
+        subject: '季度报告',
+        from: [{ name: '财务部', address: 'fin@example.com' }],
+        to: [{ name: '我', address: 'me@example.com' }],
+      },
+      bodyStructure: { disposition: 'inline', childNodes: [] },
+    });
+    imapMock.messages.set(2, {
+      source: makeSimpleMail({ messageId: 'meta-2@example.com', subject: '会议通知', text: '正文' }),
+      internalDate: new Date('2026-01-06T00:00:00.000Z'),
+      envelope: {
+        subject: '会议通知',
+        from: [{ name: '张先生', address: 'zhang@example.com' }],
+        to: [{ name: '我', address: 'me@example.com' }],
+      },
+      bodyStructure: { disposition: 'mixed', childNodes: [{ disposition: 'attachment' }] },
+    });
+    setProviderOverride(
+      'imap-batch',
+      createImapProvider(new RealImapApi(env.ctx, env.ctx.config.accounts[0]!)),
+    );
+
+    const tool = registerMailTools(env.ctx).find((item) => item.name === 'mail_sync')!;
+    const res = await tool.handler({ subject: '报告', from: '财务', limit: 10 });
+    expect(res.isError).toBeUndefined();
+    const json = JSON.parse(res.content[0]?.text ?? '{}') as {
+      mode: string;
+      returned: number;
+      entries: Array<Record<string, unknown>>;
+    };
+    expect(json.mode).toBe('search');
+    expect(json.returned).toBe(1);
+    expect(json.entries[0]).toMatchObject({
+      account: 'imap-batch',
+      provider: 'imap',
+      remoteId: '7:1',
+      date: '2026-01-05T00:00:00.000Z',
+      from: '财务部 <fin@example.com>',
+      to: '我 <me@example.com>',
+      subject: '季度报告',
+      hasAttachments: false,
+      archived: false,
+    });
+    // 元数据请求不传 source（不下载原文），且查询条件走 SEARCH
+    const metadataCall = imapMock.fetchCalls.find((call) => call.query.envelope === true)!;
+    expect(metadataCall.query).toEqual({
+      uid: true,
+      envelope: true,
+      bodyStructure: true,
+      internalDate: true,
+      size: true,
+    });
+    expect(metadataCall.query).not.toHaveProperty('source');
+    expect(imapMock.searchCalls.at(-1)).toMatchObject({ subject: '报告', from: '财务' });
+    // search 模式零副作用：不创建归档目录 / index.db
+    expect(existsSync(env.dbPath)).toBe(false);
+    expect(existsSync(env.mailRoot)).toBe(false);
   });
 });

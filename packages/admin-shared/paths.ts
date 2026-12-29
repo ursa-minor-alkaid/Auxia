@@ -26,10 +26,15 @@ export interface HomePaths {
   tokens: string;
 }
 
+/** 邮件归档根来源：config = 全局配置的 mailArchiveRoot；legacy = 旧的项目内 resources/文档汇总/mail（只读回退）。 */
+export type MailRootSource = 'config' | 'legacy';
+
 export interface ArchivePaths {
   root: string;
   mail: string;
   mailIndexDb: string;
+  /** 邮件根本身的来源：配置了 mailArchiveRoot 为 config，否则回退旧项目内目录为 legacy */
+  mailSource: MailRootSource;
   wechat: string;
   wechatRaw: string;
   wechatDerived: string;
@@ -56,6 +61,8 @@ export interface PathsConfigLike {
   configured: boolean;
   configPath: string;
   inboxProjectRoot: string;
+  /** 邮件全局归档根（绝对路径，可选）：配置后邮件归档写到 <mailArchiveRoot>/mail。 */
+  mailArchiveRoot?: string;
 }
 
 export interface Paths {
@@ -78,12 +85,19 @@ export function createPaths(config: PathsConfigLike, env: NodeJS.ProcessEnv = pr
   let archive: ArchivePaths | null = null;
   if (config.configured && config.inboxProjectRoot.trim() !== '') {
     const root = join(expandHome(config.inboxProjectRoot), 'resources', '文档汇总');
+    const configuredMailRoot =
+      typeof config.mailArchiveRoot === 'string' && config.mailArchiveRoot.trim() !== ''
+        ? expandHome(config.mailArchiveRoot.trim())
+        : null;
+    const mail = configuredMailRoot !== null ? join(configuredMailRoot, 'mail') : join(root, 'mail');
+    const mailSource: MailRootSource = configuredMailRoot !== null ? 'config' : 'legacy';
     const wechat = join(root, 'wechat');
     const qq = join(root, 'qq');
     archive = {
       root,
-      mail: join(root, 'mail'),
-      mailIndexDb: join(root, 'mail', 'index.db'),
+      mail,
+      mailIndexDb: join(mail, 'index.db'),
+      mailSource,
       wechat,
       wechatRaw: join(wechat, 'raw'),
       wechatDerived: join(wechat, 'derived'),
@@ -100,8 +114,9 @@ export function createPaths(config: PathsConfigLike, env: NodeJS.ProcessEnv = pr
     if (archive) {
       const wantsMail = domains.includes('mail');
       const wantsIm = domains.includes('im');
-      if (wantsMail || wantsIm) targets.push(archive.root);
-      if (wantsMail) targets.push(archive.mail);
+      // 共享 archive.root 只属于 IM 域；邮箱域不再顺带创建它，也不在未配置全局邮件根时创建项目内邮件目录。
+      if (wantsIm) targets.push(archive.root);
+      if (wantsMail && archive.mailSource === 'config') targets.push(archive.mail);
       if (wantsIm) {
         targets.push(
           archive.wechat,

@@ -300,30 +300,58 @@ export class FakeMailProvider implements MailProvider {
 export interface MailTestEnv {
   env: TestEnv;
   ctx: ToolCtx;
+  /** 目标邮件根（来自 ctx.paths.archive.mail：配置了 mailArchiveRoot 时为 <mailArchiveRoot>/mail，否则旧项目内根） */
   mailRoot: string;
   dbPath: string;
+  /** 测试用全局归档根（mailArchiveRoot；未配置时为 null） */
+  archiveRootDir: string | null;
   cleanup(): void;
+}
+
+export interface MailTestEnvOptions {
+  /** 不写 mailArchiveRoot（测试 need_archive_dir 与旧项目内根只读回退） */
+  noArchiveRoot?: boolean;
+  /** 指定 mailArchiveRoot（默认 join(env.root, 'mail-archive')） */
+  mailArchiveRoot?: string;
 }
 
 export function makeMailTestEnv(
   accounts: Array<Record<string, unknown>> | ((env: TestEnv) => Array<Record<string, unknown>>),
   extraConfig: Record<string, unknown> = {},
+  options: MailTestEnvOptions = {},
 ): MailTestEnv {
   const env = makeTestEnv();
+  const defaultArchiveRoot = options.noArchiveRoot === true ? undefined : join(env.root, 'mail-archive');
+  const archiveRootDir = options.noArchiveRoot === true ? undefined : (options.mailArchiveRoot ?? defaultArchiveRoot);
   writeJson(env.configPath, {
     inboxProjectRoot: env.inbox,
+    ...(archiveRootDir !== undefined ? { mailArchiveRoot: archiveRootDir } : {}),
     accounts: typeof accounts === 'function' ? accounts(env) : accounts,
     ...extraConfig,
   });
   const ctx = makeCtx(env.env);
-  const mailRoot = join(env.inbox, 'resources', '文档汇总', 'mail');
+  const mailRoot = ctx.paths.archive?.mail ?? join(env.inbox, 'resources', '文档汇总', 'mail');
+  const configuredRoot =
+    typeof ctx.config.mailArchiveRoot === 'string' && ctx.config.mailArchiveRoot.trim() !== ''
+      ? ctx.config.mailArchiveRoot.trim()
+      : null;
   return {
     env,
     ctx,
     mailRoot,
     dbPath: join(mailRoot, 'index.db'),
+    archiveRootDir: configuredRoot,
     cleanup: () => env.cleanup(),
   };
+}
+
+/**
+ * 测试用 mail_sync 调用参数封装：默认补 mode: 'archive'（现有 40+ 用例都依赖"调用即归档"），
+ * 显式给了 mode（例如 search）则原样保留；归档根默认由 makeMailTestEnv 写入配置。
+ */
+export function withArchiveMode(args: Record<string, unknown> = {}): Record<string, unknown> {
+  if (args.mode !== undefined) return args;
+  return { ...args, mode: 'archive' };
 }
 
 export function listFiles(root: string): string[] {

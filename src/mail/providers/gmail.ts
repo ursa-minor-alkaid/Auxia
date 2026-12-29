@@ -6,7 +6,17 @@ import type { ToolCtx } from '../../tools/types.js';
 import { CredentialError, ProviderError, ProviderHttpError, RefreshFailedError } from '../errors.js';
 import { clearRefreshFailed, markRefreshFailed, readTokenFile, resolveOAuthSettings, writeTokenFile } from '../secret.js';
 import type { ProviderSyncResult } from '../types.js';
-import { dedupeStrings, ingestOne, newTally, normalizeInternalDate, type MailProvider } from './types.js';
+import {
+  compareMetadataEntries,
+  dedupeStrings,
+  ingestOne,
+  matchesMetadataFilters,
+  newTally,
+  normalizeInternalDate,
+  type MailProvider,
+  type MetadataEntry,
+  type MetadataPage,
+} from './types.js';
 
 export const GMAIL_READONLY_SCOPE = 'https://www.googleapis.com/auth/gmail.readonly';
 const GMAIL_API_BASE = 'https://gmail.googleapis.com/gmail/v1/users/me';
@@ -47,6 +57,35 @@ export interface GmailHistoryPage {
   nextPageToken?: string;
 }
 
+export interface GmailMetadataQuery {
+  since?: string;
+  until?: string;
+  from?: string;
+  subject?: string;
+  keyword?: string;
+  limit: number;
+}
+
+export interface GmailMessageMetadata {
+  id: string;
+  subject: string;
+  from: string;
+  to: string;
+  /** 服务器收到时间（ISO 8601）；未知时 null */
+  date: string | null;
+  hasAttachments: boolean;
+}
+
+export interface GmailMetadataPage {
+  entries: GmailMessageMetadata[];
+  truncated: boolean;
+}
+
+export interface GmailMetadataOptions {
+  signal?: AbortSignal;
+  deadline?: number;
+}
+
 export interface GmailApi {
   getProfile(): Promise<{ historyId: string }>;
   listHistory(startHistoryId: string): Promise<GmailHistoryResult>;
@@ -56,6 +95,8 @@ export interface GmailApi {
   /** 分页枚举全量 ID（可选实现；未实现时回退 listMessageIds 一次性返回） */
   listMessageIdsPage?(options: GmailListOptions): Promise<GmailMessageListPage>;
   getRaw(id: string): Promise<GmailRawMessage>;
+  /** 只查元数据（search 模式；不请求 format=raw）。可选实现。 */
+  searchMetadata?(query: GmailMetadataQuery, options?: GmailMetadataOptions): Promise<GmailMetadataPage>;
 }
 
 function stringField(value: unknown): string | undefined {
@@ -322,6 +363,87 @@ export class HttpGmailApi implements GmailApi {
     const internalDate = normalizeInternalDate(data.internalDate);
     return internalDate !== undefined ? { raw, internalDate } : { raw };
   }
+
+  /**
+   * 只查元数据：messages.list（INBOX + q）→ 逐条 messages/{id}?format=metadata&metadataHeaders=Subject&From&To&Date。
+   * 绝不请求 format=raw，也不下载正文与附件。
+   */
+  async searchMetadata(query: GmailMetadataQuery, options: GmailMetadataOptions = {}): Promise<GmailMetadataPage> {
+    const qParts: string[] = [];
+    if (query.since) qParts.push(`after:${query.since.replace(/-/g, '/')}`);
+    if (query.until) qParts.push(`before:${query.until.replace(/-/g, '/')}`);
+    if (query.from && query.from.trim() !== '') qParts.push(`from:${quoteGmailTerm(query.from)}`);
+    if (query.subject && query.subject.trim() !== '') qParts.push(`subject:${quoteGmailTerm(query.subject)}`);
+    if (query.keyword && query.keyword.trim() !== '') qParts.push(quoteGmailTerm(query.keyword));
+    const q = qParts.join(' ');
+    const params = new URLSearchParams({
+      maxResults: String(Math.min(500, Math.max(query.limit * 2, query.limit))),
+      labelIds: 'INBOX',
+    });
+    if (q !== '') params.set('q', q);
+    const listData = await this.requestJson<{ messages?: Array<{ id?: unknown }>; nextPageToken?: unknown }>(
+      `${GMAIL_API_BASE}/messages?${params.toString()}`,
+    );
+    const ids: string[] = [];
+    if (Array.isArray(listData.messages)) {
+      for (const msg of listData.messages) {
+        if (typeof msg?.id === 'string' && msg.id !== '') ids.push(msg.id);
+      }
+    }
+    let truncated = stringField(listData.nextPageToken) !== undefined;
+    const entries: GmailMessageMetadata[] = [];
+    for (const id of ids) {
+      if (options.signal?.aborted === true) {
+        truncated = true;
+        break;
+      }
+      if (options.deadline !== undefined && Date.now() >= options.deadline) {
+        truncated = true;
+        break;
+      }
+      const metadataParams = new URLSearchParams({ format: 'metadata' });
+      for (const header of ['Subject', 'From', 'To', 'Date']) metadataParams.append('metadataHeaders', header);
+      const detail = await this.requestJson<{
+        internalDate?: unknown;
+        payload?: { headers?: Array<{ name?: unknown; value?: unknown }> };
+      }>(`${GMAIL_API_BASE}/messages/${encodeURIComponent(id)}?${metadataParams.toString()}`);
+      const headers = detail.payload?.headers ?? [];
+      const date = normalizeInternalDate(detail.internalDate) ?? null;
+      const entry: GmailMessageMetadata = {
+        id,
+        subject: gmailHeaderValue(headers, 'Subject'),
+        from: gmailHeaderValue(headers, 'From'),
+        to: gmailHeaderValue(headers, 'To'),
+        date,
+        // format=metadata 只返回头信息，无法得知附件；Gmail 元数据检索固定为 false。
+        hasAttachments: false,
+      };
+      if (!matchesMetadataFilters(entry, query)) continue;
+      if (entries.length >= query.limit) {
+        truncated = true;
+        break;
+      }
+      entries.push(entry);
+    }
+    entries.sort((a, b) => compareMetadataEntries({ date: a.date, remoteId: a.id }, { date: b.date, remoteId: b.id }));
+    return { entries, truncated };
+  }
+}
+
+function quoteGmailTerm(value: string): string {
+  const trimmed = value.trim();
+  if (trimmed === '') return '';
+  return /\s/.test(trimmed) ? `"${trimmed.replace(/"/g, ' ')}"` : trimmed;
+}
+
+function gmailHeaderValue(headers: ReadonlyArray<{ name?: unknown; value?: unknown }>, name: string): string {
+  const lower = name.toLowerCase();
+  for (const header of headers) {
+    if (typeof header?.name === 'string' && header.name.toLowerCase() === lower && typeof header.value === 'string') {
+      return header.value;
+    }
+  }
+  return '';
 }
 
 export function isGmailHistoryExpired(err: unknown): boolean {
@@ -388,6 +510,38 @@ function parseGmailState(raw: Record<string, unknown> | null): GmailSyncState | 
 export function createGmailProvider(api: GmailApi): MailProvider {
   return {
     provider: 'gmail',
+    async searchMetadata({ query, signal, deadline }): Promise<MetadataPage> {
+      if (signal?.aborted === true) return { entries: [], truncated: false };
+      if (!api.searchMetadata) throw new ProviderError('Gmail 元数据检索不可用');
+      const page = await api.searchMetadata(query, {
+        ...(signal !== undefined ? { signal } : {}),
+        ...(deadline !== undefined ? { deadline } : {}),
+      });
+      const entries: MetadataEntry[] = page.entries
+        .filter((entry) => matchesMetadataFilters(entry, query))
+        .map((entry) => ({
+          remoteId: entry.id,
+          date: entry.date,
+          from: entry.from,
+          to: entry.to,
+          subject: entry.subject,
+          hasAttachments: entry.hasAttachments,
+        }));
+      entries.sort(compareMetadataEntries);
+      let truncated = page.truncated;
+      if (entries.length > query.limit) {
+        entries.length = query.limit;
+        truncated = true;
+      }
+      return { entries, truncated };
+    },
+    async fetchRawById(remoteId: string) {
+      const fetched = await api.getRaw(remoteId);
+      return {
+        raw: fetched.raw,
+        ...(fetched.internalDate !== undefined ? { internalDate: fetched.internalDate } : {}),
+      };
+    },
     async sync({ cursor, ingest, isArchived, window, budget, signal, checkpoint }): Promise<ProviderSyncResult> {
       const tally = newTally();
       const prevHistory = cursor && typeof cursor.historyId === 'string' ? cursor.historyId : '';

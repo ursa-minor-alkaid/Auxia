@@ -1,7 +1,7 @@
 // SQLite 索引（内置 node:sqlite，不依赖 better-sqlite3）。
 // FTS5 使用 trigram 分词器，detail 必须为默认 full（detail='none' 会让 >=4 字中文查询报 phrase queries 错误）。
 // mail_list / mail_search 只访问索引（不读取正文 .md 文件）；LIKE 慢速路径使用索引内 body_text。
-import { mkdirSync } from 'node:fs';
+import { existsSync, mkdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type { MailFilter, MailListEntry, MailRecord, MailSearchHit, StoredMailRecord, CursorState } from './types.js';
@@ -524,6 +524,42 @@ export class MailIndex {
     const row = this.db.prepare('SELECT COUNT(*) AS c FROM messages_fts').get() as Row | undefined;
     return row ? asNumber(row.c) : 0;
   }
+}
+
+/**
+ * 只读判定远端消息是否已归档（search 模式用）：只读打开 index.db，用 message_refs（account + remote_id）
+ * 或 messages.msgid 判断；不创建库、不写任何表。库不存在 / 表缺失 / 损坏时返回空集合。
+ */
+export function readArchivedFlags(
+  dbPath: string | null,
+  account: string,
+  remoteIds: readonly string[],
+): Set<string> {
+  const flags = new Set<string>();
+  if (!dbPath || remoteIds.length === 0 || !existsSync(dbPath)) return flags;
+  let db: DatabaseSync | null = null;
+  try {
+    db = new DatabaseSync(dbPath, { readOnly: true });
+    const refStmt = db.prepare('SELECT 1 AS one FROM message_refs WHERE account = ? AND remote_id = ?');
+    const msgStmt = db.prepare('SELECT 1 AS one FROM messages WHERE msgid = ?');
+    for (const remoteId of remoteIds) {
+      if (flags.has(remoteId)) continue;
+      if (refStmt.get(account, remoteId) !== undefined) {
+        flags.add(remoteId);
+        continue;
+      }
+      if (msgStmt.get(remoteId) !== undefined) flags.add(remoteId);
+    }
+  } catch {
+    // 只读判定失败按未归档处理
+  } finally {
+    try {
+      db?.close();
+    } catch {
+      // 关闭失败不影响结果
+    }
+  }
+  return flags;
 }
 
 export function toListEntry(record: MailRecord, mailRoot: string): MailListEntry {

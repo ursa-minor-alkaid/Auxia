@@ -22,7 +22,16 @@ import { CredentialError, MailNetworkError, ProviderError, RefreshFailedError } 
 import { M365_DEFAULT_IMAP_HOST, M365_DEFAULT_IMAP_PORT, acquireM365AccessToken } from '../m365-auth.js';
 import { readAuthCode, readRateLimitConfig } from '../secret.js';
 import type { PartialFetchProgress, ProviderSyncResult } from '../types.js';
-import { ingestOne, newTally, normalizeInternalDate, type MailProvider } from './types.js';
+import {
+  compareMetadataEntries,
+  ingestOne,
+  matchesMetadataFilters,
+  newTally,
+  normalizeInternalDate,
+  type MailProvider,
+  type MetadataEntry,
+  type MetadataPage,
+} from './types.js';
 
 export interface ImapMailboxState {
   uidvalidity: number;
@@ -55,14 +64,41 @@ export interface ImapFetchedChunk {
   internalDate?: string;
 }
 
+export interface ImapSearchRange {
+  since: string | null;
+  until: string | null;
+  /** 可选：发件人包含（服务端 SEARCH FROM） */
+  from?: string;
+  /** 可选：主题包含（服务端 SEARCH SUBJECT） */
+  subject?: string;
+  /** 可选：全文关键词（服务端 SEARCH TEXT） */
+  text?: string;
+}
+
+/** 一条 IMAP 元数据（envelope + bodyStructure + internalDate + size；不含原文）。 */
+export interface ImapMetadataMessage {
+  uid: number;
+  subject: string;
+  from: string;
+  to: string;
+  /** 服务器收到时间（ISO 8601）；未返回时不带。 */
+  internalDate?: string;
+  hasAttachments: boolean;
+}
+
 export interface ImapApi {
   state(): Promise<ImapMailboxState>;
   /** afterUid 为 null 表示全量；否则返回 uid >= afterUid 的邮件 UID。 */
   listUidsSince(afterUid: number | null): Promise<number[]>;
-  /** 按服务器收到时间搜索：SINCE since / BEFORE until（日期 YYYY-MM-DD；null 表示该端不设界）。 */
-  searchUids(range: { since: string | null; until: string | null }): Promise<number[]>;
+  /** 按服务器收到时间与可选 from / subject / text 搜索（日期 YYYY-MM-DD；null 表示该端不设界）。 */
+  searchUids(range: ImapSearchRange): Promise<number[]>;
   /** 批量取一批 UID 的原文与服务器收到时间（按账号 batchSize 分块请求）；缺失的 UID 不返回。 */
   fetchMany(uids: number[], options?: ImapFetchOptions): Promise<ImapFetchedMessage[]>;
+  /**
+   * 批量取一批 UID 的元数据（envelope + bodyStructure + internalDate + size，不取原文）。可选实现；
+   * 未实现时元数据检索不可用。
+   */
+  fetchMetadata?(uids: number[], options?: ImapFetchOptions): Promise<ImapMetadataMessage[]>;
   fetchRaw(uid: number): Promise<Buffer>;
   /**
    * 分段取单封邮件的原始字节（从 offset 起最多 maxLength 字节）。可选实现；
@@ -175,6 +211,48 @@ function isImapAuthErrorFor(record: Record<string, unknown>): boolean {
   return /authentication\s*failed|invalid credentials|login failed|authenticate failed|authentication_failed|authorization_failed/i.test(
     text,
   );
+}
+
+function imapStructureHasAttachment(node: unknown): boolean {
+  if (!node || typeof node !== 'object') return false;
+  const record = node as { disposition?: unknown; childNodes?: unknown };
+  const disposition = typeof record.disposition === 'string' ? record.disposition.toLowerCase() : '';
+  if (disposition.includes('attachment')) return true;
+  if (Array.isArray(record.childNodes)) {
+    for (const child of record.childNodes) {
+      if (imapStructureHasAttachment(child)) return true;
+    }
+  }
+  return false;
+}
+
+function formatImapAddressList(list: unknown): string {
+  if (!Array.isArray(list)) return '';
+  const parts: string[] = [];
+  for (const item of list) {
+    if (!item || typeof item !== 'object') continue;
+    const record = item as { name?: unknown; address?: unknown };
+    const name = typeof record.name === 'string' ? record.name.trim() : '';
+    const address = typeof record.address === 'string' ? record.address.trim() : '';
+    if (name !== '' && address !== '') parts.push(`${name} <${address}>`);
+    else if (address !== '') parts.push(address);
+    else if (name !== '') parts.push(name);
+  }
+  return parts.join(', ');
+}
+
+function parseImapMetadataMessage(msg: FetchMessageObject): ImapMetadataMessage | null {
+  if (typeof msg.uid !== 'number' || !Number.isFinite(msg.uid)) return null;
+  const envelope = msg.envelope;
+  const internalDate = normalizeInternalDate(msg.internalDate);
+  return {
+    uid: msg.uid,
+    subject: envelope && typeof envelope.subject === 'string' ? envelope.subject : '',
+    from: formatImapAddressList(envelope?.from),
+    to: formatImapAddressList(envelope?.to),
+    ...(internalDate !== undefined ? { internalDate } : {}),
+    hasAttachments: imapStructureHasAttachment(msg.bodyStructure),
+  };
 }
 
 export class RealImapApi implements ImapApi {
@@ -432,11 +510,14 @@ export class RealImapApi implements ImapApi {
     });
   }
 
-  async searchUids(range: { since: string | null; until: string | null }): Promise<number[]> {
+  async searchUids(range: ImapSearchRange): Promise<number[]> {
     return this.runRequest(async (client) => {
-      const query: { since?: Date; before?: Date } = {};
+      const query: { since?: Date; before?: Date; from?: string; subject?: string; text?: string } = {};
       if (range.since) query.since = new Date(`${range.since}T00:00:00.000Z`);
       if (range.until) query.before = new Date(`${range.until}T00:00:00.000Z`);
+      if (range.from !== undefined && range.from.trim() !== '') query.from = range.from.trim();
+      if (range.subject !== undefined && range.subject.trim() !== '') query.subject = range.subject.trim();
+      if (range.text !== undefined && range.text.trim() !== '') query.text = range.text.trim();
       const found = await client.search(query, { uid: true });
       const uids = Array.isArray(found)
         ? found.filter((value): value is number => typeof value === 'number' && Number.isFinite(value))
@@ -484,6 +565,58 @@ export class RealImapApi implements ImapApi {
               }
             : undefined,
           (reason) => new ImapFetchInterruptedError(reason, [...out, ...collected]),
+        );
+      });
+      out.push(...fetched);
+    }
+    return out;
+  }
+
+  /**
+   * 只取元数据：请求 envelope + bodyStructure + internalDate + size（绝不传 source / 不下载原文），
+   * 按账号 batchSize 分块并复用限速 / 550 退避与超时中断。
+   */
+  async fetchMetadata(uids: number[], options?: ImapFetchOptions): Promise<ImapMetadataMessage[]> {
+    const unique = Array.from(new Set(uids)).filter((uid) => Number.isFinite(uid));
+    const out: ImapMetadataMessage[] = [];
+    const deadline = options?.timeoutMs !== undefined ? Date.now() + options.timeoutMs : undefined;
+    // imapflow 2.15.2 的 FetchQueryObject 支持 envelope / bodyStructure（不传 source，不下载原文）。
+    const query: Parameters<ImapFlow['fetch']>[1] = {
+      uid: true,
+      envelope: true,
+      bodyStructure: true,
+      internalDate: true,
+      size: true,
+    };
+    for (let offset = 0; offset < unique.length; offset += this.batchSize) {
+      if (options?.signal?.aborted === true) {
+        throw new ImapFetchInterruptedError('aborted');
+      }
+      let remainingMs: number | undefined;
+      if (deadline !== undefined) {
+        remainingMs = deadline - Date.now();
+        if (remainingMs <= 0) throw new ImapFetchInterruptedError('timeout');
+      }
+      const chunk = unique.slice(offset, offset + this.batchSize);
+      const fetched = await this.runRequest(async (client) => {
+        const collected: ImapMetadataMessage[] = [];
+        const iterate = (async (): Promise<ImapMetadataMessage[]> => {
+          for await (const rawMsg of client.fetch(chunk.join(','), query, { uid: true })) {
+            const parsed = parseImapMetadataMessage(rawMsg);
+            if (parsed) collected.push(parsed);
+          }
+          return collected;
+        })();
+        return this.raceWithInterrupt(
+          client,
+          iterate,
+          remainingMs !== undefined || options?.signal !== undefined
+            ? {
+                ...(remainingMs !== undefined ? { timeoutMs: remainingMs } : {}),
+                ...(options?.signal !== undefined ? { signal: options.signal } : {}),
+              }
+            : undefined,
+          (reason) => new ImapFetchInterruptedError(reason),
         );
       });
       out.push(...fetched);
@@ -681,6 +814,92 @@ function cleanupStalePartials(ctx: ToolCtx, account: MailAccountConfig, keepPath
 export function createImapProvider(api: ImapApi, providerKind: 'imap' | 'm365' = 'imap'): MailProvider {
   return {
     provider: providerKind,
+    async searchMetadata({ account, query, signal, deadline }): Promise<MetadataPage> {
+      if (signal?.aborted === true) return { entries: [], truncated: false };
+      if (!api.fetchMetadata) throw new ProviderError('IMAP 元数据检索不可用');
+      const state = await api.state();
+      const fromText = query.from?.trim() ?? '';
+      const subjectText = query.subject?.trim() ?? '';
+      const keywordText = query.keyword?.trim() ?? '';
+      const hasConstraint = Boolean(
+        (query.since !== undefined && query.since !== '') ||
+          (query.until !== undefined && query.until !== '') ||
+          fromText !== '' ||
+          subjectText !== '' ||
+          keywordText !== '',
+      );
+      const range: ImapSearchRange = {
+        since: query.since ?? null,
+        until: query.until ?? null,
+        ...(fromText !== '' ? { from: fromText } : {}),
+        ...(subjectText !== '' ? { subject: subjectText } : {}),
+        ...(keywordText !== '' ? { text: keywordText } : {}),
+      };
+      const found = hasConstraint ? await api.searchUids(range) : await api.listUidsSince(null);
+      let uids = Array.from(new Set(found))
+        .filter((uid) => Number.isFinite(uid))
+        .sort((a, b) => b - a);
+      const batchSize = Math.max(1, readRateLimitConfig(account).batchSize);
+      const candidateCap = Math.max(query.limit * 4, 200);
+      let truncated = uids.length > candidateCap;
+      if (truncated) uids = uids.slice(0, candidateCap);
+      const matches: MetadataEntry[] = [];
+      for (let offset = 0; offset < uids.length; offset += batchSize) {
+        const cancelled = Boolean(signal?.aborted);
+        if (cancelled || (deadline !== undefined && Date.now() >= deadline)) {
+          truncated = true;
+          break;
+        }
+        const chunk = uids.slice(offset, offset + batchSize);
+        let meta: ImapMetadataMessage[];
+        try {
+          const remainingMs = deadline !== undefined ? Math.max(1, deadline - Date.now()) : undefined;
+          meta = await api.fetchMetadata!(chunk, {
+            ...(remainingMs !== undefined ? { timeoutMs: remainingMs } : {}),
+            ...(signal !== undefined ? { signal } : {}),
+          });
+        } catch (err) {
+          if (err instanceof ImapFetchInterruptedError) {
+            truncated = true;
+            break;
+          }
+          throw err;
+        }
+        for (const message of meta) {
+          const entry: MetadataEntry = {
+            remoteId: `${state.uidvalidity}:${message.uid}`,
+            date: message.internalDate ?? null,
+            from: message.from,
+            to: message.to,
+            subject: message.subject,
+            hasAttachments: message.hasAttachments,
+          };
+          if (!matchesMetadataFilters(entry, query)) continue;
+          matches.push(entry);
+        }
+      }
+      matches.sort(compareMetadataEntries);
+      const entries = matches.slice(0, query.limit);
+      if (matches.length > entries.length) truncated = true;
+      return { entries, truncated };
+    },
+    async fetchRawById(remoteId: string) {
+      const matched = /^(\d+):(\d+)$/.exec(remoteId.trim());
+      if (!matched) throw new ProviderError('IMAP 远端 ID 格式应为 uidvalidity:uid');
+      const validity = Number(matched[1]);
+      const uid = Number(matched[2]);
+      const state = await api.state();
+      if (state.uidvalidity !== validity) {
+        throw new ProviderError('IMAP UIDVALIDITY 已变化，无法按旧 ID 取原文');
+      }
+      const fetched = await api.fetchMany([uid]);
+      const found = fetched[0];
+      if (!found) throw new ProviderError('IMAP 未找到指定邮件');
+      return {
+        raw: found.raw,
+        ...(found.internalDate !== undefined ? { internalDate: found.internalDate } : {}),
+      };
+    },
     async sync({ account, ctx, cursor, ingest, isArchived, window, budget, signal, checkpoint }): Promise<ProviderSyncResult> {
       const tally = newTally();
       const processedBefore = checkpoint?.processedBefore ?? 0;

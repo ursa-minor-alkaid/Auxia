@@ -1,8 +1,9 @@
 import { existsSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type { MailAccountConfig } from '../core/config.js';
 import { expandHome } from '../core/paths.js';
-import type { ArchivePaths } from '../core/paths.js';
+import type { ArchivePaths, MailRootSource } from '../core/paths.js';
 import { readAuthCodeSafe, resolveTokenPath } from '../mail/secret.js';
 import {
   aggregatePendingIssues,
@@ -41,6 +42,10 @@ interface StatusSummary {
     root: string;
     dirs: Record<string, boolean>;
   } | null;
+  /** 邮件根路径（配置了 mailArchiveRoot 时是 <mailArchiveRoot>/mail；否则回退旧项目内根） */
+  mailRoot: string | null;
+  /** 邮件根来源：config = 全局配置 mailArchiveRoot；legacy = 旧项目内根（只读回退） */
+  mailRootSource: MailRootSource | null;
   createdDirs: string[];
   failedDirs: Array<{ path: string; error: string }>;
   disk: DiskStatus | null;
@@ -270,7 +275,7 @@ function buildMailStatusSection(ctx: ToolCtx, archive: ArchivePaths | null): Mai
     }
     if (account.incompleteSync) {
       pendingIssues.push(
-        `账号 ${account.id} 有未完成的同步（mode=${account.incompleteSync.mode}，已处理 ${account.incompleteSync.processed} 封），请再次调用 mail_sync 继续`,
+        `账号 ${account.id} 有未完成的同步（mode=${account.incompleteSync.mode}，已处理 ${account.incompleteSync.processed} 封），存在未完成的归档，需用户明确要求后才可继续`,
       );
     }
   }
@@ -284,9 +289,18 @@ async function buildStatus(ctx: ToolCtx): Promise<StatusSummary> {
   const archive = paths.archive;
   const mail = buildMailStatusSection(ctx, archive);
   const dirs = { ...mail.dirs };
+  const mailRootIssues: string[] = [];
+  if (archive && archive.mailSource === 'config') {
+    const legacyMailRoot = join(expandHome(ctx.config.inboxProjectRoot), 'resources', '文档汇总', 'mail');
+    if (existsSync(legacyMailRoot)) {
+      mailRootIssues.push(
+        `旧的项目内邮箱归档仍在原处（${legacyMailRoot}），不会自动迁移；配置的邮件根为 ${archive.mail}`,
+      );
+    }
+  }
   const pendingIssues = aggregatePendingIssues({
     coreIssues: core.coreIssues,
-    domainIssues: mail.pendingIssues,
+    domainIssues: [...mail.pendingIssues, ...mailRootIssues],
     reloadError: ctx.configState.reloadError,
     redact: (input) => guard.redact(input),
   });
@@ -294,6 +308,8 @@ async function buildStatus(ctx: ToolCtx): Promise<StatusSummary> {
     configured: core.configured,
     config: core.config,
     archive: core.archive ? { root: core.archive.root, dirs } : null,
+    mailRoot: core.mail ? core.mail.root : null,
+    mailRootSource: core.mail ? core.mail.source : null,
     createdDirs: core.createdDirs,
     failedDirs: core.failedDirs,
     disk: core.disk,
@@ -304,7 +320,7 @@ async function buildStatus(ctx: ToolCtx): Promise<StatusSummary> {
 }
 
 const STATUS_DESCRIPTION = [
-  '返回行政助手当前状态短摘要：配置是否就绪（已配置 / 未配置）、配置加载时间与最近一次重载失败原因、归档根目录与各子目录是否存在、磁盘可用空间、各邮箱账号上次同步时间/游标是否存在、token 健康状态（ok / missing / refresh_failed 等状态字）、未决问题列表。',
+  '返回行政助手当前状态短摘要：配置是否就绪（已配置 / 未配置）、配置加载时间与最近一次重载失败原因、归档根目录与各子目录是否存在、邮件根路径与来源（mailRoot / mailRootSource：config = 全局 mailArchiveRoot，legacy = 旧项目内根只读回退）、磁盘可用空间（按邮件根统计）、各邮箱账号上次同步时间/游标是否存在、token 健康状态（ok / missing / refresh_failed 等状态字）、未决问题列表。',
   '配置热加载：每次工具调用前按配置文件修改时间与大小检查，改配置后无需重启即可生效；新配置无效时沿用上次有效配置，并在 config.reload_error 报告原因（config 内带 loaded_at / mtime / reload_error）。',
   '边界：只返回路径与状态字，绝不返回密码、token、授权码、会话密钥等任何凭据值；不触发取密、提交表单或发送消息。',
 ].join('\n');

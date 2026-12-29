@@ -56,9 +56,90 @@ export interface ProviderSyncInput {
   checkpoint?: SyncCheckpoint;
 }
 
+/** 元数据检索条件（search 模式，账号级；since / until 为 YYYY-MM-DD；均为可选，limit 为返回条数上限）。 */
+export interface MetadataQuery {
+  since?: string;
+  until?: string;
+  from?: string;
+  subject?: string;
+  keyword?: string;
+  limit: number;
+}
+
+/** 一条邮件元数据（不含正文与附件内容）。 */
+export interface MetadataEntry {
+  /** 远端消息 ID（Gmail id / Graph id / IMAP uidvalidity:uid） */
+  remoteId: string;
+  /** 服务器收到时间（ISO 8601）；未知时 null */
+  date: string | null;
+  from: string;
+  to: string;
+  subject: string;
+  hasAttachments: boolean;
+}
+
+export interface MetadataPage {
+  entries: MetadataEntry[];
+  /** 是否还有更多匹配未返回（达到 limit 或服务端还有下一页） */
+  truncated: boolean;
+}
+
+export interface MetadataSearchInput {
+  account: MailAccountConfig;
+  ctx: ToolCtx;
+  query: MetadataQuery;
+  /** 请求取消信号 */
+  signal?: AbortSignal;
+  /** 整次调用预算的截止时间（epoch ms） */
+  deadline?: number;
+}
+
+/** 按远端 ID 取回的原始邮件（ids 归档模式使用）。 */
+export interface ProviderRawMessage {
+  raw: Buffer;
+  internalDate?: string;
+}
+
+/** 元数据客户端过滤：服务端不支持的条件在已取元数据上做大小写不敏感子串匹配。 */
+export function matchesMetadataFilters(
+  entry: { from: string; to: string; subject: string },
+  query: { from?: string; subject?: string; keyword?: string },
+): boolean {
+  const fromNeedle = query.from?.trim().toLowerCase() ?? '';
+  const subjectNeedle = query.subject?.trim().toLowerCase() ?? '';
+  const keywordNeedle = query.keyword?.trim().toLowerCase() ?? '';
+  if (fromNeedle !== '' && !entry.from.toLowerCase().includes(fromNeedle)) return false;
+  if (subjectNeedle !== '' && !entry.subject.toLowerCase().includes(subjectNeedle)) return false;
+  if (keywordNeedle !== '') {
+    const haystack = `${entry.subject}\n${entry.from}\n${entry.to}`.toLowerCase();
+    if (!haystack.includes(keywordNeedle)) return false;
+  }
+  return true;
+}
+
+/** 元数据条目按日期倒序（无日期排最后）；用于各 provider 统一排序。 */
+export function compareMetadataEntries(
+  a: { date: string | null; remoteId: string },
+  b: { date: string | null; remoteId: string },
+): number {
+  const da = a.date ?? '';
+  const db = b.date ?? '';
+  if (da !== db) {
+    if (da === '') return 1;
+    if (db === '') return -1;
+    return da < db ? 1 : -1;
+  }
+  if (a.remoteId === b.remoteId) return 0;
+  return a.remoteId < b.remoteId ? 1 : -1;
+}
+
 export interface MailProvider {
   readonly provider: 'gmail' | 'outlook' | 'imap' | 'm365';
   sync(input: ProviderSyncInput): Promise<ProviderSyncResult>;
+  /** 只查元数据（search 模式）：不下载正文 / 附件、不写任何文件。可选实现。 */
+  searchMetadata?(input: MetadataSearchInput): Promise<MetadataPage>;
+  /** 按远端 ID 直接取原文（archive 模式 ids 用）：不枚举、不动游标。可选实现。 */
+  fetchRawById?(remoteId: string): Promise<ProviderRawMessage>;
 }
 
 export interface SyncTally {

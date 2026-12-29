@@ -124,7 +124,7 @@ export interface SyncWindow {
   until: string | null;
 }
 
-export type SyncWindowSource = 'call' | 'config' | 'default';
+export type SyncWindowSource = 'call' | 'config' | 'default' | 'archive_baseline';
 
 /** 返回给调用方的生效窗口与来源。lookback_days 为 null 表示 since 直接给出。 */
 export interface EffectiveSyncWindow extends SyncWindow {
@@ -170,7 +170,7 @@ export interface ProviderSyncResult {
 export interface AccountSyncSummary {
   account: string;
   provider: MailProvider;
-  mode: 'full' | 'incremental' | 'failed' | 'not_processed';
+  mode: 'full' | 'incremental' | 'ids' | 'failed' | 'not_processed';
   added: number;
   skipped: number;
   /** 下载前按远端消息 ID 判重直接跳过的数量 */
@@ -203,7 +203,7 @@ export interface SyncRunSummary {
   preSkipped: number;
   skippedAttachments: number;
   failed: number;
-  /** 是否还有未完成的同步（再次调用 mail_sync 继续） */
+  /** 是否还有未完成的同步（存在未完成的归档，需用户明确要求后才可继续） */
   hasMore: boolean;
   /** hasMore 为 true 时的中文提示 */
   hint?: string;

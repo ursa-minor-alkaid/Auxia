@@ -17,7 +17,16 @@ import {
   type OAuthSettings,
 } from '../secret.js';
 import type { ProviderSyncResult, SyncWindow } from '../types.js';
-import { ingestOne, newTally, normalizeInternalDate, type MailProvider } from './types.js';
+import {
+  compareMetadataEntries,
+  ingestOne,
+  matchesMetadataFilters,
+  newTally,
+  normalizeInternalDate,
+  type MailProvider,
+  type MetadataEntry,
+  type MetadataPage,
+} from './types.js';
 
 export const OUTLOOK_SCOPES = ['Mail.Read', 'User.Read', 'offline_access'];
 const GRAPH_BASE = 'https://graph.microsoft.com/v1.0';
@@ -101,9 +110,56 @@ export interface OutlookDeltaPage {
   deltaLink?: string;
 }
 
+export interface OutlookMetadataQuery {
+  since?: string;
+  until?: string;
+  from?: string;
+  subject?: string;
+  keyword?: string;
+  limit: number;
+}
+
+export interface OutlookMessageMetadata {
+  id: string;
+  subject: string;
+  from: string;
+  to: string;
+  date: string | null;
+  hasAttachments: boolean;
+}
+
+export interface OutlookMetadataPage {
+  entries: OutlookMessageMetadata[];
+  truncated: boolean;
+}
+
+export interface OutlookMetadataOptions {
+  signal?: AbortSignal;
+  deadline?: number;
+}
+
 export interface OutlookApi {
   getDelta(request: OutlookDeltaRequest): Promise<OutlookDeltaPage>;
   getRaw(id: string): Promise<Buffer>;
+  /** 只查元数据（search 模式）。可选实现。 */
+  searchMetadata?(query: OutlookMetadataQuery, options?: OutlookMetadataOptions): Promise<OutlookMetadataPage>;
+}
+
+/**
+ * 元数据检索 URL：只查收件箱（mailFolders/inbox），按接收时间倒序，$filter 仅带时间范围。
+ * from / subject / keyword 由客户端对已取元数据做大小写不敏感子串过滤。
+ */
+export function buildOutlookMetadataUrl(query: OutlookMetadataQuery, top: number): string {
+  const filters: string[] = [];
+  if (query.since) filters.push(`receivedDateTime ge ${query.since}T00:00:00Z`);
+  if (query.until) filters.push(`receivedDateTime le ${query.until}T23:59:59Z`);
+  const params = new URLSearchParams({
+    $select: 'id,subject,from,toRecipients,receivedDateTime,hasAttachments',
+  });
+  if (filters.length > 0) params.set('$filter', filters.join(' and '));
+  params.set('$orderby', 'receivedDateTime desc');
+  params.set('$top', String(top));
+  return `${GRAPH_BASE}/me/mailFolders/inbox/messages?${params.toString()}`;
 }
 
 function isAllowedGraphUrl(raw: string): boolean {
@@ -233,6 +289,76 @@ export class HttpOutlookApi implements OutlookApi {
       throw new ProviderError('Microsoft Graph 返回的邮件内容无法读取');
     }
   }
+
+  /**
+   * 只查元数据：收件箱 /me/mailFolders/inbox/messages，$select 元数据字段 + $filter 时间范围 + $orderby 倒序，
+   * 按 @odata.nextLink 分页；from / subject / keyword 在客户端对已取元数据做子串过滤。
+   */
+  async searchMetadata(query: OutlookMetadataQuery, options: OutlookMetadataOptions = {}): Promise<OutlookMetadataPage> {
+    const top = Math.min(100, Math.max(query.limit, 10));
+    let nextUrl: string | undefined = buildOutlookMetadataUrl(query, top);
+    const entries: OutlookMessageMetadata[] = [];
+    let truncated = false;
+    let pages = 0;
+    while (nextUrl !== undefined && pages < 10) {
+      if (options.signal?.aborted === true || (options.deadline !== undefined && Date.now() >= options.deadline)) {
+        truncated = true;
+        break;
+      }
+      const res = await this.fetchWithAuth(nextUrl, 'application/json');
+      let data: {
+        value?: Array<{
+          id?: unknown;
+          subject?: unknown;
+          from?: { emailAddress?: { name?: unknown; address?: unknown } };
+          toRecipients?: Array<{ emailAddress?: { name?: unknown; address?: unknown } }>;
+          receivedDateTime?: unknown;
+          hasAttachments?: unknown;
+        }>;
+        '@odata.nextLink'?: unknown;
+      };
+      try {
+        data = (await res.json()) as typeof data;
+      } catch {
+        throw new ProviderError('Microsoft Graph 返回内容无法解析');
+      }
+      for (const item of Array.isArray(data.value) ? data.value : []) {
+        if (!item || typeof item.id !== 'string' || item.id === '') continue;
+        const entry: OutlookMessageMetadata = {
+          id: item.id,
+          subject: typeof item.subject === 'string' ? item.subject : '',
+          from: graphEmailAddress(item.from?.emailAddress),
+          to: (Array.isArray(item.toRecipients) ? item.toRecipients : [])
+            .map((recipient) => graphEmailAddress(recipient?.emailAddress))
+            .filter((value) => value !== '')
+            .join(', '),
+          date: typeof item.receivedDateTime === 'string' && item.receivedDateTime !== '' ? item.receivedDateTime : null,
+          hasAttachments: item.hasAttachments === true,
+        };
+        if (!matchesMetadataFilters(entry, query)) continue;
+        if (entries.length >= query.limit) {
+          truncated = true;
+          break;
+        }
+        entries.push(entry);
+      }
+      if (truncated) break;
+      const next = data['@odata.nextLink'];
+      nextUrl = typeof next === 'string' && next !== '' ? next : undefined;
+      pages += 1;
+    }
+    if (!truncated && nextUrl !== undefined) truncated = true;
+    entries.sort((a, b) => compareMetadataEntries({ date: a.date, remoteId: a.id }, { date: b.date, remoteId: b.id }));
+    return { entries, truncated };
+  }
+}
+
+function graphEmailAddress(address: { name?: unknown; address?: unknown } | undefined): string {
+  if (!address) return '';
+  const name = typeof address.name === 'string' ? address.name.trim() : '';
+  const email = typeof address.address === 'string' ? address.address.trim() : '';
+  if (name !== '' && email !== '') return `${name} <${email}>`;
+  return email !== '' ? email : name;
 }
 
 export function isOutlookDeltaExpired(err: unknown): boolean {
@@ -322,6 +448,34 @@ function parseOutlookState(raw: Record<string, unknown> | null): OutlookSyncStat
 export function createOutlookProvider(api: OutlookApi): MailProvider {
   return {
     provider: 'outlook',
+    async searchMetadata({ query, signal, deadline }): Promise<MetadataPage> {
+      if (signal?.aborted === true) return { entries: [], truncated: false };
+      if (!api.searchMetadata) throw new ProviderError('Outlook 元数据检索不可用');
+      const page = await api.searchMetadata(query, {
+        ...(signal !== undefined ? { signal } : {}),
+        ...(deadline !== undefined ? { deadline } : {}),
+      });
+      const entries: MetadataEntry[] = page.entries
+        .filter((entry) => matchesMetadataFilters(entry, query))
+        .map((entry) => ({
+          remoteId: entry.id,
+          date: entry.date,
+          from: entry.from,
+          to: entry.to,
+          subject: entry.subject,
+          hasAttachments: entry.hasAttachments,
+        }));
+      entries.sort(compareMetadataEntries);
+      let truncated = page.truncated;
+      if (entries.length > query.limit) {
+        entries.length = query.limit;
+        truncated = true;
+      }
+      return { entries, truncated };
+    },
+    async fetchRawById(remoteId: string) {
+      return { raw: await api.getRaw(remoteId) };
+    },
     async sync({ cursor, ingest, isArchived, window, budget, signal, checkpoint }): Promise<ProviderSyncResult> {
       const tally = newTally();
       const loaded = parseOutlookState(checkpoint?.load() ?? null);

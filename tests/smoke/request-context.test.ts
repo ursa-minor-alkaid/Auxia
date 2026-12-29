@@ -148,7 +148,7 @@ describe('工具请求上下文（signal / 进度通知）', () => {
       const tool = registerMailTools(env.ctx).find((item) => item.name === 'mail_sync')!;
       const progress: number[] = [];
       const result = await tool.handler(
-        {},
+        { mode: 'archive' },
         {
           onProgress: (value) => progress.push(value),
         },

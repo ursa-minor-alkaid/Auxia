@@ -77,7 +77,7 @@ export function subtractDays(dateOnly: string, days: number): string {
 
 /**
  * 解析某账号本次生效的窗口：
- * 下界（since / lookbackDays）调用参数优先，其次账号 sync 配置，最后默认 105 天；
+ * 下界（since / lookbackDays）调用参数优先，其次目标归档目录基线（archive 模式），其次账号 sync 配置，最后默认 105 天；
  * since 与 lookbackDays 同时给出时 since 优先；lookbackDays: 0 表示不设下界（since = null）。
  * until 只来自调用参数或配置。
  */
@@ -85,6 +85,7 @@ export function resolveSyncWindow(
   account: MailAccountConfig,
   input: SyncMailWindowInput,
   now: Date = new Date(),
+  archiveBaseline: string | null = null,
 ): EffectiveSyncWindow {
   const sync = account.sync;
   const today = todayUtc(now);
@@ -104,6 +105,10 @@ export function resolveSyncWindow(
       lookbackDays = input.lookbackDays;
       since = subtractDays(today, input.lookbackDays);
     }
+  } else if (archiveBaseline !== null && isValidDateOnly(archiveBaseline)) {
+    // 目标归档目录已有归档：以该账号最新归档日期（含当日）为下界增量补齐。
+    since = archiveBaseline;
+    source = 'archive_baseline';
   } else if (sync?.since !== undefined) {
     since = sync.since;
     source = 'config';

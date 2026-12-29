@@ -9,7 +9,7 @@ import { createImapProvider, type ImapApi, type ImapFetchedMessage } from '../..
 import { clearProviderOverrides, setProviderOverride } from '../../src/mail/providers/index.js';
 import { registerMailTools } from '../../src/tools/mail.js';
 import type { ToolCtx } from '../../src/tools/types.js';
-import { makeMailTestEnv, makeSimpleMail, type MailTestEnv } from './fixtures.js';
+import { makeMailTestEnv, makeSimpleMail, withArchiveMode, type MailTestEnv } from './fixtures.js';
 import type { TestEnv } from '../core/helpers.js';
 
 async function callTool(
@@ -19,7 +19,7 @@ async function callTool(
 ): Promise<{ json: Record<string, any>; isError?: boolean }> {
   const tool = registerMailTools(ctx).find((item) => item.name === name);
   if (!tool) throw new Error(`工具未注册：${name}`);
-  const result = await tool.handler(args);
+  const result = await tool.handler(name === 'mail_sync' ? withArchiveMode(args) : args);
   const text = result.content[0]?.text ?? '';
   let json: Record<string, any> = {};
   try {

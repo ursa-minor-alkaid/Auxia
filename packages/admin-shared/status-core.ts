@@ -1,6 +1,6 @@
 import { existsSync, statfsSync } from 'node:fs';
 import type { ConfigState } from './config-file.js';
-import type { ArchiveDomain, ArchivePaths, Paths } from './paths.js';
+import type { ArchiveDomain, ArchivePaths, MailRootSource, Paths } from './paths.js';
 
 /** status 配置块：只报路径与加载状态，绝不回传配置取值。 */
 export interface StatusConfigBlock {
@@ -27,6 +27,8 @@ export interface StatusCore {
   configured: boolean;
   config: StatusConfigBlock;
   archive: { root: string } | null;
+  /** 邮箱域（domains 含 mail 且已配置时）：邮件根路径与来源（config = 全局 mailArchiveRoot / legacy = 旧项目内根） */
+  mail: { root: string; source: MailRootSource } | null;
   createdDirs: string[];
   failedDirs: Array<{ path: string; error: string }>;
   disk: DiskStatus | null;
@@ -117,6 +119,8 @@ export async function buildStatusCore(
 ): Promise<StatusCore> {
   const ensured = await ctx.paths.ensure(domains);
   const archive: ArchivePaths | null = ctx.paths.archive;
+  const wantsMail = domains.includes('mail');
+  const wantsIm = domains.includes('im');
   const coreIssues: string[] = [];
   if (!ctx.config.configured) {
     coreIssues.push(ctx.config.error ?? '未配置（缺少 config.json）');
@@ -124,13 +128,17 @@ export async function buildStatusCore(
   for (const failed of ensured.failed) {
     coreIssues.push(`目录不可用：${failed.path}（${failed.error}）`);
   }
+  // 磁盘统计按邮件根（邮箱域）/ 共享归档根（IM 域）；目标目录尚未创建时退回到最近的已存在目录。
+  const diskTarget = archive ? (wantsMail && !wantsIm ? archive.mail : archive.root) : ctx.paths.home.root;
+  const disk = diskStatus(diskTarget) ?? diskStatus(archive ? archive.root : ctx.paths.home.root) ?? diskStatus(ctx.paths.home.root);
   return {
     configured: ctx.config.configured,
     config: buildConfigStatusBlock(ctx.config, ctx.configState, ctx.guard),
     archive: archive ? { root: archive.root } : null,
+    mail: archive && wantsMail ? { root: archive.mail, source: archive.mailSource } : null,
     createdDirs: ensured.created,
     failedDirs: ensured.failed,
-    disk: diskStatus(archive ? archive.root : ctx.paths.home.root),
+    disk,
     coreIssues,
   };
 }
