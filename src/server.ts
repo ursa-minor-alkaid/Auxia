@@ -36,7 +36,7 @@ export function runTool(ctx: ToolCtx, def: ToolDef, args: unknown, req?: ToolReq
   return runtime.runTool(ctx, def, args, req);
 }
 
-/** 单个 stdio MCP server 承载全部工具（server 名与版本由合并 server 注入）。 */
+/** 邮箱 server；IM 归档见 packages/im-archive。 */
 export function startServer(ctx: ToolCtx, tools: ToolDef[]): Promise<ServerHandle> {
   return runtime.startServer(ctx, tools);
 }

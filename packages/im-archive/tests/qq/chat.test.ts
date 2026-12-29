@@ -1,7 +1,8 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { makeCtx, makeTestEnv, writeJson } from '../core/helpers.js';
+import { makeTestEnv, writeJson } from '../../../../tests/core/helpers.js';
+import { createImContext as makeCtx } from '../../src/runtime.js';
 import { CHAT_IMPORT_MAX_BYTES, importQqChat } from '../../src/qq/chat.js';
 import {
   listChatManifestLocations,
@@ -10,7 +11,7 @@ import {
 } from '../../src/qq/manifest.js';
 import { chatRawManifestPath, checkWriteTarget } from '../../src/qq/paths.js';
 import { registerQqTools } from '../../src/tools/qq.js';
-import type { ToolCtx } from '../../src/tools/types.js';
+import type { ToolCtx } from '../../src/types.js';
 import { listFilesRecursive, sha1Of, snapshotTree, writeFixture } from './sim.js';
 
 const CHAT_LINE_1 = '管理员：明天上午9点交材料';
@@ -73,7 +74,6 @@ describe('QQ 聊天记录人工投递（qq_chat_import）', () => {
     mkdirSync(sourceDir, { recursive: true });
     writeJson(env.configPath, {
       inboxProjectRoot: env.inbox,
-      accounts: [],
       wechat: { sourceDirs: [], layout: '3x' },
       qq: { sourceDirs: [sourceDir] },
     });
@@ -233,7 +233,6 @@ describe('QQ 聊天记录人工投递（qq_chat_import）', () => {
     const incoming = join(env.root, 'incoming');
     writeJson(env.configPath, {
       inboxProjectRoot: env.inbox,
-      accounts: [],
       wechat: { sourceDirs: [], layout: '3x' },
       qq: { sourceDirs: [sourceDir] },
     });
@@ -323,7 +322,6 @@ describe('QQ 聊天记录人工投递（qq_chat_import）', () => {
     );
     writeJson(env.configPath, {
       inboxProjectRoot: env.inbox,
-      accounts: [],
       wechat: { sourceDirs: [], layout: '3x' },
       qq: { sourceDirs: [sourceDir] },
     });
@@ -446,7 +444,6 @@ describe('QQ 聊天记录人工投递（qq_chat_import）', () => {
     mkdirSync(sourceDir, { recursive: true });
     writeJson(env.configPath, {
       inboxProjectRoot: env.inbox,
-      accounts: [],
       wechat: { sourceDirs: [], layout: '3x' },
       qq: { sourceDirs: [sourceDir] },
     });

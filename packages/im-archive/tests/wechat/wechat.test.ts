@@ -12,14 +12,15 @@ import {
 import { open } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { makeCtx, makeTestEnv, writeJson } from '../core/helpers.js';
-import { DEFAULT_ALLOWED_EXTENSIONS } from '../../src/core/config.js';
+import { makeTestEnv, writeJson } from '../../../../tests/core/helpers.js';
+import { createImContext as makeCtx } from '../../src/runtime.js';
+import { DEFAULT_ALLOWED_EXTENSIONS } from '../../src/config.js';
 import { archiveWechat } from '../../src/wechat/archive.js';
 import type { ArchiveHooks, ReadHandle } from '../../src/wechat/archive.js';
 import { parseDerivedManifest, parseRawManifest } from '../../src/wechat/manifest.js';
 import { checkWriteTarget } from '../../src/wechat/paths.js';
 import { registerWechatTools } from '../../src/tools/wechat.js';
-import type { ToolCtx } from '../../src/tools/types.js';
+import type { ToolCtx } from '../../src/types.js';
 import {
   buildSim3x,
   buildSim4x,
@@ -99,7 +100,6 @@ describe('微信归档域', () => {
     const sim = buildSim3x(env.root);
     writeJson(env.configPath, {
       inboxProjectRoot: env.inbox,
-      accounts: [],
       wechat: { sourceDirs: [sim.dir], layout: '3x', backupPolicy: LEGACY_BACKUP_POLICY },
     });
     const ctx = makeCtx(env.env);
@@ -239,7 +239,6 @@ describe('微信归档域', () => {
     const sim = buildSim4x(env.root);
     writeJson(env.configPath, {
       inboxProjectRoot: env.inbox,
-      accounts: [],
       wechat: { sourceDirs: [sim.dir], layout: '4x', backupPolicy: LEGACY_BACKUP_POLICY },
     });
     const ctx = makeCtx(env.env);
@@ -296,7 +295,7 @@ describe('微信归档域', () => {
     expect(missingResult.isError).toBe(false);
     expect(missingResult.json?.messages.join('\n')).toContain('微信源目录不存在');
 
-    writeJson(env.configPath, { accounts: [], wechat: { sourceDirs: [], layout: '3x' } });
+    writeJson(env.configPath, { wechat: { sourceDirs: [], layout: '3x' } });
     const unconfigured = await callTool(makeCtx(env.env), 'wechat_archive');
     expect(unconfigured.isError).toBe(true);
     expect(unconfigured.text).toContain('inboxProjectRoot');
@@ -313,7 +312,6 @@ describe('微信归档域', () => {
     writeFixture(stable, 'STABLE-CONTENT', '2026-03-03T04:00:00.000Z');
     writeJson(env.configPath, {
       inboxProjectRoot: env.inbox,
-      accounts: [],
       wechat: { sourceDirs: [dir], layout: '3x', backupPolicy: LEGACY_BACKUP_POLICY },
     });
     const ctx = makeCtx(env.env);
@@ -361,7 +359,6 @@ describe('微信归档域', () => {
     writeFixture(locked, 'REAL-LOCKED-CONTENT', '2026-01-11T04:00:00.000Z');
     writeJson(env.configPath, {
       inboxProjectRoot: env.inbox,
-      accounts: [],
       wechat: { sourceDirs: [dir], layout: '3x', backupPolicy: LEGACY_BACKUP_POLICY },
     });
     const ctx = makeCtx(env.env);
@@ -451,7 +448,6 @@ describe('微信归档域', () => {
     writeFixture(source, 'VERSION-1', '2026-04-01T04:00:00.000Z');
     writeJson(env.configPath, {
       inboxProjectRoot: env.inbox,
-      accounts: [],
       wechat: { sourceDirs: [dir], layout: '3x', backupPolicy: LEGACY_BACKUP_POLICY },
     });
     const ctx = makeCtx(env.env);
@@ -491,7 +487,6 @@ describe('微信归档域', () => {
     unlinkSync(sim.changingFile);
     writeJson(env.configPath, {
       inboxProjectRoot: env.inbox,
-      accounts: [],
       wechat: { sourceDirs: [sim.dir], layout: '3x', backupPolicy: LEGACY_BACKUP_POLICY },
     });
     const ctx = makeCtx(env.env);
@@ -715,7 +710,6 @@ describe('微信归档域', () => {
 
     writeJson(env.configPath, {
       inboxProjectRoot: env.inbox,
-      accounts: [],
       wechat: { sourceDirs: [dir], layout: '3x' },
     });
     const ctx = makeCtx(env.env);
@@ -775,7 +769,6 @@ describe('微信归档域', () => {
 
     writeJson(env.configPath, {
       inboxProjectRoot: env.inbox,
-      accounts: [],
       wechat: {
         sourceDirs: [dir],
         layout: '3x',
@@ -818,7 +811,6 @@ describe('微信归档域', () => {
 
     writeJson(env.configPath, {
       inboxProjectRoot: env.inbox,
-      accounts: [],
       wechat: {
         sourceDirs: [dir],
         layout: '3x',
@@ -883,7 +875,6 @@ describe('微信归档域', () => {
     writeFixture(recentPdf, 'RECENT-PDF', new Date(baseMs - 10 * 24 * 60 * 60 * 1000).toISOString());
     writeJson(env.configPath, {
       inboxProjectRoot: env.inbox,
-      accounts: [],
       wechat: { sourceDirs: [dir], layout: '3x' },
     });
     const ctx = makeCtx(env.env);
@@ -943,7 +934,6 @@ describe('微信归档域', () => {
     writeFixture(old, 'OLD', '2026-06-01T00:00:00.000Z');
     writeJson(env.configPath, {
       inboxProjectRoot: env.inbox,
-      accounts: [],
       wechat: { sourceDirs: [dir], layout: '3x' },
     });
     const ctx = makeCtx(env.env);
@@ -992,7 +982,6 @@ describe('微信归档域', () => {
     writeFixture(join(monthDir, 'doc.pdf'), 'DOC', '2026-12-20T00:00:00.000Z');
     writeJson(env.configPath, {
       inboxProjectRoot: env.inbox,
-      accounts: [],
       wechat: { sourceDirs: [dir], layout: '3x' },
     });
     const ctx = makeCtx(env.env);
@@ -1029,7 +1018,6 @@ describe('微信归档域', () => {
     writeFixture(recentPdf, 'RECENT-PDF', new Date(baseMs - 10 * 24 * 60 * 60 * 1000).toISOString());
     writeJson(env.configPath, {
       inboxProjectRoot: env.inbox,
-      accounts: [],
       wechat: { sourceDirs: [dir], layout: '3x' },
     });
     const ctx = makeCtx(env.env);

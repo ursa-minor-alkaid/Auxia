@@ -10,6 +10,7 @@ import {
   loadConfig,
   resolveConfigPath,
 } from '../../src/core/config.js';
+import { loadImConfig } from '../../packages/im-archive/src/config.js';
 import { cleanupTempDir, makeTempDir, makeTestEnv, validConfig, writeJson } from './helpers.js';
 
 describe('config 加载与校验', () => {
@@ -56,7 +57,7 @@ describe('config 加载与校验', () => {
       path: '~/.admin-assistant/tokens/qq-main.json',
     });
     expect(config.accounts[1]?.secretRef).toEqual({ type: 'env', name: 'AA_GMAIL_TOKEN' });
-    expect(config.wechat.layout).toBe('3x');
+    expect(loadImConfig(env.env).wechat.layout).toBe('3x');
     expect(config.memory.maxBytes).toBe(25600);
   });
 
@@ -118,7 +119,10 @@ describe('config 加载与校验', () => {
     expect(loadConfig({ AA_CONFIG: configPath, AA_HOME: join(dir, 'home') }).error).toContain('重复');
 
     writeJson(configPath, { ...base, wechat: { sourceDirs: [], layout: '5x' } });
-    expect(loadConfig({ AA_CONFIG: configPath, AA_HOME: join(dir, 'home') }).error).toContain('layout');
+    const imBad = loadImConfig({ AA_CONFIG: configPath, AA_HOME: join(dir, 'home') });
+    expect(imBad.configured).toBe(false);
+    expect(imBad.error).toContain('layout');
+    expect(loadConfig({ AA_CONFIG: configPath, AA_HOME: join(dir, 'home') }).configured).toBe(true);
 
     writeJson(configPath, {
       ...base,
@@ -223,7 +227,7 @@ describe('config 加载与校验', () => {
     const config = loadConfig({ AA_CONFIG: configPath, AA_HOME: join(dir, 'home') });
     expect(config.configured).toBe(true);
     expect(config.memoryProjectRoot).toBeUndefined();
-    expect(config.wechat.backupPolicy).toBeUndefined();
+    expect(loadImConfig({ AA_CONFIG: configPath, AA_HOME: join(dir, 'home') }).wechat.backupPolicy).toBeUndefined();
     expect(config.memory.proposalTtlHours).toBeUndefined();
     expect(config.accounts[0]).not.toHaveProperty('sync');
     expect(config.accounts[0]).not.toHaveProperty('rateLimit');
@@ -346,7 +350,7 @@ describe('config 加载与校验', () => {
     const dir = tempDir();
     const configPath = join(dir, 'config.json');
     const base = validConfig(join(dir, 'inbox'));
-    const load = () => loadConfig({ AA_CONFIG: configPath, AA_HOME: join(dir, 'home') });
+    const load = () => loadImConfig({ AA_CONFIG: configPath, AA_HOME: join(dir, 'home') });
 
     writeJson(configPath, {
       ...base,
@@ -382,7 +386,7 @@ describe('config 加载与校验', () => {
     const dir = tempDir();
     const configPath = join(dir, 'config.json');
     const base = validConfig(join(dir, 'inbox'));
-    const load = () => loadConfig({ AA_CONFIG: configPath, AA_HOME: join(dir, 'home') });
+    const load = () => loadImConfig({ AA_CONFIG: configPath, AA_HOME: join(dir, 'home') });
 
     // 旧配置没有 qq 段仍然通过，并补默认值。
     writeJson(configPath, base);
@@ -462,5 +466,67 @@ describe('config 加载与校验', () => {
       expect(bad.configured).toBe(false);
       expect(bad.error).toContain('proposalTtlHours');
     }
+  });
+
+  it('配置分域三态：只有 accounts / 只有 wechat+qq / 两者都有 / 对方段写错不影响本 server', () => {
+    const dir = tempDir();
+    const configPath = join(dir, 'config.json');
+    const inbox = join(dir, 'inbox');
+    const env = { AA_CONFIG: configPath, AA_HOME: join(dir, 'home') };
+    const mail = () => loadConfig(env);
+    const im = () => loadImConfig(env);
+
+    // 只有 accounts：邮箱可用，IM 报缺 wechat。
+    writeJson(configPath, { inboxProjectRoot: inbox, accounts: [] });
+    expect(mail().configured).toBe(true);
+    const imMissingWechat = im();
+    expect(imMissingWechat.configured).toBe(false);
+    expect(imMissingWechat.error).toContain('wechat');
+
+    // 只有 wechat + qq：IM 可用，邮箱报缺 accounts。
+    writeJson(configPath, {
+      inboxProjectRoot: inbox,
+      wechat: { sourceDirs: [], layout: '3x' },
+      qq: { sourceDirs: [] },
+    });
+    expect(im().configured).toBe(true);
+    const mailMissingAccounts = mail();
+    expect(mailMissingAccounts.configured).toBe(false);
+    expect(mailMissingAccounts.error).toContain('accounts');
+
+    // 两者都有：两个 server 都可用。
+    writeJson(configPath, {
+      inboxProjectRoot: inbox,
+      accounts: [{ id: 'a', provider: 'gmail' }],
+      wechat: { sourceDirs: [], layout: '3x' },
+      qq: { sourceDirs: [] },
+    });
+    expect(mail().configured).toBe(true);
+    expect(im().configured).toBe(true);
+
+    // 对方段写错（accounts 非法）不影响 IM server。
+    writeJson(configPath, {
+      inboxProjectRoot: inbox,
+      accounts: [{ id: 'bad', provider: 'pop3' }],
+      wechat: { sourceDirs: [], layout: '3x' },
+      qq: { sourceDirs: [] },
+    });
+    expect(im().configured).toBe(true);
+    expect(mail().configured).toBe(false);
+
+    // 对方段写错（wechat 非法）不影响邮箱 server。
+    writeJson(configPath, {
+      inboxProjectRoot: inbox,
+      accounts: [],
+      wechat: { sourceDirs: [], layout: '5x' },
+    });
+    expect(mail().configured).toBe(true);
+    expect(im().configured).toBe(false);
+
+    // IM 域同样强制 inboxProjectRoot（错误文案与邮箱域一致）。
+    writeJson(configPath, { accounts: [], wechat: { sourceDirs: [], layout: '3x' } });
+    const imNoRoot = im();
+    expect(imNoRoot.configured).toBe(false);
+    expect(imNoRoot.error).toContain('inboxProjectRoot');
   });
 });

@@ -1,7 +1,8 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { makeCtx, makeTestEnv, writeJson } from '../core/helpers.js';
+import { makeTestEnv, writeJson } from '../../../../tests/core/helpers.js';
+import { createImContext as makeCtx } from '../../src/runtime.js';
 import { CHAT_IMPORT_MAX_BYTES, importWechatChat } from '../../src/wechat/chat.js';
 import {
   listChatManifestLocations,
@@ -10,7 +11,7 @@ import {
 } from '../../src/wechat/manifest.js';
 import { chatRawManifestPath, checkWriteTarget } from '../../src/wechat/paths.js';
 import { registerWechatTools } from '../../src/tools/wechat.js';
-import type { ToolCtx } from '../../src/tools/types.js';
+import type { ToolCtx } from '../../src/types.js';
 import { listFilesRecursive, sha1Of, snapshotTree, writeFixture } from './sim.js';
 
 const CHAT_LINE_1 = '管理员：明天上午9点交材料';
@@ -73,7 +74,6 @@ describe('微信聊天记录人工投递（wechat_chat_import）', () => {
     mkdirSync(sourceDir, { recursive: true });
     writeJson(env.configPath, {
       inboxProjectRoot: env.inbox,
-      accounts: [],
       wechat: { sourceDirs: [sourceDir], layout: '3x' },
     });
     const ctx = makeCtx(env.env);
@@ -230,7 +230,6 @@ describe('微信聊天记录人工投递（wechat_chat_import）', () => {
     const incoming = join(env.root, 'incoming');
     writeJson(env.configPath, {
       inboxProjectRoot: env.inbox,
-      accounts: [],
       wechat: { sourceDirs: [sourceDir], layout: '3x' },
     });
     writeFixture(join(sourceDir, 'FileStorage', 'File', '2026-01', '资料.pdf'), 'PDF-RAW', new Date().toISOString());
@@ -315,7 +314,6 @@ describe('微信聊天记录人工投递（wechat_chat_import）', () => {
     );
     writeJson(env.configPath, {
       inboxProjectRoot: env.inbox,
-      accounts: [],
       wechat: { sourceDirs: [sourceDir], layout: '3x' },
     });
     const ctx = makeCtx(env.env);
@@ -437,7 +435,6 @@ describe('微信聊天记录人工投递（wechat_chat_import）', () => {
     mkdirSync(sourceDir, { recursive: true });
     writeJson(env.configPath, {
       inboxProjectRoot: env.inbox,
-      accounts: [],
       wechat: { sourceDirs: [sourceDir], layout: '3x' },
     });
     const ctx = makeCtx(env.env);

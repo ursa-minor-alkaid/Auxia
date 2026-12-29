@@ -88,7 +88,7 @@ export async function syncMail(ctx: ToolCtx, arg?: unknown, req?: ToolReq): Prom
   }
   const archive = ctx.paths.archive;
   if (!archive) throw new MailToolError('未配置归档目录（缺少 inboxProjectRoot）');
-  const ensured = await ctx.paths.ensure();
+  const ensured = await ctx.paths.ensure(['mail']);
   const mailFailed = ensured.failed.some((item) => item.path === archive.mail);
   if (mailFailed) throw new MailToolError('归档 mail 目录不可用，请检查磁盘与权限');
 

@@ -1,10 +1,10 @@
 /**
- * QQ 已下载文件的只读归档引擎（与微信同构）。
+ * 微信已下载文件的只读归档引擎（M1-C1..C4 / W1..W4）。
  *
  * 红线：
- * - QQ 原目录只读：只以共享读方式打开源文件，绝不写入、重命名、删除或修改源文件属性；
- * - 原样层 qq/raw 只读：所有副本写入由本引擎按计算出的路径完成，其他工具写入 raw 一律拒绝；
- * - 不自动抓取聊天记录、不解密 QQ 数据库、不 Hook/注入 QQ 进程、不做 UI 自动化、不读取 QQ 数据目录；不推断文件属于哪个聊天；
+ * - 微信原目录只读：只以共享读方式打开源文件，绝不写入、重命名、删除或修改源文件属性；
+ * - 原样层 wechat/raw 只读：所有副本写入由本引擎按计算出的路径完成，其他工具写入 raw 一律拒绝；
+ * - 不自动抓取聊天记录、不解密微信数据库、不 Hook/注入微信进程、不做 UI 自动化、不读取微信数据目录；不推断文件属于哪个聊天；
  * - 未下载的文件不在归档范围（只复制源目录中已存在的普通文件）。
  */
 
@@ -24,18 +24,18 @@ import {
   safeFileName,
   safeUnlink,
   sourceKey,
-} from '../core/archive/copy.js';
-import type { ReadHandle } from '../core/archive/copy.js';
+} from '../archive/copy.js';
+import type { ReadHandle } from '../archive/copy.js';
 import {
   lookbackMinMtimeMs,
   resolveArchiveWindow,
   writeArchiveState,
-} from '../core/archive/state.js';
-import type { ArchiveWindow } from '../core/archive/state.js';
-import { walkDirectory } from '../core/archive/walk.js';
-import type { WalkCandidate, WalkPolicy, WalkStats } from '../core/archive/walk.js';
-import { DEFAULT_ALLOWED_EXTENSIONS, DEFAULT_BACKUP_LOOKBACK_DAYS } from '../core/config.js';
-import type { ToolCtx } from '../tools/types.js';
+} from '../archive/state.js';
+import type { ArchiveWindow } from '../archive/state.js';
+import { walkDirectory } from '../archive/walk.js';
+import type { WalkCandidate, WalkPolicy, WalkStats } from '../archive/walk.js';
+import { DEFAULT_ALLOWED_EXTENSIONS, DEFAULT_BACKUP_LOOKBACK_DAYS } from '../config.js';
+import type { ToolCtx } from '../types.js';
 import {
   checkExcluded,
   classifyKind,
@@ -53,12 +53,12 @@ import {
 } from './manifest.js';
 import {
   isInsideOrEqual,
-  qqPaths,
   resolveArchiveRel,
   resolveSourceDirs,
   toPosix,
+  wechatPaths,
 } from './paths.js';
-import type { ArchiveReport, PendingRetrySample, QqKind, RawManifestRow } from './types.js';
+import type { ArchiveReport, PendingRetrySample, RawManifestRow, WechatKind } from './types.js';
 
 export type { ReadHandle };
 export { isBusyError };
@@ -73,7 +73,7 @@ export interface ArchiveHooks {
 export interface ArchiveOptions {
   /**
    * 显式回溯天数覆盖（0 表示不限）；传入即按显式窗口归档，不读也不写首次归档基线。
-   * 缺省走首次全量 / 增量基线：首次按 config.qq.backupPolicy.lookbackDays，再缺省 60。
+   * 缺省走首次全量 / 增量基线：首次按 config.wechat.backupPolicy.lookbackDays，再缺省 60。
    */
   lookbackDays?: number;
   /** 当前时间（测试注入用）；缺省取系统时间。 */
@@ -81,6 +81,8 @@ export interface ArchiveOptions {
 }
 
 interface MonthState {
+  key: string;
+  layout: string;
   month: string;
   monthDir: string;
   filePath: string;
@@ -95,12 +97,13 @@ interface IndexedRow {
 }
 
 interface StableCandidate extends WalkCandidate {
-  kind: QqKind;
+  kind: WechatKind;
   month: string;
 }
 
-function createEmptyReport(): ArchiveReport {
+function createEmptyReport(layout: string): ArchiveReport & { layout: string } {
   return {
+    layout,
     added: 0,
     skipped: 0,
     duplicates: 0,
@@ -115,34 +118,35 @@ function createEmptyReport(): ArchiveReport {
 }
 
 interface ArchiveResult extends ArchiveReport {
+  layout: string;
   sourceDirs: string[];
-  rawRoot: string | null;
+  rawLane: string | null;
   window: ArchiveWindow;
 }
 
 /**
- * 执行一次 QQ 已下载文件只读归档。
+ * 执行一次微信已下载文件只读归档。
  * 源目录为空 / 不可用时返回明确提示而不是抛出；单文件异常记入 failed / pendingRetry，不中断整体。
  * 状态文件损坏时直接抛出（不吞成 messages），由工具层转成错误返回。
  */
-export async function archiveQq(
+export async function archiveWechat(
   ctx: ToolCtx,
   hooks: ArchiveHooks = {},
   options: ArchiveOptions = {},
 ): Promise<ArchiveResult> {
-  const policyConfig = ctx.config.qq.backupPolicy;
+  const layout = ctx.config.wechat.layout;
+  const policyConfig = ctx.config.wechat.backupPolicy;
   const configuredLookbackDays = policyConfig?.lookbackDays ?? DEFAULT_BACKUP_LOOKBACK_DAYS;
   const allowedExtensionList =
     policyConfig?.allowedExtensions && policyConfig.allowedExtensions.length > 0
       ? policyConfig.allowedExtensions
       : DEFAULT_ALLOWED_EXTENSIONS;
   const allowedExtensions = normalizeAllowedExtensions(allowedExtensionList);
-  const extraExcludedDirs = ctx.config.qq.excludedDirs ?? [];
   const nowRaw = options.now ?? Date.now();
   const nowMs = nowRaw instanceof Date ? nowRaw.getTime() : Number(nowRaw);
   const effectiveNowMs = Number.isFinite(nowMs) ? nowMs : Date.now();
-  const report = createEmptyReport();
-  const paths = qqPaths(ctx);
+  const report = createEmptyReport(layout);
+  const paths = wechatPaths(ctx);
   const sourceDirs = resolveSourceDirs(ctx);
   if (!paths) {
     const window: ArchiveWindow =
@@ -162,7 +166,7 @@ export async function archiveQq(
     const result: ArchiveResult = {
       ...report,
       sourceDirs,
-      rawRoot: null,
+      rawLane: null,
       window,
     };
     result.messages.push('未配置归档根目录（inboxProjectRoot 缺失）；未执行归档。');
@@ -170,7 +174,7 @@ export async function archiveQq(
   }
   const resolvedWindow = resolveArchiveWindow({
     archiveRoot: paths.archive.root,
-    platform: 'qq',
+    platform: 'wechat',
     nowMs: effectiveNowMs,
     ...(options.lookbackDays !== undefined ? { explicitLookbackDays: options.lookbackDays } : {}),
     defaultLookbackDays: configuredLookbackDays,
@@ -182,12 +186,12 @@ export async function archiveQq(
   const result: ArchiveResult = {
     ...report,
     sourceDirs,
-    rawRoot: paths.rawRoot,
+    rawLane: paths.rawLane,
     window: resolvedWindow.window,
   };
   if (sourceDirs.length === 0) {
     result.messages.push(
-      '未配置 QQ 源目录（qq.sourceDirs 为空）：没有可归档的文件；未下载的文件不在归档范围，不自动抓取聊天记录、不解密 QQ 数据库、不读取 QQ 数据目录。',
+      '未配置微信源目录（wechat.sourceDirs 为空）：没有可归档的文件；未下载的文件不在归档范围，不自动抓取聊天记录、不解密微信数据库、不读取微信数据目录。',
     );
     return result;
   }
@@ -223,14 +227,16 @@ export async function archiveQq(
       continue;
     }
     const state: MonthState = {
+      key: `${location.layout}/${location.month}`,
+      layout: location.layout,
       month: location.month,
-      monthDir: join(archive.qqRaw, location.month),
+      monthDir: join(archive.wechatRaw, location.layout, location.month),
       filePath: location.filePath,
       rows,
       dirty: false,
       existed: true,
     };
-    states.set(location.month, state);
+    states.set(state.key, state);
     for (const row of rows) {
       if (row.archiveRelPath === '' || row.sha1 === '') continue;
       bySource.set(sourceKey(row.sourcePath), { row, state });
@@ -241,11 +247,14 @@ export async function archiveQq(
     }
   }
 
-  const getState = (month: string): MonthState => {
-    const existing = states.get(month);
+  const getState = (monthLayout: string, month: string): MonthState => {
+    const key = `${monthLayout}/${month}`;
+    const existing = states.get(key);
     if (existing) return existing;
-    const monthDir = join(archive.qqRaw, month);
+    const monthDir = join(archive.wechatRaw, monthLayout, month);
     const state: MonthState = {
+      key,
+      layout: monthLayout,
       month,
       monthDir,
       filePath: join(monthDir, 'manifest.csv'),
@@ -253,7 +262,7 @@ export async function archiveQq(
       dirty: false,
       existed: false,
     };
-    states.set(month, state);
+    states.set(key, state);
     return state;
   };
 
@@ -327,13 +336,13 @@ export async function archiveQq(
     failed: result.failed,
   };
   const walkCallbacks = {
-    isExcludedDirectory: (relSegments: string[]) => isExcludedDirectory(relSegments, extraExcludedDirs),
-    isExcludedFile: (relSegments: string[]) => checkExcluded(relSegments, extraExcludedDirs).excluded,
+    isExcludedDirectory,
+    isExcludedFile: (relSegments: string[]) => checkExcluded(relSegments).excluded,
     isAllowedExtension,
   };
   for (const sourceDir of sourceDirs) {
     if (!existsSync(sourceDir)) {
-      result.messages.push(`QQ 源目录不存在，已跳过：${sourceDir}`);
+      result.messages.push(`微信源目录不存在，已跳过：${sourceDir}`);
       continue;
     }
     await walkDirectory(
@@ -386,7 +395,7 @@ export async function archiveQq(
       ...candidate,
       size: outcome.size,
       mtimeMs: outcome.mtimeMs,
-      kind: classifyKind(candidate.fileName),
+      kind: classifyKind(candidate.relSegments, candidate.fileName),
       month,
     });
   }
@@ -429,7 +438,7 @@ export async function archiveQq(
     const owner = byHash.get(sha1);
     if (owner && existsSync(absOf(owner.row.archiveRelPath))) {
       // 跨路径同内容：只保留一份副本，本路径在所在月清单记为 duplicate 并指向同一归档文件。
-      const targetState = getState(candidate.month);
+      const targetState = getState(layout, candidate.month);
       addRow(targetState, {
         sourcePath: candidate.sourcePath,
         size: candidate.size,
@@ -447,7 +456,9 @@ export async function archiveQq(
 
     // 新内容：决定目标相对路径（同月同类型同名冲突时加 sha1 短后缀）。
     const safeName = safeFileName(candidate.fileName);
-    const baseRel = toPosix(join('qq', 'raw', candidate.month, candidate.kind, safeName));
+    const baseRel = toPosix(
+      join('wechat', 'raw', layout, candidate.month, candidate.kind, safeName),
+    );
     let archiveRelPath = baseRel;
     let targetAbs = absOf(archiveRelPath);
     let previousRel: string | null = null;
@@ -468,9 +479,9 @@ export async function archiveQq(
       }
     }
 
-    // 归档副本只允许落在 qq/raw 之内（越界防护再校验一次）。
-    if (!isInsideOrEqual(archive.qqRaw, targetAbs)) {
-      addFailure(candidate.sourcePath, '拒绝写入：目标不在 qq/raw 内');
+    // 归档副本只允许落在 wechat/raw 之内（越界防护再校验一次）。
+    if (!isInsideOrEqual(archive.wechatRaw, targetAbs)) {
+      addFailure(candidate.sourcePath, '拒绝写入：目标不在 wechat/raw 内');
       continue;
     }
 
@@ -495,7 +506,7 @@ export async function archiveQq(
       continue;
     }
 
-    const targetState = getState(candidate.month);
+    const targetState = getState(layout, candidate.month);
     addRow(targetState, {
       sourcePath: candidate.sourcePath,
       size: candidate.size,
@@ -516,7 +527,7 @@ export async function archiveQq(
       rowsReferencing(previousRel, null).length === 0
     ) {
       const oldAbs = absOf(previousRel);
-      if (isInsideOrEqual(archive.qqRaw, oldAbs)) await safeUnlink(oldAbs);
+      if (isInsideOrEqual(archive.wechatRaw, oldAbs)) await safeUnlink(oldAbs);
     }
   }
 
@@ -547,7 +558,7 @@ export async function archiveQq(
 
   // 7. 首次全量归档执行后写入基线状态（临时文件 + rename）。
   if (resolvedWindow.firstArchiveState) {
-    writeArchiveState(paths.archive.root, 'qq', resolvedWindow.firstArchiveState);
+    writeArchiveState(paths.archive.root, 'wechat', resolvedWindow.firstArchiveState);
   }
 
   result.pendingRetry.samples = pendingSamples;

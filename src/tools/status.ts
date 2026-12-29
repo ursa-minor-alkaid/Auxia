@@ -3,8 +3,6 @@ import { DatabaseSync } from 'node:sqlite';
 import type { MailAccountConfig } from '../core/config.js';
 import { expandHome } from '../core/paths.js';
 import type { ArchivePaths } from '../core/paths.js';
-import { archiveStatePath, readArchiveState } from '../core/archive/state.js';
-import type { ArchivePlatform } from '../core/archive/state.js';
 import { readAuthCodeSafe, resolveTokenPath } from '../mail/secret.js';
 import {
   aggregatePendingIssues,
@@ -280,64 +278,15 @@ function buildMailStatusSection(ctx: ToolCtx, archive: ArchivePaths | null): Mai
   return { dirs, mailIndex: { path: mailIndexPath, exists: mailIndexExists }, accounts, pendingIssues };
 }
 
-interface BaselineStatus {
-  path: string;
-  exists: boolean;
-  valid: boolean;
-  firstArchiveAt: string | null;
-}
-
-/** 读取首次归档基线状态（只报存在 / 是否合法 / 首次归档时间，不返回状态文件内容）。 */
-function readBaselineStatus(archiveRoot: string, platform: ArchivePlatform): BaselineStatus {
-  const path = archiveStatePath(archiveRoot, platform);
-  if (!existsSync(path)) return { path, exists: false, valid: false, firstArchiveAt: null };
-  try {
-    const state = readArchiveState(archiveRoot, platform);
-    return {
-      path,
-      exists: true,
-      valid: state !== null,
-      firstArchiveAt: state !== null ? state.firstArchiveAt : null,
-    };
-  } catch {
-    return { path, exists: true, valid: false, firstArchiveAt: null };
-  }
-}
-
-interface ImStatusSection {
-  dirs: Record<string, boolean>;
-  baseline: { wechat: BaselineStatus; qq: BaselineStatus } | null;
-  pendingIssues: string[];
-}
-
-/** IM 域段落：wechat / qq 归档目录存在性与首次归档基线状态。 */
-function buildImStatusSection(archive: ArchivePaths | null): ImStatusSection {
-  if (!archive) return { dirs: {}, baseline: null, pendingIssues: [] };
-  const dirs = checkDirs([
-    ['wechat/raw', archive.wechatRaw],
-    ['wechat/derived', archive.wechatDerived],
-    ['wechat/derived/notes', archive.wechatDerivedNotes],
-    ['qq/raw', archive.qqRaw],
-    ['qq/derived', archive.qqDerived],
-    ['qq/derived/notes', archive.qqDerivedNotes],
-  ]);
-  const baseline = {
-    wechat: readBaselineStatus(archive.root, 'wechat'),
-    qq: readBaselineStatus(archive.root, 'qq'),
-  };
-  return { dirs, baseline, pendingIssues: [] };
-}
-
 async function buildStatus(ctx: ToolCtx): Promise<StatusSummary> {
   const { paths, guard } = ctx;
-  const core = await buildStatusCore(ctx, ['mail', 'im']);
+  const core = await buildStatusCore(ctx, ['mail']);
   const archive = paths.archive;
   const mail = buildMailStatusSection(ctx, archive);
-  const im = buildImStatusSection(archive);
-  const dirs = { ...mail.dirs, ...im.dirs };
+  const dirs = { ...mail.dirs };
   const pendingIssues = aggregatePendingIssues({
     coreIssues: core.coreIssues,
-    domainIssues: [...mail.pendingIssues, ...im.pendingIssues],
+    domainIssues: mail.pendingIssues,
     reloadError: ctx.configState.reloadError,
     redact: (input) => guard.redact(input),
   });

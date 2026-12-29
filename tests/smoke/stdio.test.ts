@@ -8,6 +8,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 const projectRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const entryPath = join(projectRoot, 'src', 'index.ts');
 const memoryEntryPath = join(projectRoot, 'packages', 'memory-mcp', 'src', 'index.ts');
+const imEntryPath = join(projectRoot, 'packages', 'im-archive', 'src', 'index.ts');
 
 interface RpcMessage {
   jsonrpc?: string;
@@ -122,7 +123,25 @@ function prepareEnv(): { tempRoot: string; env: NodeJS.ProcessEnv } {
   mkdirSync(home, { recursive: true });
   writeFileSync(
     configPath,
-    JSON.stringify({ inboxProjectRoot: inbox, accounts: [], wechat: { sourceDirs: [], layout: '3x' } }),
+    JSON.stringify({ inboxProjectRoot: inbox, accounts: [] }),
+    'utf8',
+  );
+  return { tempRoot, env: { ...process.env, AA_HOME: home, AA_CONFIG: configPath, AA_UNATTENDED: '' } };
+}
+
+function prepareImEnv(): { tempRoot: string; env: NodeJS.ProcessEnv } {
+  const tempRoot = mkdtempSync(join(tmpdir(), 'im-smoke-'));
+  const home = join(tempRoot, 'home');
+  const inbox = join(tempRoot, 'inbox');
+  const configPath = join(tempRoot, 'config.json');
+  mkdirSync(home, { recursive: true });
+  writeFileSync(
+    configPath,
+    JSON.stringify({
+      inboxProjectRoot: inbox,
+      wechat: { sourceDirs: [], layout: '3x' },
+      qq: { sourceDirs: [] },
+    }),
     'utf8',
   );
   return { tempRoot, env: { ...process.env, AA_HOME: home, AA_CONFIG: configPath, AA_UNATTENDED: '' } };
@@ -180,7 +199,7 @@ describe('stdio MCP 冒烟（源码经 tsx 启动）', () => {
       | Array<{ name: string; description?: string; inputSchema?: { type?: string } }>
       | undefined;
     expect(Array.isArray(tools)).toBe(true);
-    // 工具清单 = 行政助手 20 个工具（status + mail 6 + wechat 6 + qq 6 + memory_handoff）；
+    // 工具清单 = 邮箱 server 8 个工具（status + mail 6 + memory_handoff）；IM 归档见 packages/im-archive；
     // 必须与预期集合完全一致：不允许清单外工具、不允许重名、不允许缺失。
     const names = tools?.map((tool) => tool.name) ?? [];
     const expectedToolNames = [
@@ -191,18 +210,6 @@ describe('stdio MCP 冒烟（源码经 tsx 启动）', () => {
       'mail_delete',
       'mail_export',
       'mail_auth',
-      'wechat_archive',
-      'wechat_list',
-      'wechat_delete',
-      'wechat_export',
-      'wechat_note',
-      'wechat_chat_import',
-      'qq_archive',
-      'qq_list',
-      'qq_export',
-      'qq_delete',
-      'qq_note',
-      'qq_chat_import',
       'memory_handoff',
     ];
     expect([...names].sort()).toEqual([...expectedToolNames].sort());
@@ -267,6 +274,71 @@ describe('stdio MCP 冒烟（源码经 tsx 启动）', () => {
     const content = call.content as Array<{ type: string; text: string }> | undefined;
     expect(content?.[0]?.type).toBe('text');
     JSON.parse(content?.[0]?.text ?? '{}');
+
+    const exitCode = await client.closeAndWait();
+    expect(exitCode).toBe(0);
+
+    const parsed = client.stdoutLines.map((line) => JSON.parse(line) as Record<string, unknown>);
+    for (const message of parsed) {
+      expect(message.jsonrpc).toBe('2.0');
+    }
+    expect(parsed.filter((message) => message.id !== undefined).length).toBe(3);
+  });
+
+  it('IM 归档 server：initialize → tools/list 为 13 个 IM 工具 → status 可调用 → 干净退出', async () => {
+    const prepared = prepareImEnv();
+    tempRoot = prepared.tempRoot;
+    client = new StdioRpcClient(process.execPath, ['--import', 'tsx', imEntryPath], {
+      cwd: projectRoot,
+      env: prepared.env,
+    });
+
+    const init = await client.request('initialize', {
+      protocolVersion: '2025-06-18',
+      capabilities: {},
+      clientInfo: { name: 'im-smoke', version: '0.0.0' },
+    });
+    const serverInfo = init.serverInfo as { name?: string } | undefined;
+    expect(serverInfo?.name).toBe('im-archive');
+
+    client.notify('notifications/initialized');
+
+    const list = await client.request('tools/list', {});
+    const tools = list.tools as Array<{ name: string }> | undefined;
+    const names = tools?.map((tool) => tool.name) ?? [];
+    expect([...names].sort()).toEqual(
+      [
+        'status',
+        'wechat_archive',
+        'wechat_list',
+        'wechat_delete',
+        'wechat_export',
+        'wechat_note',
+        'wechat_chat_import',
+        'qq_archive',
+        'qq_list',
+        'qq_export',
+        'qq_delete',
+        'qq_note',
+        'qq_chat_import',
+      ].sort(),
+    );
+
+    const call = await client.request('tools/call', { name: 'status', arguments: {} });
+    expect(call.isError).not.toBe(true);
+    const content = call.content as Array<{ type: string; text: string }> | undefined;
+    expect(content?.[0]?.type).toBe('text');
+    const summary = JSON.parse(content?.[0]?.text ?? '{}') as {
+      configured?: boolean;
+      archive?: { root?: string } | null;
+      baseline?: { wechat?: { exists?: boolean }; qq?: { exists?: boolean } } | null;
+      pendingIssues?: unknown[];
+    };
+    expect(summary.configured).toBe(true);
+    expect(summary.archive?.root).toBe(join(tempRoot, 'inbox', 'resources', '文档汇总'));
+    expect(summary.baseline?.wechat?.exists).toBe(false);
+    expect(summary.baseline?.qq?.exists).toBe(false);
+    expect(Array.isArray(summary.pendingIssues)).toBe(true);
 
     const exitCode = await client.closeAndWait();
     expect(exitCode).toBe(0);

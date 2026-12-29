@@ -1,9 +1,9 @@
 /** 微信归档路径工具与越界写入防护。 */
 
 import { isAbsolute, join, relative, resolve } from 'node:path';
-import { expandHome } from '../core/paths.js';
-import type { ArchivePaths } from '../core/paths.js';
-import type { ToolCtx } from '../tools/types.js';
+import { expandHome } from '../../../admin-shared/paths.js';
+import type { ArchivePaths } from '../../../admin-shared/paths.js';
+import type { ToolCtx } from '../types.js';
 
 /** manifest 与返回 ID 统一使用 `/` 分隔（跨平台可读、可移植）。 */
 export function toPosix(value: string): string {

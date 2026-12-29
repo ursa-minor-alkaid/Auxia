@@ -1,6 +1,8 @@
 import { readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { expandHome, resolveAppHome } from './paths.js';
+import { validateConfigRoot, validateDeprecatedMemoryConfig } from './validate.js';
+import type { ConfigDomain, MemoryConfig } from './validate.js';
 
 export { resolveAppHome };
 
@@ -76,4 +78,68 @@ export function createConfigState(configPath: string): ConfigState {
     ...readConfigFileSignature(configPath),
     reloadError: null,
   };
+}
+
+/** 按域加载配置的结果：只包含所选域的已校验段落；未选中的域为 undefined。 */
+export interface LoadedDomainConfigs<TMail, TIm> {
+  configured: boolean;
+  configPath: string;
+  error?: string;
+  domains: ConfigDomain[];
+  mail?: TMail;
+  im?: TIm;
+  /** @deprecated 已迁移到独立的记忆 server；保留仅为兼容旧 config.json 的校验。 */
+  memory: MemoryConfig;
+}
+
+/** 各域记录校验器（入参为已通过根节点校验的配置对象）。 */
+export interface DomainConfigValidators<TMail, TIm> {
+  mail?: (raw: Record<string, unknown>) => TMail;
+  im?: (raw: Record<string, unknown>) => TIm;
+}
+
+function normalizeDomains(domains: readonly ConfigDomain[]): ConfigDomain[] {
+  const result: ConfigDomain[] = [];
+  if (domains.includes('mail')) result.push('mail');
+  if (domains.includes('im')) result.push('im');
+  return result;
+}
+
+/**
+ * 按域组合加载配置：永不抛出。只校验所选域的字段（共享根节点、内联凭据扫描与废弃记忆字段
+ * 兼容校验始终执行），供 admin-assistant（mail）与 im-archive（im）各自调用。
+ */
+export function loadConfigForDomains<TMail = unknown, TIm = unknown>(
+  env: NodeJS.ProcessEnv = process.env,
+  domains: readonly ConfigDomain[] = ['mail', 'im'],
+  validators: DomainConfigValidators<TMail, TIm> = {},
+): LoadedDomainConfigs<TMail, TIm> {
+  const configPath = resolveConfigPath(env);
+  const requested = normalizeDomains(domains);
+  const json = readConfigJsonFile(configPath);
+  if (!json.ok) {
+    return { configured: false, configPath, error: json.error, domains: requested, memory: {} };
+  }
+  try {
+    const root = validateConfigRoot(json.value);
+    const mail = requested.includes('mail') && validators.mail ? validators.mail(root) : undefined;
+    const im = requested.includes('im') && validators.im ? validators.im(root) : undefined;
+    const memory = validateDeprecatedMemoryConfig(root);
+    return {
+      configured: true,
+      configPath,
+      domains: requested,
+      ...(mail !== undefined ? { mail } : {}),
+      ...(im !== undefined ? { im } : {}),
+      memory,
+    };
+  } catch (err) {
+    return {
+      configured: false,
+      configPath,
+      error: err instanceof Error ? err.message : '配置校验失败',
+      domains: requested,
+      memory: {},
+    };
+  }
 }

@@ -1,13 +1,13 @@
-/** QQ 原样层月清单、聊天月清单与派生层清单的读写。 */
+/** 原样层月清单与派生层清单的读写。 */
 
 import { existsSync, mkdirSync, readdirSync, unlinkSync, writeFileSync } from 'node:fs';
-import { dirname } from 'node:path';
-import type { ArchivePaths } from '../core/paths.js';
-import { formatCsvRow, readCsvFile } from '../core/archive/csv.js';
+import { dirname, join } from 'node:path';
+import type { ArchivePaths } from '../../../admin-shared/paths.js';
+import { formatCsvRow, readCsvFile } from '../archive/csv.js';
 import { chatRawManifestPath, chatRawRoot, rawManifestPath } from './paths.js';
-import type { ChatManifestRow, DerivedManifestRow, QqKind, RawManifestRow } from './types.js';
+import type { ChatManifestRow, DerivedManifestRow, RawManifestRow, WechatKind } from './types.js';
 
-/** 原样层月清单列（与微信同构）。 */
+/** 原样层月清单必需列 + 辅助列（列顺序自定，必需列见 docs/02 §3）。 */
 export const RAW_MANIFEST_HEADER = [
   '原路径',
   'size',
@@ -20,7 +20,7 @@ export const RAW_MANIFEST_HEADER = [
   '更新时间',
 ] as const;
 
-/** 人工投递聊天记录月清单列（qq/raw/chat/YYYY-MM/manifest.csv）。 */
+/** 人工投递聊天记录月清单列（wechat/raw/chat/YYYY-MM/manifest.csv）。 */
 export const CHAT_MANIFEST_HEADER = [
   'sha1',
   '大小',
@@ -99,7 +99,7 @@ export function parseRawManifest(filePath: string): RawManifestRow[] {
     const size = Number.parseInt(col(line, 'size'), 10);
     const mtimeMs = Number.parseInt(col(line, 'mtime'), 10);
     const kindRaw = col(line, '类型');
-    const kind: QqKind = kindRaw === 'image' ? 'image' : 'file';
+    const kind: WechatKind = kindRaw === 'video' ? 'video' : 'file';
     const statusRaw = col(line, '状态');
     rows.push({
       sourcePath,
@@ -117,26 +117,31 @@ export function parseRawManifest(filePath: string): RawManifestRow[] {
 }
 
 export interface RawManifestLocation {
+  layout: string;
   month: string;
   filePath: string;
 }
 
-/** 列出 qq/raw/YYYY-MM/manifest.csv（忽略 chat 与其他目录）。 */
+/** 列出 raw/{3x|4x}/YYYY-MM/manifest.csv（忽略其他目录）。 */
 export function listRawManifestLocations(archive: ArchivePaths): RawManifestLocation[] {
   const locations: RawManifestLocation[] = [];
-  if (!existsSync(archive.qqRaw)) return locations;
-  let entries: import('node:fs').Dirent[];
-  try {
-    entries = readdirSync(archive.qqRaw, { withFileTypes: true });
-  } catch {
-    return locations;
-  }
-  for (const entry of entries) {
-    if (!entry.isDirectory()) continue;
-    const month = entry.name;
-    if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(month)) continue;
-    const filePath = rawManifestPath(archive, month);
-    if (existsSync(filePath)) locations.push({ month, filePath });
+  if (!existsSync(archive.wechatRaw)) return locations;
+  for (const layout of ['3x', '4x']) {
+    const laneDir = join(archive.wechatRaw, layout);
+    if (!existsSync(laneDir)) continue;
+    let entries: import('node:fs').Dirent[];
+    try {
+      entries = readdirSync(laneDir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue;
+      const month = entry.name;
+      if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(month)) continue;
+      const filePath = rawManifestPath(archive, layout, month);
+      if (existsSync(filePath)) locations.push({ layout, month, filePath });
+    }
   }
   locations.sort((a, b) => a.filePath.localeCompare(b.filePath));
   return locations;
@@ -211,7 +216,7 @@ export interface ChatManifestLocation {
   filePath: string;
 }
 
-/** 列出 qq/raw/chat/YYYY-MM/manifest.csv（忽略其他目录）。 */
+/** 列出 wechat/raw/chat/YYYY-MM/manifest.csv（忽略其他目录）。 */
 export function listChatManifestLocations(archive: ArchivePaths): ChatManifestLocation[] {
   const locations: ChatManifestLocation[] = [];
   const chatRoot = chatRawRoot(archive);

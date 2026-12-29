@@ -10,8 +10,8 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { dirname, join, relative } from 'node:path';
-import { makeTestEnv, writeJson } from '../core/helpers.js';
-import type { TestEnv } from '../core/helpers.js';
+import { makeTestEnv, writeJson } from '../../../../tests/core/helpers.js';
+import type { TestEnv } from '../../../../tests/core/helpers.js';
 
 export function sha1Of(content: string | Buffer): string {
   return createHash('sha1').update(content).digest('hex');
@@ -28,7 +28,6 @@ export function makeWechatEnv(layout: '3x' | '4x', sourceDirs: string[]): TestEn
   const env = makeTestEnv();
   writeJson(env.configPath, {
     inboxProjectRoot: env.inbox,
-    accounts: [],
     wechat: { sourceDirs, layout },
   });
   return env;

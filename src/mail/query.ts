@@ -494,7 +494,7 @@ export interface ExportResult {
 export async function exportArchived(ctx: ToolCtx, rawArgs: Record<string, unknown>): Promise<ExportResult> {
   const archive = requireArchive(ctx);
   const filter = normalizeFilter(rawArgs, { defaultLimit: 1000, maxLimit: 5000 });
-  const ensured = await ctx.paths.ensure();
+  const ensured = await ctx.paths.ensure(['mail']);
   if (ensured.failed.some((item) => item.path === archive.mail)) {
     throw new MailToolError('归档 mail 目录不可用，请检查磁盘与权限');
   }

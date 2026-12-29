@@ -1,20 +1,30 @@
-import { readConfigJsonFile, resolveConfigPath } from '../../packages/admin-shared/config-file.js';
+import { loadConfigForDomains as loadDomainConfigs } from '../../packages/admin-shared/config-file.js';
+import type { LoadedDomainConfigs } from '../../packages/admin-shared/config-file.js';
 import {
   fail,
   isRecord,
   validateConfigRoot,
   validateDeprecatedMemoryConfig,
   validateDeprecatedMemoryRoot,
-  validateExtensionArray,
-  validateNonNegativeInteger,
+  validateImDomainRecord,
   validateNonEmptyString,
-  validateStringArray,
 } from '../../packages/admin-shared/validate.js';
-import type { MemoryConfig } from '../../packages/admin-shared/validate.js';
+import type {
+  ConfigDomain,
+  ImDomainConfig,
+  MemoryConfig,
+} from '../../packages/admin-shared/validate.js';
 
-export { ConfigValidationError } from '../../packages/admin-shared/validate.js';
-export type { MemoryConfig };
-export { resolveConfigPath };
+export { ConfigValidationError, DEFAULT_ALLOWED_EXTENSIONS, DEFAULT_BACKUP_LOOKBACK_DAYS, validateImDomain } from '../../packages/admin-shared/validate.js';
+export { resolveConfigPath } from '../../packages/admin-shared/config-file.js';
+export type {
+  ImDomainConfig,
+  MemoryConfig,
+  QqBackupPolicyConfig,
+  QqConfig,
+  WechatBackupPolicyConfig,
+  WechatConfig,
+} from '../../packages/admin-shared/validate.js';
 
 export type MailProvider = 'gmail' | 'outlook' | 'imap' | 'm365';
 
@@ -26,28 +36,7 @@ export type SecretRef =
 /** 同步窗口与批量的默认常量（供后续步骤读取；配置缺省时由读取方使用）。 */
 export const DEFAULT_SYNC_LOOKBACK_DAYS = 105;
 export const DEFAULT_BATCH_SIZE = 20;
-export const DEFAULT_BACKUP_LOOKBACK_DAYS = 60;
 export const DEFAULT_PROPOSAL_TTL_HOURS = 24;
-export const DEFAULT_ALLOWED_EXTENSIONS = [
-  '.doc',
-  '.docx',
-  '.xls',
-  '.xlsx',
-  '.ppt',
-  '.pptx',
-  '.pdf',
-  '.md',
-  '.txt',
-  '.jpg',
-  '.jpeg',
-  '.png',
-  '.gif',
-  '.bmp',
-  '.webp',
-  '.tif',
-  '.tiff',
-  '.heic',
-] as const;
 
 export interface ImapConfig {
   host: string;
@@ -85,49 +74,13 @@ export interface MailAccountConfig {
   [key: string]: unknown;
 }
 
-export interface WechatBackupPolicyConfig {
-  /** 首次全量归档纳入最近多少天内修改的文件；0 表示不限；之后按首次归档基线只补新增或变化的文件。 */
-  lookbackDays?: number;
-  /** 允许的扩展名白名单（如 .pdf）。 */
-  allowedExtensions?: string[];
-}
-
-export interface WechatConfig {
-  sourceDirs: string[];
-  layout: '3x' | '4x';
-  backupPolicy?: WechatBackupPolicyConfig;
-}
-
-export interface QqBackupPolicyConfig {
-  /** 首次全量归档纳入最近多少天内修改的文件；0 表示不限；之后按首次归档基线只补新增或变化的文件。 */
-  lookbackDays?: number;
-  /** 允许的扩展名白名单（如 .pdf）。 */
-  allowedExtensions?: string[];
-}
-
-export interface QqConfig {
-  sourceDirs: string[];
-  backupPolicy?: QqBackupPolicyConfig;
-  /** 额外的目录级排除名称（追加到 QQ 默认排除目录集合）。 */
-  excludedDirs?: string[];
-}
-
-export interface AppConfig {
+/** 邮箱 server 配置：只含邮箱域字段，wechat / qq 段缺失或非法不影响邮箱 server。 */
+export interface AppConfig extends MailDomainConfig {
   /** 配置文件是否成功读取并通过校验；false 时其余字段为占位值，status() 报告未配置。 */
   configured: boolean;
   configPath: string;
   /** 未配置或校验失败的中文说明（不含任何配置取值）。 */
   error?: string;
-  inboxProjectRoot: string;
-  /**
-   * @deprecated 已迁移到独立的记忆 server；保留为已废弃的可选字段，仅为兼容旧 config.json（校验仍接受），行政助手不再读取。
-   */
-  memoryProjectRoot?: string;
-  /** 可选本地代理 URL（http / https / socks / socks4 / socks4a / socks5），账号级 proxy 可覆盖。 */
-  proxy?: string;
-  accounts: MailAccountConfig[];
-  wechat: WechatConfig;
-  qq: QqConfig;
   /**
    * @deprecated 已迁移到独立的记忆 server；保留为已废弃的可选字段（config.json 中可省略，旧配置仍可通过校验），行政助手不再读取。
    */
@@ -324,43 +277,6 @@ function validateAccount(raw: unknown, index: number, seenIds: Set<string>): Mai
   return account as unknown as MailAccountConfig;
 }
 
-/** 校验可选的 qq 段：缺省时为 { sourceDirs: [] }，不影响旧 config.json。 */
-function validateQqConfig(raw: unknown): QqConfig {
-  if (raw === undefined) return { sourceDirs: [] };
-  if (!isRecord(raw)) fail('字段 "qq" 必须是对象');
-  const sourceDirs =
-    raw.sourceDirs === undefined ? [] : validateStringArray(raw.sourceDirs, 'qq.sourceDirs');
-  let backupPolicy: QqBackupPolicyConfig | undefined;
-  if (raw.backupPolicy !== undefined) {
-    const bpRaw = raw.backupPolicy;
-    if (!isRecord(bpRaw)) fail('字段 "qq.backupPolicy" 必须是对象');
-    const policy: QqBackupPolicyConfig = {};
-    if (bpRaw.lookbackDays !== undefined) {
-      policy.lookbackDays = validateNonNegativeInteger(
-        bpRaw.lookbackDays,
-        'qq.backupPolicy.lookbackDays',
-        '（0 表示不限）',
-      );
-    }
-    if (bpRaw.allowedExtensions !== undefined) {
-      policy.allowedExtensions = validateExtensionArray(
-        bpRaw.allowedExtensions,
-        'qq.backupPolicy.allowedExtensions',
-      );
-    }
-    backupPolicy = policy;
-  }
-  let excludedDirs: string[] | undefined;
-  if (raw.excludedDirs !== undefined) {
-    excludedDirs = validateStringArray(raw.excludedDirs, 'qq.excludedDirs');
-  }
-  return {
-    sourceDirs,
-    ...(backupPolicy !== undefined ? { backupPolicy } : {}),
-    ...(excludedDirs !== undefined ? { excludedDirs } : {}),
-  };
-}
-
 /** 邮箱域配置：inboxProjectRoot + accounts + 顶层 proxy + 账号级字段。 */
 export interface MailDomainConfig {
   inboxProjectRoot: string;
@@ -370,19 +286,10 @@ export interface MailDomainConfig {
   accounts: MailAccountConfig[];
 }
 
-/** IM 域配置：wechat + 可选 qq。 */
-export interface ImDomainConfig {
-  wechat: WechatConfig;
-  qq: QqConfig;
-}
-
 export interface ValidatedConfig extends MailDomainConfig, ImDomainConfig {
-  /** @deprecated 已迁移到独立的记忆 server；保留仅为兼容旧 config.json 的校验。 */
+  /** @deprecated 已迁移到独立的 memory server；保留仅为兼容旧 config.json 的校验。 */
   memory: MemoryConfig;
 }
-
-/** 配置域：供 loadConfigForDomains 按域组合校验。 */
-export type ConfigDomain = 'mail' | 'im';
 
 /** 生效代理：账号级 proxy 优先，否则用顶层 proxy；都未配置返回 undefined。 */
 export function resolveAccountProxy(account: MailAccountConfig, appProxy?: string): string | undefined {
@@ -416,53 +323,7 @@ export function validateMailDomain(raw: unknown): MailDomainConfig {
   return validateMailDomainRecord(validateConfigRoot(raw));
 }
 
-/** IM 域校验：wechat（必填）+ qq（可选）。 */
-function validateImDomainRecord(raw: Record<string, unknown>): ImDomainConfig {
-  if (raw.wechat === undefined) fail('必填字段 "wechat" 缺失');
-  const wechatRaw = raw.wechat;
-  if (!isRecord(wechatRaw)) fail('字段 "wechat" 必须是对象');
-  if (wechatRaw.sourceDirs === undefined) fail('必填字段 "wechat.sourceDirs" 缺失');
-  const sourceDirs = validateStringArray(wechatRaw.sourceDirs, 'wechat.sourceDirs');
-  const layoutRaw = wechatRaw.layout;
-  if (layoutRaw !== '3x' && layoutRaw !== '4x') {
-    fail('必填字段 "wechat.layout" 必须是 "3x" 或 "4x"');
-  }
-  const layout: '3x' | '4x' = layoutRaw;
-
-  let backupPolicy: WechatBackupPolicyConfig | undefined;
-  if (wechatRaw.backupPolicy !== undefined) {
-    const bpRaw = wechatRaw.backupPolicy;
-    if (!isRecord(bpRaw)) fail('字段 "wechat.backupPolicy" 必须是对象');
-    const policy: WechatBackupPolicyConfig = {};
-    if (bpRaw.lookbackDays !== undefined) {
-      policy.lookbackDays = validateNonNegativeInteger(
-        bpRaw.lookbackDays,
-        'wechat.backupPolicy.lookbackDays',
-        '（0 表示不限）',
-      );
-    }
-    if (bpRaw.allowedExtensions !== undefined) {
-      policy.allowedExtensions = validateExtensionArray(
-        bpRaw.allowedExtensions,
-        'wechat.backupPolicy.allowedExtensions',
-      );
-    }
-    backupPolicy = policy;
-  }
-
-  const qq = validateQqConfig(raw.qq);
-  return {
-    wechat: { sourceDirs, layout, ...(backupPolicy !== undefined ? { backupPolicy } : {}) },
-    qq,
-  };
-}
-
-/** 校验 IM 域配置（供按域拆分的 server 单独调用）。 */
-export function validateImDomain(raw: unknown): ImDomainConfig {
-  return validateImDomainRecord(validateConfigRoot(raw));
-}
-
-/** 合并 server 使用的完整校验：同时校验邮箱域与 IM 域（行为与既有配置完全一致）。 */
+/** 合并 server / 测试使用的完整校验：同时校验邮箱域与 IM 域。 */
 export function validateConfig(raw: unknown): ValidatedConfig {
   const root = validateConfigRoot(raw);
   const mail = validateMailDomainRecord(root);
@@ -478,86 +339,38 @@ function emptyConfig(configPath: string, error: string): AppConfig {
     error,
     inboxProjectRoot: '',
     accounts: [],
-    wechat: { sourceDirs: [], layout: '3x' },
-    qq: { sourceDirs: [] },
     memory: {},
   };
 }
 
-/** 按域加载配置的结果：只包含所选域的已校验段落；未选中的域为 undefined。 */
-export interface LoadedDomainConfig {
-  configured: boolean;
-  configPath: string;
-  error?: string;
-  domains: ConfigDomain[];
-  mail?: MailDomainConfig;
-  im?: ImDomainConfig;
-  /** @deprecated 已迁移到独立的记忆 server；保留仅为兼容旧 config.json 的校验。 */
-  memory: MemoryConfig;
-}
+export type { ConfigDomain };
+export type LoadedDomainConfig = LoadedDomainConfigs<MailDomainConfig, ImDomainConfig>;
 
-function normalizeDomains(domains: readonly ConfigDomain[]): ConfigDomain[] {
-  const result: ConfigDomain[] = [];
-  if (domains.includes('mail')) result.push('mail');
-  if (domains.includes('im')) result.push('im');
-  return result;
-}
-
-/**
- * 按域组合加载配置：永不抛出。只校验所选域的字段（共享根节点、内联凭据扫描与废弃记忆字段
- * 兼容校验始终执行），供下一批次拆成 admin-assistant（mail）与 im-archive（im）各自调用。
- */
+/** 按域组合加载配置：永不抛出；只校验所选域（邮箱 server 只用 ['mail']）。 */
 export function loadConfigForDomains(
   env: NodeJS.ProcessEnv = process.env,
   domains: readonly ConfigDomain[] = ['mail', 'im'],
 ): LoadedDomainConfig {
-  const configPath = resolveConfigPath(env);
-  const requested = normalizeDomains(domains);
-  const json = readConfigJsonFile(configPath);
-  if (!json.ok) {
-    return { configured: false, configPath, error: json.error, domains: requested, memory: {} };
-  }
-  try {
-    const root = validateConfigRoot(json.value);
-    const mail = requested.includes('mail') ? validateMailDomainRecord(root) : undefined;
-    const im = requested.includes('im') ? validateImDomainRecord(root) : undefined;
-    const memory = validateDeprecatedMemoryConfig(root);
-    return {
-      configured: true,
-      configPath,
-      domains: requested,
-      ...(mail !== undefined ? { mail } : {}),
-      ...(im !== undefined ? { im } : {}),
-      memory,
-    };
-  } catch (err) {
-    return {
-      configured: false,
-      configPath,
-      error: err instanceof Error ? err.message : '配置校验失败',
-      domains: requested,
-      memory: {},
-    };
-  }
+  return loadDomainConfigs(env, domains, {
+    mail: validateMailDomainRecord,
+    im: validateImDomainRecord,
+  });
 }
 
 /**
- * 读取配置：永不抛出。文件缺失 / 非法 JSON / 校验失败都返回 configured=false 的占位配置，
- * 由 status() 给出中文提示；错误信息不包含任何凭据取值。
- * 合并 server 仍同时校验邮箱域与 IM 域（行为与既有实现一致）。
+ * 读取邮箱 server 配置：永不抛出。文件缺失 / 非法 JSON / 邮箱域校验失败都返回 configured=false 的占位配置，
+ * 由 status() 给出中文提示；错误信息不包含任何凭据取值。wechat / qq 段缺失或非法不影响邮箱 server。
  */
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
-  const loaded = loadConfigForDomains(env, ['mail', 'im']);
+  const loaded = loadConfigForDomains(env, ['mail']);
   const mail = loaded.mail;
-  const im = loaded.im;
-  if (!loaded.configured || !mail || !im) {
+  if (!loaded.configured || !mail) {
     return emptyConfig(loaded.configPath, loaded.error ?? '配置校验失败');
   }
   return {
     configured: true,
     configPath: loaded.configPath,
     ...mail,
-    ...im,
     memory: loaded.memory,
   };
 }

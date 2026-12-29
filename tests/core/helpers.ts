@@ -19,12 +19,17 @@ export function writeJson(filePath: string, value: unknown): void {
   writeFileSync(filePath, JSON.stringify(value, null, 2), 'utf8');
 }
 
-export function validConfig(inboxProjectRoot: string): Record<string, unknown> {
-  return {
-    inboxProjectRoot,
-    accounts: [],
-    wechat: { sourceDirs: [], layout: '3x' },
-  };
+export type TestConfigDomain = 'mail' | 'im';
+
+/** 按域构造合法配置片段：mail 只给 accounts，im 只给 wechat（qq 可选）。 */
+export function validConfig(
+  inboxProjectRoot: string,
+  domains: readonly TestConfigDomain[] = ['mail', 'im'],
+): Record<string, unknown> {
+  const config: Record<string, unknown> = { inboxProjectRoot };
+  if (domains.includes('mail')) config.accounts = [];
+  if (domains.includes('im')) config.wechat = { sourceDirs: [], layout: '3x' };
+  return config;
 }
 
 export interface TestEnv {

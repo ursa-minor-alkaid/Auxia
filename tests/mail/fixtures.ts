@@ -313,7 +313,6 @@ export function makeMailTestEnv(
   writeJson(env.configPath, {
     inboxProjectRoot: env.inbox,
     accounts: typeof accounts === 'function' ? accounts(env) : accounts,
-    wechat: { sourceDirs: [], layout: '4x' },
     ...extraConfig,
   });
   const ctx = makeCtx(env.env);

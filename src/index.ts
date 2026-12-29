@@ -82,7 +82,7 @@ async function runAuthCli(accountIdRaw: string, loopback: boolean): Promise<void
   const guard = createGuard({ audit, env: process.env });
   const configState = createConfigState(paths.home.configFile);
   const ctx: ToolCtx = { config, paths, audit, guard, configState };
-  const ensured = await paths.ensure();
+  const ensured = await paths.ensure(['mail']);
   const failed = ensured.failed.find((item) => item.path === paths.home.tokens);
   if (failed) {
     process.stderr.write('tokens 目录不可用，请检查 ~/.admin-assistant 的磁盘与权限\n');

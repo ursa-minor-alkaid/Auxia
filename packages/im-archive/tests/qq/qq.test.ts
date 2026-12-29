@@ -2,14 +2,15 @@ import { appendFileSync, existsSync, readFileSync, statSync, unlinkSync, writeFi
 import { open } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { makeCtx, makeTestEnv, writeJson } from '../core/helpers.js';
+import { makeTestEnv, writeJson } from '../../../../tests/core/helpers.js';
+import { createImContext as makeCtx } from '../../src/runtime.js';
 import { archiveQq } from '../../src/qq/archive.js';
 import type { ArchiveHooks, ReadHandle } from '../../src/qq/archive.js';
 import { QQ_READONLY_RULE } from '../../src/qq/constants.js';
 import { parseDerivedManifest, parseRawManifest } from '../../src/qq/manifest.js';
 import { checkWriteTarget } from '../../src/qq/paths.js';
 import { registerQqTools } from '../../src/tools/qq.js';
-import type { ToolCtx } from '../../src/tools/types.js';
+import type { ToolCtx } from '../../src/types.js';
 import {
   buildSimQq,
   listFilesRecursive,
@@ -84,7 +85,6 @@ describe('QQ 归档域', () => {
     writeFixture(customExtra, 'QQ-CUSTOM-EXCLUDED', '2026-01-13T04:00:00.000Z');
     writeJson(env.configPath, {
       inboxProjectRoot: env.inbox,
-      accounts: [],
       wechat: { sourceDirs: [], layout: '3x' },
       qq: { sourceDirs: [sim.dir], excludedDirs: ['MyExtra'] },
     });
@@ -261,7 +261,6 @@ describe('QQ 归档域', () => {
 
     // 未配置归档根：工具层报错；直接调用返回提示且 window / rawRoot 明确，不写状态文件。
     writeJson(env.configPath, {
-      accounts: [],
       wechat: { sourceDirs: [], layout: '3x' },
       qq: { sourceDirs: [] },
     });
@@ -288,7 +287,6 @@ describe('QQ 归档域', () => {
     writeFixture(recentPdf, 'QQ-RECENT-PDF', new Date(baseMs - 10 * 24 * 60 * 60 * 1000).toISOString());
     writeJson(env.configPath, {
       inboxProjectRoot: env.inbox,
-      accounts: [],
       wechat: { sourceDirs: [], layout: '3x' },
       qq: { sourceDirs: [dir] },
     });
@@ -396,7 +394,6 @@ describe('QQ 归档域', () => {
     writeFixture(join(monthDir, 'old.pdf'), 'QQ-OLD', '2026-06-01T00:00:00.000Z');
     writeJson(env.configPath, {
       inboxProjectRoot: env.inbox,
-      accounts: [],
       wechat: { sourceDirs: [], layout: '3x' },
       qq: { sourceDirs: [dir] },
     });
@@ -423,7 +420,6 @@ describe('QQ 归档域', () => {
     unlinkSync(sim.changingFile);
     writeJson(env.configPath, {
       inboxProjectRoot: env.inbox,
-      accounts: [],
       wechat: { sourceDirs: [], layout: '3x' },
       qq: { sourceDirs: [sim.dir] },
     });

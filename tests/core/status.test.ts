@@ -62,7 +62,6 @@ describe('status 工具', () => {
           { id: 'env-acc', provider: 'gmail', secretRef: { type: 'env', name: envName } },
           { id: 'env-missing', provider: 'gmail', secretRef: { type: 'env', name: 'AA_TEST_ABSENT_TOKEN' } },
         ],
-        wechat: { sourceDirs: [], layout: '4x' },
       });
 
       const ctx = makeCtx(env.env);
@@ -70,15 +69,9 @@ describe('status 工具', () => {
       expect(isError).toBeUndefined();
       expect(summary.configured).toBe(true);
       expect(summary.archive?.root).toBe(join(env.inbox, 'resources', '文档汇总'));
-      expect(summary.archive?.dirs).toMatchObject({
-        mail: true,
-        'wechat/raw': true,
-        'wechat/derived': true,
-        'wechat/derived/notes': true,
-        'qq/raw': true,
-        'qq/derived': true,
-        'qq/derived/notes': true,
-      });
+      expect(summary.archive?.dirs).toMatchObject({ mail: true });
+      expect(summary.archive?.dirs).not.toHaveProperty('wechat/raw');
+      expect(summary.archive?.dirs).not.toHaveProperty('qq/raw');
       expect(summary.archive?.dirs).not.toHaveProperty('memory');
       expect(summary.disk).not.toBeNull();
       expect(summary.mailIndex.exists).toBe(false);
@@ -149,10 +142,9 @@ describe('status 工具', () => {
         { id: 'imap-json-ok', provider: 'imap', secretRef: { type: 'file', path: jsonOk } },
         { id: 'oauth-empty', provider: 'gmail', secretRef: { type: 'file', path: empty } },
       ],
-      wechat: { sourceDirs: [], layout: '3x' },
-    });
-    const ctx = makeCtx(env.env);
-    const { text, summary } = await callStatus(ctx);
+      });
+      const ctx = makeCtx(env.env);
+      const { text, summary } = await callStatus(ctx);
     const byId = new Map(summary.accounts.map((account) => [account.id, account]));
     expect(byId.get('imap-plain')?.tokenHealth).toBe('ok');
     expect(byId.get('imap-empty')?.tokenHealth).toBe('invalid');
@@ -166,7 +158,7 @@ describe('status 工具', () => {
   it('未配置时给出中文提示而非崩溃', async () => {
     const env = makeTestEnv();
     cleanups.push(env.cleanup);
-    writeJson(env.configPath, { accounts: [], wechat: { sourceDirs: [], layout: '3x' } });
+    writeJson(env.configPath, { accounts: [] });
     const ctx = makeCtx(env.env);
     const { summary, isError } = await callStatus(ctx);
     expect(isError).toBeUndefined();

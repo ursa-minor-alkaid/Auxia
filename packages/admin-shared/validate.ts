@@ -97,6 +97,156 @@ export function validateExtensionArray(raw: unknown, where: string): string[] {
   });
 }
 
+/** 配置域：供 loadConfigForDomains 按域组合校验（邮箱 / IM 归档）。 */
+export type ConfigDomain = 'mail' | 'im';
+
+/** 首次完整归档缺省回溯天数；0 表示不限。 */
+export const DEFAULT_BACKUP_LOOKBACK_DAYS = 60;
+
+/** IM 归档允许的扩展名缺省白名单。 */
+export const DEFAULT_ALLOWED_EXTENSIONS = [
+  '.doc',
+  '.docx',
+  '.xls',
+  '.xlsx',
+  '.ppt',
+  '.pptx',
+  '.pdf',
+  '.md',
+  '.txt',
+  '.jpg',
+  '.jpeg',
+  '.png',
+  '.gif',
+  '.bmp',
+  '.webp',
+  '.tif',
+  '.tiff',
+  '.heic',
+] as const;
+
+export interface WechatBackupPolicyConfig {
+  /** 首次全量归档纳入最近多少天内修改的文件；0 表示不限；之后按首次归档基线只补新增或变化的文件。 */
+  lookbackDays?: number;
+  /** 允许的扩展名白名单（如 .pdf）。 */
+  allowedExtensions?: string[];
+}
+
+export interface WechatConfig {
+  sourceDirs: string[];
+  layout: '3x' | '4x';
+  backupPolicy?: WechatBackupPolicyConfig;
+}
+
+export interface QqBackupPolicyConfig {
+  /** 首次全量归档纳入最近多少天内修改的文件；0 表示不限；之后按首次归档基线只补新增或变化的文件。 */
+  lookbackDays?: number;
+  /** 允许的扩展名白名单（如 .pdf）。 */
+  allowedExtensions?: string[];
+}
+
+export interface QqConfig {
+  sourceDirs: string[];
+  backupPolicy?: QqBackupPolicyConfig;
+  /** 额外的目录级排除名称（追加到 QQ 默认排除目录集合）。 */
+  excludedDirs?: string[];
+}
+
+/** IM 域配置：inboxProjectRoot + wechat（必填）+ qq（可选）。 */
+export interface ImDomainConfig {
+  inboxProjectRoot: string;
+  wechat: WechatConfig;
+  qq: QqConfig;
+}
+
+/** 校验可选的 qq 段：缺省时为 { sourceDirs: [] }，不影响旧 config.json。 */
+function validateQqConfig(raw: unknown): QqConfig {
+  if (raw === undefined) return { sourceDirs: [] };
+  if (!isRecord(raw)) fail('字段 "qq" 必须是对象');
+  const sourceDirs =
+    raw.sourceDirs === undefined ? [] : validateStringArray(raw.sourceDirs, 'qq.sourceDirs');
+  let backupPolicy: QqBackupPolicyConfig | undefined;
+  if (raw.backupPolicy !== undefined) {
+    const bpRaw = raw.backupPolicy;
+    if (!isRecord(bpRaw)) fail('字段 "qq.backupPolicy" 必须是对象');
+    const policy: QqBackupPolicyConfig = {};
+    if (bpRaw.lookbackDays !== undefined) {
+      policy.lookbackDays = validateNonNegativeInteger(
+        bpRaw.lookbackDays,
+        'qq.backupPolicy.lookbackDays',
+        '（0 表示不限）',
+      );
+    }
+    if (bpRaw.allowedExtensions !== undefined) {
+      policy.allowedExtensions = validateExtensionArray(
+        bpRaw.allowedExtensions,
+        'qq.backupPolicy.allowedExtensions',
+      );
+    }
+    backupPolicy = policy;
+  }
+  let excludedDirs: string[] | undefined;
+  if (raw.excludedDirs !== undefined) {
+    excludedDirs = validateStringArray(raw.excludedDirs, 'qq.excludedDirs');
+  }
+  return {
+    sourceDirs,
+    ...(backupPolicy !== undefined ? { backupPolicy } : {}),
+    ...(excludedDirs !== undefined ? { excludedDirs } : {}),
+  };
+}
+
+/** IM 域校验：inboxProjectRoot（必填）+ wechat（必填）+ qq（可选）。 */
+export function validateImDomainRecord(raw: Record<string, unknown>): ImDomainConfig {
+  const inboxProjectRoot = validateNonEmptyString(
+    raw.inboxProjectRoot,
+    '必填字段 "inboxProjectRoot" 缺失或不是非空字符串',
+  );
+  if (raw.wechat === undefined) fail('必填字段 "wechat" 缺失');
+  const wechatRaw = raw.wechat;
+  if (!isRecord(wechatRaw)) fail('字段 "wechat" 必须是对象');
+  if (wechatRaw.sourceDirs === undefined) fail('必填字段 "wechat.sourceDirs" 缺失');
+  const sourceDirs = validateStringArray(wechatRaw.sourceDirs, 'wechat.sourceDirs');
+  const layoutRaw = wechatRaw.layout;
+  if (layoutRaw !== '3x' && layoutRaw !== '4x') {
+    fail('必填字段 "wechat.layout" 必须是 "3x" 或 "4x"');
+  }
+  const layout: '3x' | '4x' = layoutRaw;
+
+  let backupPolicy: WechatBackupPolicyConfig | undefined;
+  if (wechatRaw.backupPolicy !== undefined) {
+    const bpRaw = wechatRaw.backupPolicy;
+    if (!isRecord(bpRaw)) fail('字段 "wechat.backupPolicy" 必须是对象');
+    const policy: WechatBackupPolicyConfig = {};
+    if (bpRaw.lookbackDays !== undefined) {
+      policy.lookbackDays = validateNonNegativeInteger(
+        bpRaw.lookbackDays,
+        'wechat.backupPolicy.lookbackDays',
+        '（0 表示不限）',
+      );
+    }
+    if (bpRaw.allowedExtensions !== undefined) {
+      policy.allowedExtensions = validateExtensionArray(
+        bpRaw.allowedExtensions,
+        'wechat.backupPolicy.allowedExtensions',
+      );
+    }
+    backupPolicy = policy;
+  }
+
+  const qq = validateQqConfig(raw.qq);
+  return {
+    inboxProjectRoot,
+    wechat: { sourceDirs, layout, ...(backupPolicy !== undefined ? { backupPolicy } : {}) },
+    qq,
+  };
+}
+
+/** 校验 IM 域配置（供 im-archive server 单独调用）。 */
+export function validateImDomain(raw: unknown): ImDomainConfig {
+  return validateImDomainRecord(validateConfigRoot(raw));
+}
+
 /**
  * @deprecated 已迁移到独立的记忆 server；保留仅为兼容旧 config.json 的加载与校验，行政助手不再读取。
  */

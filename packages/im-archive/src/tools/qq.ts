@@ -14,7 +14,7 @@ import {
   QQ_UNTRUSTED_RULE,
 } from '../qq/constants.js';
 import { writeQqNote } from '../qq/notes.js';
-import type { ToolCtx, ToolDef, ToolResult } from './types.js';
+import type { ToolCtx, ToolDef, ToolResult } from '../types.js';
 
 /** qq 工具 description 必须包含的边界声明（复用常量，保证模型每次都能看到）。 */
 export { QQ_READONLY_RULE } from '../qq/constants.js';
@@ -108,7 +108,7 @@ function auditSafe(
     ctx.audit.record({ action, target, result, detail });
   } catch (err) {
     process.stderr.write(
-      `[admin-assistant] 审计写入失败：${ctx.guard.redact(err instanceof Error ? err.message : err)}\n`,
+      `[im-archive] 审计写入失败：${ctx.guard.redact(err instanceof Error ? err.message : err)}\n`,
     );
   }
 }
@@ -167,7 +167,7 @@ export const registerQqTools = (ctx: ToolCtx): ToolDef[] => [
             '未配置归档根目录（inboxProjectRoot 缺失）；请先完成 config.json 配置',
           );
         }
-        await ctx.paths.ensure();
+        await ctx.paths.ensure(['im']);
         const report = await archiveQq(
           ctx,
           {},
@@ -264,7 +264,7 @@ export const registerQqTools = (ctx: ToolCtx): ToolDef[] => [
         if (!ctx.paths.archive) {
           return errorResult(ctx, 'qq_export', '未配置归档根目录（inboxProjectRoot 缺失）');
         }
-        await ctx.paths.ensure();
+        await ctx.paths.ensure(['im']);
         const result = await exportQq(ctx, resolved.filter, input.dest);
         auditSafe(
           ctx,
@@ -363,7 +363,7 @@ export const registerQqTools = (ctx: ToolCtx): ToolDef[] => [
         if (!ctx.paths.archive) {
           return errorResult(ctx, 'qq_note', '未配置归档根目录（inboxProjectRoot 缺失）');
         }
-        await ctx.paths.ensure();
+        await ctx.paths.ensure(['im']);
         const result = await writeQqNote(ctx, input.content as string, input.source);
         auditSafe(
           ctx,
@@ -414,7 +414,7 @@ export const registerQqTools = (ctx: ToolCtx): ToolDef[] => [
         if (!ctx.paths.archive) {
           return errorResult(ctx, 'qq_chat_import', '未配置归档根目录（inboxProjectRoot 缺失）');
         }
-        await ctx.paths.ensure();
+        await ctx.paths.ensure(['im']);
         const result = await importQqChat(ctx, {
           content: input.content,
           filePath: input.filePath,
