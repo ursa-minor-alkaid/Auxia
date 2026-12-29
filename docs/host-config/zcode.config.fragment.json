@@ -12,6 +12,17 @@
         "enabled": true,
         "timeoutMs": 120000
       },
+      "im-archive": {
+        "type": "stdio",
+        "command": "D:\\tools\\admin-assistant\\im-archive.exe",
+        "args": [],
+        "cwd": "D:\\tools\\admin-assistant",
+        "env": {
+          "AA_CONFIG": "C:\\Users\\ERRUI\\.admin-assistant\\config.json"
+        },
+        "enabled": true,
+        "timeoutMs": 120000
+      },
       "memory": {
         "type": "stdio",
         "command": "D:\\tools\\admin-assistant\\memory-mcp.exe",

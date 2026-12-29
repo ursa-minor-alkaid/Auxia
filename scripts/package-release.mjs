@@ -1,4 +1,4 @@
-// 发布打包：把两个 SEA 可执行文件、README、LICENSE 与 docs/ 打成 Release 附件 zip，
+// 发布打包：把三个 SEA 可执行文件、README、LICENSE 与 docs/ 打成 Release 附件 zip，
 // 并生成 SHA256SUMS.txt。运行前需先执行 npm run build；输出到 dist/。
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -12,10 +12,10 @@ const buildDir = join(rootDir, 'build', 'release');
 
 const pkg = JSON.parse(readFileSync(join(rootDir, 'package.json'), 'utf8'));
 const version = pkg.version;
-const exeNames = ['admin-assistant.exe', 'memory-mcp.exe'];
+const exeNames = ['admin-assistant.exe', 'im-archive.exe', 'memory-mcp.exe'];
 
 if (process.platform !== 'win32') {
-  console.error('[package] Release 包面向 Windows x64（两个 SEA exe），只能在 Windows 上打包');
+  console.error('[package] Release 包面向 Windows x64（三个 SEA exe），只能在 Windows 上打包');
   process.exit(1);
 }
 for (const name of exeNames) {

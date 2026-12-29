@@ -9,6 +9,14 @@
         "AA_CONFIG": "C:\\Users\\ERRUI\\.admin-assistant\\config.json"
       }
     },
+    "im-archive": {
+      "type": "stdio",
+      "command": "D:\\tools\\admin-assistant\\im-archive.exe",
+      "args": [],
+      "env": {
+        "AA_CONFIG": "C:\\Users\\ERRUI\\.admin-assistant\\config.json"
+      }
+    },
     "memory": {
       "type": "stdio",
       "command": "D:\\tools\\admin-assistant\\memory-mcp.exe",

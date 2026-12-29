@@ -1,5 +1,5 @@
 // 构建：esbuild 单文件 bundle（CJS）→ Node SEA 生成可执行文件。
-// 两个 target：行政助手（src/index.ts）与记忆 server（packages/memory-mcp）。
+// 三个 target：行政助手（src/index.ts）、IM 归档 server（packages/im-archive）与记忆 server（packages/memory-mcp）。
 // 若本机 SEA 步骤不可用，退化为 bundle + .cmd 启动器（不静默失败，打印原因）；
 // 若某个 target 的入口不存在，打印警告并跳过，末尾汇总各 target 状态。
 import { execFileSync } from 'node:child_process';
@@ -25,6 +25,15 @@ const TARGETS = [
     blob: 'sea-prep.blob',
     exe: `admin-assistant${exeSuffix}`,
     cmd: 'admin-assistant.cmd',
+  },
+  {
+    name: 'im-archive',
+    entryCandidates: [join(rootDir, 'packages', 'im-archive', 'src', 'index.ts')],
+    bundle: 'index-im.cjs',
+    seaConfig: 'sea-config-im.json',
+    blob: 'sea-prep-im.blob',
+    exe: `im-archive${exeSuffix}`,
+    cmd: 'im-archive.cmd',
   },
   {
     name: 'memory-mcp',

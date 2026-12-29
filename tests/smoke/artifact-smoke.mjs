@@ -1,4 +1,4 @@
-// 打包产物冒烟：分别 spawn 行政助手与记忆 server 的产物（SEA exe 或退化方案的 .cmd 启动器），
+// 打包产物冒烟：分别 spawn 邮箱 / IM 归档 / 记忆三个 server 的产物（SEA exe 或退化方案的 .cmd 启动器），
 // 完成 initialize / tools/list / 一次 tools/call，验证 stdout 纯 JSON-RPC 与干净退出。
 // 运行前需先执行 npm run build。
 import { spawn } from 'node:child_process';
@@ -19,10 +19,15 @@ const ADMIN_TOOLS = [
   'mail_delete',
   'mail_export',
   'mail_auth',
+  'memory_handoff',
+];
+
+const IM_TOOLS = [
+  'status',
   'wechat_archive',
   'wechat_list',
-  'wechat_delete',
   'wechat_export',
+  'wechat_delete',
   'wechat_note',
   'wechat_chat_import',
   'qq_archive',
@@ -31,7 +36,6 @@ const ADMIN_TOOLS = [
   'qq_delete',
   'qq_note',
   'qq_chat_import',
-  'memory_handoff',
 ];
 
 const MEMORY_TOOLS = [
@@ -57,7 +61,7 @@ const TARGETS = [
       mkdirSync(home, { recursive: true });
       writeFileSync(
         configPath,
-        JSON.stringify({ inboxProjectRoot: inbox, accounts: [], wechat: { sourceDirs: [], layout: '3x' } }),
+        JSON.stringify({ inboxProjectRoot: inbox, accounts: [] }),
         'utf8',
       );
       return {
@@ -68,6 +72,45 @@ const TARGETS = [
           const expectedRoot = join(inbox, 'resources', '文档汇总');
           if (!summary.archive || summary.archive.root !== expectedRoot) {
             throw new Error(`status.archive.root 不符合预期：${JSON.stringify(summary.archive)}`);
+          }
+        },
+      };
+    },
+  },
+  {
+    label: 'im-archive',
+    serverName: 'im-archive',
+    exe: `im-archive${exeSuffix}`,
+    cmd: 'im-archive.cmd',
+    expectedTools: IM_TOOLS,
+    callTool: 'status',
+    prepare(tempRoot) {
+      const home = join(tempRoot, 'home');
+      const inbox = join(tempRoot, 'inbox');
+      const configPath = join(tempRoot, 'config.json');
+      mkdirSync(home, { recursive: true });
+      writeFileSync(
+        configPath,
+        JSON.stringify({ inboxProjectRoot: inbox, wechat: { sourceDirs: [], layout: '3x' } }),
+        'utf8',
+      );
+      return {
+        env: { ...process.env, AA_HOME: home, AA_CONFIG: configPath, AA_UNATTENDED: '' },
+        verify(text) {
+          const summary = JSON.parse(text);
+          if (summary.configured !== true) throw new Error('status.configured 应为 true');
+          const expectedRoot = join(inbox, 'resources', '文档汇总');
+          if (!summary.archive || summary.archive.root !== expectedRoot) {
+            throw new Error(`status.archive.root 不符合预期：${JSON.stringify(summary.archive)}`);
+          }
+          if (Object.prototype.hasOwnProperty.call(summary, 'baseline') && summary.baseline !== null) {
+            if (
+              typeof summary.baseline !== 'object' ||
+              typeof summary.baseline.wechat !== 'object' ||
+              typeof summary.baseline.qq !== 'object'
+            ) {
+              throw new Error(`status.baseline 结构不符合预期：${JSON.stringify(summary.baseline)}`);
+            }
           }
         },
       };
