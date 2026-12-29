@@ -189,7 +189,7 @@ describe('config 加载与校验', () => {
   it('默认常量与缺省字段兼容：旧配置没有新增字段仍然通过', () => {
     expect(DEFAULT_SYNC_LOOKBACK_DAYS).toBe(105);
     expect(DEFAULT_BATCH_SIZE).toBe(20);
-    expect(DEFAULT_BACKUP_LOOKBACK_DAYS).toBe(105);
+    expect(DEFAULT_BACKUP_LOOKBACK_DAYS).toBe(60);
     expect(DEFAULT_PROPOSAL_TTL_HOURS).toBe(24);
     expect([...DEFAULT_ALLOWED_EXTENSIONS]).toEqual([
       '.doc',

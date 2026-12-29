@@ -122,7 +122,7 @@ describe('微信归档域', () => {
       },
     };
 
-    const report = await archiveWechat(ctx, hooks);
+    const report = await archiveWechat(ctx, hooks, { lookbackDays: 0 });
     // 首次：4 个唯一内容归档（合同、dup-a、readonly、视频）；dup-b 跨路径同内容去重。
     expect(report.added).toBe(4);
     expect(report.duplicates).toBe(1);
@@ -204,7 +204,7 @@ describe('微信归档域', () => {
     expect(statSync(sim.readonlyFile).mode & 0o222).toBe(0);
 
     // 第二次运行：新增 0、全部跳过，不再计算 sha1 / 写清单。
-    const second = await archiveWechat(ctx, hooks);
+    const second = await archiveWechat(ctx, hooks, { lookbackDays: 0 });
     expect(second.added).toBe(0);
     expect(second.skipped).toBe(5);
     expect(second.duplicates).toBe(0);
@@ -219,14 +219,14 @@ describe('微信归档域', () => {
       openRead: (filePath) => realOpenRead(filePath),
     };
     const beforeRetry = snapshotTree(sim.dir);
-    const third = await archiveWechat(ctx, unlockedHooks);
+    const third = await archiveWechat(ctx, unlockedHooks, { lookbackDays: 0 });
     expect(third.added).toBe(2);
     expect(third.skipped).toBe(5);
     expect(third.pendingRetry.count).toBe(0);
     expect(third.failed.count).toBe(0);
     expect(snapshotTree(sim.dir)).toEqual(beforeRetry);
 
-    const fourth = await archiveWechat(ctx, unlockedHooks);
+    const fourth = await archiveWechat(ctx, unlockedHooks, { lookbackDays: 0 });
     expect(fourth.added).toBe(0);
     expect(fourth.skipped).toBe(7);
     expect(fourth.pendingRetry.count).toBe(0);
@@ -246,7 +246,7 @@ describe('微信归档域', () => {
     const archive = archivePathsOf(ctx);
 
     const before = snapshotTree(sim.dir);
-    const first = await callTool(ctx, 'wechat_archive');
+    const first = await callTool(ctx, 'wechat_archive', { lookbackDays: 0 });
     expect(first.isError).toBe(false);
     expect(first.json?.added).toBe(2);
     expect(first.json?.duplicates).toBe(0);
@@ -268,7 +268,7 @@ describe('微信归档域', () => {
     expect(rows.map((row) => row.kind).sort()).toEqual(['file', 'video']);
     expect(rows.every((row) => row.status === 'archived')).toBe(true);
 
-    const second = await callTool(ctx, 'wechat_archive');
+    const second = await callTool(ctx, 'wechat_archive', { lookbackDays: 0 });
     expect(second.isError).toBe(false);
     expect(second.json?.added).toBe(0);
     expect(second.json?.skipped).toBe(2);
@@ -328,7 +328,7 @@ describe('微信归档域', () => {
     }, 5);
     let first;
     try {
-      first = await callTool(ctx, 'wechat_archive');
+      first = await callTool(ctx, 'wechat_archive', { lookbackDays: 0 });
     } finally {
       clearInterval(timer);
     }
@@ -344,7 +344,7 @@ describe('微信归档域', () => {
     expect(existsSync(join(archive.wechatRaw, '3x', '2026-03', 'file', 'stable.pdf'))).toBe(true);
     expect(existsSync(join(archive.wechatRaw, '3x', '2026-03', 'file', 'busy.txt'))).toBe(false);
 
-    const second = await callTool(ctx, 'wechat_archive');
+    const second = await callTool(ctx, 'wechat_archive', { lookbackDays: 0 });
     expect(second.isError).toBe(false);
     expect(second.json?.added).toBe(1);
     expect(second.json?.pendingRetry.count).toBe(0);
@@ -408,7 +408,7 @@ describe('微信归档域', () => {
       expect(stdout).toContain('LOCKED');
 
       const before = snapshotTree(dir);
-      const first = await callTool(ctx, 'wechat_archive');
+      const first = await callTool(ctx, 'wechat_archive', { lookbackDays: 0 });
       expect(first.isError).toBe(false);
       expect(first.json?.added).toBe(0);
       expect(first.json?.pendingRetry.count).toBe(1);
@@ -427,7 +427,7 @@ describe('微信归档域', () => {
       });
       await exitPromise;
 
-      const second = await callTool(ctx, 'wechat_archive');
+      const second = await callTool(ctx, 'wechat_archive', { lookbackDays: 0 });
       expect(second.isError).toBe(false);
       expect(second.json?.added).toBe(1);
       expect(second.json?.pendingRetry.count).toBe(0);
@@ -457,7 +457,7 @@ describe('微信归档域', () => {
     const ctx = makeCtx(env.env);
     const archive = archivePathsOf(ctx);
 
-    const first = await archiveWechat(ctx);
+    const first = await archiveWechat(ctx, {}, { lookbackDays: 0 });
     expect(first.added).toBe(1);
     const copyPath = join(archive.wechatRaw, '3x', '2026-04', 'file', 'doc.txt');
     chmodSync(copyPath, 0o444);
@@ -466,7 +466,7 @@ describe('微信归档域', () => {
     const newMtime = new Date('2026-04-05T04:00:00.000Z');
     utimesSync(source, newMtime, newMtime);
     const before = snapshotTree(dir);
-    const second = await archiveWechat(ctx);
+    const second = await archiveWechat(ctx, {}, { lookbackDays: 0 });
     expect(second.added).toBe(1);
     expect(second.skipped).toBe(0);
     expect(second.failed.count).toBe(0);
@@ -683,7 +683,7 @@ describe('微信归档域', () => {
     expect(auditLog).not.toContain('请带齐原件');
   });
 
-  it('备份策略：默认 105 天窗口与扩展名白名单在复制前过滤，两种排除原因分别计数', async () => {
+  it('备份策略：默认 60 天窗口与扩展名白名单在复制前过滤，两种排除原因分别计数', async () => {
     const env = makeTestEnv();
     cleanups.push(env.cleanup);
     const dir = join(env.root, 'sources', 'policy');
@@ -694,9 +694,9 @@ describe('微信归档域', () => {
     const upperTxt = join(monthDir, 'UPPER.TXT');
     writeFixture(upperTxt, 'UPPER-TXT', '2026-11-30T00:00:00.000Z');
     const freshJpg = join(monthDir, 'photo.jpg');
-    writeFixture(freshJpg, 'FRESH-JPG', '2026-10-01T00:00:00.000Z');
-    // 恰好落在窗口下界（now - 105 天）的文件应保留。
-    const edgeMs = now.getTime() - 105 * 24 * 60 * 60 * 1000;
+    writeFixture(freshJpg, 'FRESH-JPG', '2026-11-20T00:00:00.000Z');
+    // 恰好落在窗口下界（now - 60 天）的文件应保留。
+    const edgeMs = now.getTime() - 60 * 24 * 60 * 60 * 1000;
     const edgePdf = join(monthDir, 'edge.pdf');
     writeFixture(edgePdf, 'EDGE-PDF', new Date(edgeMs).toISOString());
     // 超出窗口的文档：计入 excludedByAge。
@@ -834,10 +834,12 @@ describe('微信归档域', () => {
     expect(schema.properties?.lookbackDays?.type).toBe('integer');
     expect(schema.properties?.lookbackDays?.minimum).toBe(0);
     for (const phrase of [
-      '只备份最近 105 天内',
+      '只备份最近 60 天内',
       '按文件修改时间',
-      '默认 105 天',
+      '默认 60 天',
       '0 为不限',
+      '之后再次归档只补首次归档日开始时间之后新增或变化的文件',
+      '显式传 lookbackDays 参数按显式窗口归档且不修改首次基线',
       '视频、安装包、压缩包等不再备份',
       '已归档的文件不会被自动删除',
     ]) {
@@ -866,6 +868,202 @@ describe('微信归档域', () => {
     expect(second.json?.excludedByExtension).toBe(1);
     expect(existsSync(join(archive.wechatRaw, '3x', '2026-12', 'file', 'older.pdf'))).toBe(true);
     expect(existsSync(join(archive.wechatRaw, '3x', '2026-12', 'video', 'clip.mp4'))).toBe(false);
+  });
+
+  it('首次归档基线：首次按 60 天窗口写状态，第二次只补基线之后新增文件的增量', async () => {
+    const env = makeTestEnv();
+    cleanups.push(env.cleanup);
+    const dir = join(env.root, 'sources', 'baseline');
+    const monthDir = join(dir, 'FileStorage', 'File', '2026-12');
+    const now = new Date('2026-12-26T00:00:00.000Z');
+    const baseMs = now.getTime();
+    const oldPdf = join(monthDir, 'old.pdf');
+    const recentPdf = join(monthDir, 'recent.pdf');
+    writeFixture(oldPdf, 'OLD-PDF', new Date(baseMs - 70 * 24 * 60 * 60 * 1000).toISOString());
+    writeFixture(recentPdf, 'RECENT-PDF', new Date(baseMs - 10 * 24 * 60 * 60 * 1000).toISOString());
+    writeJson(env.configPath, {
+      inboxProjectRoot: env.inbox,
+      accounts: [],
+      wechat: { sourceDirs: [dir], layout: '3x' },
+    });
+    const ctx = makeCtx(env.env);
+    const archive = archivePathsOf(ctx);
+    const hooks: ArchiveHooks = { stabilityDelayMs: 1, sleep: async () => undefined };
+    const statePath = join(archive.wechat, 'derived', 'archive-state.json');
+
+    const first = await archiveWechat(ctx, hooks, { now });
+    expect(first.window).toEqual({
+      mode: 'first-full',
+      minMtimeMs: baseMs - 60 * 24 * 60 * 60 * 1000,
+      firstArchiveAtMs: baseMs,
+      lookbackDaysUsed: 60,
+    });
+    expect(first.added).toBe(1);
+    expect(first.excludedByAge).toBe(1);
+    expect(existsSync(join(archive.wechatRaw, '3x', '2026-12', 'file', 'recent.pdf'))).toBe(true);
+    expect(existsSync(join(archive.wechatRaw, '3x', '2026-12', 'file', 'old.pdf'))).toBe(false);
+    const state = JSON.parse(readFileSync(statePath, 'utf8')) as Record<string, unknown>;
+    expect(state.version).toBe(1);
+    expect(state.platform).toBe('wechat');
+    expect(state.firstArchiveAt).toBe(now.toISOString());
+    expect(state.firstArchiveAtMs).toBe(baseMs);
+    expect(state.firstWindowMinMtimeMs).toBe(baseMs - 60 * 24 * 60 * 60 * 1000);
+    expect(state.lookbackDaysUsed).toBe(60);
+    expect(typeof state.createdAt).toBe('string');
+
+    // 第二次：增量窗口只认 mtime >= 基线；老文件不再补，已归档文件不重复。
+    const addedLater = join(monthDir, 'later.pdf');
+    writeFixture(addedLater, 'LATER-PDF', new Date(baseMs + 60 * 60 * 1000).toISOString());
+    const now2 = new Date(baseMs + 2 * 60 * 60 * 1000);
+    const second = await archiveWechat(ctx, hooks, { now: now2 });
+    expect(second.window).toEqual({
+      mode: 'incremental',
+      minMtimeMs: baseMs,
+      firstArchiveAtMs: baseMs,
+      lookbackDaysUsed: null,
+    });
+    expect(second.added).toBe(1);
+    expect(second.excludedByAge).toBe(2);
+    expect(second.failed.count).toBe(0);
+    expect(
+      listFilesRecursive(archive.wechatRaw).filter((file) => !file.endsWith('manifest.csv')),
+    ).toEqual(['3x/2026-12/file/later.pdf', '3x/2026-12/file/recent.pdf']);
+    expect(JSON.parse(readFileSync(statePath, 'utf8'))).toEqual(state);
+  });
+
+  it('显式 lookbackDays 覆盖基线且不创建 / 不修改状态文件（含 0 表示不限）', async () => {
+    const env = makeTestEnv();
+    cleanups.push(env.cleanup);
+    const dir = join(env.root, 'sources', 'explicit');
+    const monthDir = join(dir, 'FileStorage', 'File', '2026-12');
+    const now = new Date('2026-12-26T00:00:00.000Z');
+    const recent = join(monthDir, 'recent.pdf');
+    const old = join(monthDir, 'old.pdf');
+    writeFixture(recent, 'RECENT', '2026-12-20T00:00:00.000Z');
+    writeFixture(old, 'OLD', '2026-06-01T00:00:00.000Z');
+    writeJson(env.configPath, {
+      inboxProjectRoot: env.inbox,
+      accounts: [],
+      wechat: { sourceDirs: [dir], layout: '3x' },
+    });
+    const ctx = makeCtx(env.env);
+    const archive = archivePathsOf(ctx);
+    const statePath = join(archive.wechat, 'derived', 'archive-state.json');
+    const hooks: ArchiveHooks = { stabilityDelayMs: 1, sleep: async () => undefined };
+
+    const explicit = await archiveWechat(ctx, hooks, { now, lookbackDays: 0 });
+    expect(explicit.window).toEqual({
+      mode: 'explicit',
+      minMtimeMs: null,
+      firstArchiveAtMs: null,
+      lookbackDaysUsed: 0,
+    });
+    expect(explicit.added).toBe(2);
+    expect(existsSync(statePath)).toBe(false);
+
+    const medium = await archiveWechat(ctx, hooks, { now, lookbackDays: 10 });
+    expect(medium.window).toEqual({
+      mode: 'explicit',
+      minMtimeMs: now.getTime() - 10 * 24 * 60 * 60 * 1000,
+      firstArchiveAtMs: null,
+      lookbackDaysUsed: 10,
+    });
+    expect(medium.added).toBe(0);
+    expect(medium.skipped).toBe(1);
+    expect(medium.excludedByAge).toBe(1);
+    expect(existsSync(statePath)).toBe(false);
+
+    // 先建立基线，再显式传参数不应修改状态文件。
+    const baseline = await archiveWechat(ctx, hooks, { now });
+    expect(baseline.window.mode).toBe('first-full');
+    expect(existsSync(statePath)).toBe(true);
+    const before = readFileSync(statePath, 'utf8');
+    const explicitAgain = await archiveWechat(ctx, hooks, { now, lookbackDays: 0 });
+    expect(explicitAgain.window.mode).toBe('explicit');
+    expect(readFileSync(statePath, 'utf8')).toBe(before);
+  });
+
+  it('状态文件损坏或字段缺失时拒绝归档并抛出中文错误，不猜测静默重建', async () => {
+    const env = makeTestEnv();
+    cleanups.push(env.cleanup);
+    const dir = join(env.root, 'sources', 'corrupt');
+    const monthDir = join(dir, 'FileStorage', 'File', '2026-12');
+    const now = new Date('2026-12-26T00:00:00.000Z');
+    writeFixture(join(monthDir, 'doc.pdf'), 'DOC', '2026-12-20T00:00:00.000Z');
+    writeJson(env.configPath, {
+      inboxProjectRoot: env.inbox,
+      accounts: [],
+      wechat: { sourceDirs: [dir], layout: '3x' },
+    });
+    const ctx = makeCtx(env.env);
+    const archive = archivePathsOf(ctx);
+    const statePath = join(archive.wechat, 'derived', 'archive-state.json');
+    const hooks: ArchiveHooks = { stabilityDelayMs: 1, sleep: async () => undefined };
+
+    const initial = await archiveWechat(ctx, hooks, { now });
+    expect(initial.window.mode).toBe('first-full');
+    expect(existsSync(statePath)).toBe(true);
+
+    writeFileSync(statePath, '{ not json', 'utf8');
+    await expect(archiveWechat(ctx, hooks, { now })).rejects.toThrow(
+      /为避免误判为首次全量已拒绝归档，删除该文件可重新建立基线/,
+    );
+    writeFileSync(statePath, JSON.stringify({ version: 1, platform: 'wechat' }), 'utf8');
+    await expect(archiveWechat(ctx, hooks, { now })).rejects.toThrow(/字段非法/);
+
+    const viaTool = await callTool(ctx, 'wechat_archive');
+    expect(viaTool.isError).toBe(true);
+    expect(viaTool.text).toContain('删除该文件可重新建立基线');
+  });
+
+  it('删除状态文件后回到首次全量（重新建立基线）', async () => {
+    const env = makeTestEnv();
+    cleanups.push(env.cleanup);
+    const dir = join(env.root, 'sources', 'reset');
+    const monthDir = join(dir, 'FileStorage', 'File', '2026-12');
+    const now = new Date('2026-12-26T00:00:00.000Z');
+    const baseMs = now.getTime();
+    const oldPdf = join(monthDir, 'old.pdf');
+    const recentPdf = join(monthDir, 'recent.pdf');
+    writeFixture(oldPdf, 'OLD-PDF', new Date(baseMs - 70 * 24 * 60 * 60 * 1000).toISOString());
+    writeFixture(recentPdf, 'RECENT-PDF', new Date(baseMs - 10 * 24 * 60 * 60 * 1000).toISOString());
+    writeJson(env.configPath, {
+      inboxProjectRoot: env.inbox,
+      accounts: [],
+      wechat: { sourceDirs: [dir], layout: '3x' },
+    });
+    const ctx = makeCtx(env.env);
+    const archive = archivePathsOf(ctx);
+    const statePath = join(archive.wechat, 'derived', 'archive-state.json');
+    const hooks: ArchiveHooks = { stabilityDelayMs: 1, sleep: async () => undefined };
+
+    const first = await archiveWechat(ctx, hooks, { now });
+    expect(first.window.mode).toBe('first-full');
+    expect(first.added).toBe(1);
+
+    // 基线之前（但落在新的 60 天首次窗口内）的文件：增量不会补。
+    const between = join(monthDir, 'between.pdf');
+    writeFixture(between, 'BETWEEN', new Date(baseMs - 5 * 24 * 60 * 60 * 1000).toISOString());
+    const second = await archiveWechat(ctx, hooks, {
+      now: new Date(baseMs + 2 * 60 * 60 * 1000),
+    });
+    expect(second.window.mode).toBe('incremental');
+    expect(second.added).toBe(0);
+    expect(second.excludedByAge).toBe(3);
+    expect(existsSync(join(archive.wechatRaw, '3x', '2026-12', 'file', 'between.pdf'))).toBe(false);
+
+    unlinkSync(statePath);
+    const now3 = new Date(baseMs + 3 * 60 * 60 * 1000);
+    const third = await archiveWechat(ctx, hooks, { now: now3 });
+    expect(third.window.mode).toBe('first-full');
+    expect(third.window.firstArchiveAtMs).toBe(now3.getTime());
+    expect(third.window.lookbackDaysUsed).toBe(60);
+    expect(third.added).toBe(1);
+    expect(third.excludedByAge).toBe(1);
+    expect(existsSync(join(archive.wechatRaw, '3x', '2026-12', 'file', 'between.pdf'))).toBe(true);
+    expect(existsSync(statePath)).toBe(true);
+    const state = JSON.parse(readFileSync(statePath, 'utf8')) as Record<string, unknown>;
+    expect(state.firstArchiveAtMs).toBe(now3.getTime());
   });
 
   it('工具清单与 description 边界声明完整', () => {

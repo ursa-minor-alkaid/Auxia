@@ -12,7 +12,7 @@ export type SecretRef =
 /** 同步窗口与批量的默认常量（供后续步骤读取；配置缺省时由读取方使用）。 */
 export const DEFAULT_SYNC_LOOKBACK_DAYS = 105;
 export const DEFAULT_BATCH_SIZE = 20;
-export const DEFAULT_BACKUP_LOOKBACK_DAYS = 105;
+export const DEFAULT_BACKUP_LOOKBACK_DAYS = 60;
 export const DEFAULT_PROPOSAL_TTL_HOURS = 24;
 export const DEFAULT_ALLOWED_EXTENSIONS = [
   '.doc',
@@ -72,7 +72,7 @@ export interface MailAccountConfig {
 }
 
 export interface WechatBackupPolicyConfig {
-  /** 最近多少天内修改的文件纳入备份；0 表示不限。 */
+  /** 首次全量归档纳入最近多少天内修改的文件；0 表示不限；之后按首次归档基线只补新增或变化的文件。 */
   lookbackDays?: number;
   /** 允许的扩展名白名单（如 .pdf）。 */
   allowedExtensions?: string[];

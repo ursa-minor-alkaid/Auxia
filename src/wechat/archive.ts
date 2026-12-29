@@ -8,10 +8,32 @@
  * - 未下载的文件不在归档范围（只复制源目录中已存在的普通文件）。
  */
 
-import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { chmod, lstat, mkdir, open, readdir, stat, unlink, utimes } from 'node:fs/promises';
-import { dirname, extname, join, resolve } from 'node:path';
+import { mkdir } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
+import {
+  checkStability,
+  copySourceStream,
+  DEFAULT_STABILITY_DELAY_MS,
+  defaultOpenRead,
+  defaultSleep,
+  errorCode,
+  hashSource,
+  insertHashSuffix,
+  isBusyError,
+  safeFileName,
+  safeUnlink,
+  sourceKey,
+} from '../core/archive/copy.js';
+import type { ReadHandle } from '../core/archive/copy.js';
+import {
+  lookbackMinMtimeMs,
+  resolveArchiveWindow,
+  writeArchiveState,
+} from '../core/archive/state.js';
+import type { ArchiveWindow } from '../core/archive/state.js';
+import { walkDirectory } from '../core/archive/walk.js';
+import type { WalkCandidate, WalkPolicy, WalkStats } from '../core/archive/walk.js';
 import { DEFAULT_ALLOWED_EXTENSIONS, DEFAULT_BACKUP_LOOKBACK_DAYS } from '../core/config.js';
 import type { ToolCtx } from '../tools/types.js';
 import {
@@ -38,13 +60,8 @@ import {
 } from './paths.js';
 import type { ArchiveReport, PendingRetrySample, RawManifestRow, WechatKind } from './types.js';
 
-const CHUNK_SIZE = 64 * 1024;
-const DEFAULT_STABILITY_DELAY_MS = 50;
-
-export interface ReadHandle {
-  read(buffer: Buffer, offset: number, length: number, position: number | null): Promise<{ bytesRead: number }>;
-  close(): Promise<void>;
-}
+export type { ReadHandle };
+export { isBusyError };
 
 export interface ArchiveHooks {
   sleep?: (ms: number) => Promise<void>;
@@ -54,80 +71,13 @@ export interface ArchiveHooks {
 }
 
 export interface ArchiveOptions {
-  /** 回溯天数覆盖（0 表示不限）；缺省取 config.wechat.backupPolicy.lookbackDays，再缺省 105。 */
+  /**
+   * 显式回溯天数覆盖（0 表示不限）；传入即按显式窗口归档，不读也不写首次归档基线。
+   * 缺省走首次全量 / 增量基线：首次按 config.wechat.backupPolicy.lookbackDays，再缺省 60。
+   */
   lookbackDays?: number;
   /** 当前时间（测试注入用）；缺省取系统时间。 */
   now?: Date | number;
-}
-
-interface WalkPolicy {
-  allowedExtensions: Set<string>;
-  /** 修改时间下界（epoch 毫秒）；null 表示不限。 */
-  minMtimeMs: number | null;
-}
-
-interface WalkStats {
-  excluded: number;
-  excludedByExtension: number;
-  excludedByAge: number;
-  failed: ArchiveReport['failed'];
-}
-
-function defaultOpenRead(filePath: string): Promise<ReadHandle> {
-  // fs.open(..., 'r') 走 libuv 默认共享模式（FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE），
-  // 不独占、不修改源文件任何属性。
-  return open(filePath, 'r').then((handle) => ({
-    read: (buffer: Buffer, offset: number, length: number, position: number | null) =>
-      handle.read(buffer, offset, length, position),
-    close: () => handle.close(),
-  }));
-}
-
-/** Windows 上被独占锁定 / 无读权限时 Node 的错误码；对应需求里的 PermissionError 语义。 */
-export function isBusyError(err: unknown): boolean {
-  const candidate = err as (NodeJS.ErrnoException & { name?: string }) | undefined;
-  const code = candidate?.code;
-  return (
-    code === 'EPERM' ||
-    code === 'EACCES' ||
-    code === 'EBUSY' ||
-    code === 'ETXTBSY' ||
-    candidate?.name === 'PermissionError'
-  );
-}
-
-function errorCode(err: unknown): string {
-  return (err as NodeJS.ErrnoException | undefined)?.code ?? 'ERROR';
-}
-
-function defaultSleep(ms: number): Promise<void> {
-  return new Promise((resolvePromise) => setTimeout(resolvePromise, ms));
-}
-
-function sourceKey(sourcePath: string): string {
-  const resolved = resolve(sourcePath);
-  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
-}
-
-function safeFileName(name: string): string {
-  const cleaned = name.replace(/[<>:"/\\|?*\u0000-\u001f]/g, '_').replace(/^\.+/, '').trim();
-  const fallback = cleaned === '' ? 'unnamed' : cleaned;
-  if (fallback.length <= 180) return fallback;
-  const ext = extname(fallback);
-  return `${fallback.slice(0, 180 - ext.length)}${ext}`;
-}
-
-function insertHashSuffix(rel: string, tag: string): string {
-  const ext = extname(rel);
-  return `${rel.slice(0, rel.length - ext.length)}__${tag}${ext}`;
-}
-
-interface SourceCandidate {
-  sourcePath: string;
-  relSegments: string[];
-  fileName: string;
-  size: number;
-  mtimeMs: number;
 }
 
 interface MonthState {
@@ -146,182 +96,9 @@ interface IndexedRow {
   state: MonthState;
 }
 
-interface StableCandidate extends SourceCandidate {
-  size: number;
-  mtimeMs: number;
+interface StableCandidate extends WalkCandidate {
   kind: WechatKind;
   month: string;
-}
-
-async function walkDirectory(
-  dir: string,
-  relSegments: string[],
-  emit: (candidate: SourceCandidate) => void,
-  stats: WalkStats,
-  policy: WalkPolicy,
-): Promise<void> {
-  let entries: import('node:fs').Dirent[];
-  try {
-    entries = await readdir(dir, { withFileTypes: true });
-  } catch (err) {
-    stats.failed.count += 1;
-    if (stats.failed.samples.length < 10) {
-      stats.failed.samples.push({ path: dir, error: `${errorCode(err)}: 无法读取源目录（保持只读跳过）` });
-    }
-    return;
-  }
-  entries.sort((a, b) => a.name.localeCompare(b.name));
-  for (const entry of entries) {
-    const nextRel = [...relSegments, entry.name];
-    const nextAbs = join(dir, entry.name);
-    // 符号链接（含 Windows 重解析点）一律跳过：不跟随，避免越出源目录或形成环。
-    if (entry.isSymbolicLink()) continue;
-    if (entry.isDirectory()) {
-      if (isExcludedDirectory(nextRel)) {
-        stats.excluded += 1;
-        continue;
-      }
-      await walkDirectory(nextAbs, nextRel, emit, stats, policy);
-      continue;
-    }
-    if (!entry.isFile()) continue;
-    const decision = checkExcluded(nextRel);
-    if (decision.excluded) {
-      stats.excluded += 1;
-      continue;
-    }
-    // 扩展名白名单在 lstat 之前判定，不符的文件不触碰属性、不参与后续复制。
-    if (!isAllowedExtension(entry.name, policy.allowedExtensions)) {
-      stats.excludedByExtension += 1;
-      continue;
-    }
-    let info: import('node:fs').Stats;
-    try {
-      info = await lstat(nextAbs);
-    } catch (err) {
-      stats.failed.count += 1;
-      if (stats.failed.samples.length < 10) {
-        stats.failed.samples.push({ path: nextAbs, error: `${errorCode(err)}: 无法读取文件属性` });
-      }
-      continue;
-    }
-    if (!info.isFile()) continue;
-    // 回溯窗口按修改时间判定，早于窗口的文件在复制前跳过。
-    if (policy.minMtimeMs !== null && Math.floor(info.mtimeMs) < policy.minMtimeMs) {
-      stats.excludedByAge += 1;
-      continue;
-    }
-    emit({
-      sourcePath: resolve(nextAbs),
-      relSegments: nextRel,
-      fileName: entry.name,
-      size: info.size,
-      mtimeMs: Math.floor(info.mtimeMs),
-    });
-  }
-}
-
-async function hashSource(
-  openRead: (filePath: string) => Promise<ReadHandle>,
-  filePath: string,
-  sizeHint: number,
-): Promise<{ sha1: string; bytes: number; sizeChanged: boolean }> {
-  const handle = await openRead(filePath);
-  const hash = createHash('sha1');
-  const buffer = Buffer.allocUnsafe(CHUNK_SIZE);
-  let bytes = 0;
-  try {
-    for (;;) {
-      const { bytesRead } = await handle.read(buffer, 0, CHUNK_SIZE, bytes);
-      if (bytesRead <= 0) break;
-      hash.update(buffer.subarray(0, bytesRead));
-      bytes += bytesRead;
-    }
-  } finally {
-    await handle.close();
-  }
-  return { sha1: hash.digest('hex'), bytes, sizeChanged: bytes !== sizeHint };
-}
-
-async function copySourceStream(
-  openRead: (filePath: string) => Promise<ReadHandle>,
-  sourcePath: string,
-  targetPath: string,
-  expectedSize: number,
-  expectedMtimeMs: number,
-): Promise<{ ok: true } | { ok: false; reason: 'busy' | 'unstable' | 'io'; code: string }> {
-  let input: ReadHandle | null = null;
-  let output: import('node:fs/promises').FileHandle | null = null;
-  try {
-    try {
-      input = await openRead(sourcePath);
-    } catch (err) {
-      return { ok: false, reason: isBusyError(err) ? 'busy' : 'io', code: errorCode(err) };
-    }
-    if (existsSync(targetPath)) {
-      // 副本可能被上次复制留成只读；覆盖前先清只读位。
-      try {
-        await chmod(targetPath, 0o644);
-      } catch {
-        // 忽略：稍后 open('w') 会给出明确错误。
-      }
-    }
-    output = await open(targetPath, 'w', 0o644);
-    const buffer = Buffer.allocUnsafe(CHUNK_SIZE);
-    let total = 0;
-    for (;;) {
-      const { bytesRead } = await input.read(buffer, 0, CHUNK_SIZE, total);
-      if (bytesRead <= 0) break;
-      let written = 0;
-      while (written < bytesRead) {
-        const result = await output.write(buffer, written, bytesRead - written);
-        written += result.bytesWritten;
-      }
-      total += bytesRead;
-    }
-    await output.close();
-    output = null;
-    if (total !== expectedSize) {
-      await safeUnlink(targetPath);
-      return { ok: false, reason: 'unstable', code: 'ESIZECHANGED' };
-    }
-    try {
-      const after = await stat(sourcePath);
-      if (Math.floor(after.size) !== expectedSize || Math.floor(after.mtimeMs) !== expectedMtimeMs) {
-        await safeUnlink(targetPath);
-        return { ok: false, reason: 'unstable', code: 'ESIZECHANGED' };
-      }
-    } catch {
-      await safeUnlink(targetPath);
-      return { ok: false, reason: 'unstable', code: 'EVANISHED' };
-    }
-    await chmod(targetPath, 0o644);
-    const mtimeDate = new Date(expectedMtimeMs);
-    await utimes(targetPath, mtimeDate, mtimeDate);
-    return { ok: true };
-  } catch (err) {
-    await safeUnlink(targetPath);
-    return { ok: false, reason: isBusyError(err) ? 'busy' : 'io', code: errorCode(err) };
-  } finally {
-    try {
-      if (input) await input.close();
-    } catch {
-      // 关闭源句柄失败不改变已完成复制的结果。
-    }
-    try {
-      if (output) await output.close();
-    } catch {
-      // 忽略关闭错误（已进入清理路径）。
-    }
-  }
-}
-
-async function safeUnlink(filePath: string): Promise<void> {
-  try {
-    await unlink(filePath);
-  } catch {
-    // 目标不存在或删除失败时保持幂等。
-  }
 }
 
 function createEmptyReport(layout: string): ArchiveReport & { layout: string } {
@@ -344,11 +121,13 @@ interface ArchiveResult extends ArchiveReport {
   layout: string;
   sourceDirs: string[];
   rawLane: string | null;
+  window: ArchiveWindow;
 }
 
 /**
  * 执行一次微信已下载文件只读归档。
  * 源目录为空 / 不可用时返回明确提示而不是抛出；单文件异常记入 failed / pendingRetry，不中断整体。
+ * 状态文件损坏时直接抛出（不吞成 messages），由工具层转成错误返回。
  */
 export async function archiveWechat(
   ctx: ToolCtx,
@@ -357,8 +136,7 @@ export async function archiveWechat(
 ): Promise<ArchiveResult> {
   const layout = ctx.config.wechat.layout;
   const policyConfig = ctx.config.wechat.backupPolicy;
-  const lookbackDays =
-    options.lookbackDays ?? policyConfig?.lookbackDays ?? DEFAULT_BACKUP_LOOKBACK_DAYS;
+  const configuredLookbackDays = policyConfig?.lookbackDays ?? DEFAULT_BACKUP_LOOKBACK_DAYS;
   const allowedExtensionList =
     policyConfig?.allowedExtensions && policyConfig.allowedExtensions.length > 0
       ? policyConfig.allowedExtensions
@@ -367,22 +145,50 @@ export async function archiveWechat(
   const nowRaw = options.now ?? Date.now();
   const nowMs = nowRaw instanceof Date ? nowRaw.getTime() : Number(nowRaw);
   const effectiveNowMs = Number.isFinite(nowMs) ? nowMs : Date.now();
-  const walkPolicy: WalkPolicy = {
-    allowedExtensions,
-    minMtimeMs: lookbackDays === 0 ? null : effectiveNowMs - lookbackDays * 24 * 60 * 60 * 1000,
-  };
   const report = createEmptyReport(layout);
   const paths = wechatPaths(ctx);
   const sourceDirs = resolveSourceDirs(ctx);
-  const result: ArchiveResult = {
-    ...report,
-    sourceDirs,
-    rawLane: paths ? paths.rawLane : null,
-  };
   if (!paths) {
+    const window: ArchiveWindow =
+      options.lookbackDays !== undefined
+        ? {
+            mode: 'explicit',
+            minMtimeMs: lookbackMinMtimeMs(effectiveNowMs, options.lookbackDays),
+            firstArchiveAtMs: null,
+            lookbackDaysUsed: options.lookbackDays,
+          }
+        : {
+            mode: 'first-full',
+            minMtimeMs: lookbackMinMtimeMs(effectiveNowMs, configuredLookbackDays),
+            firstArchiveAtMs: null,
+            lookbackDaysUsed: configuredLookbackDays,
+          };
+    const result: ArchiveResult = {
+      ...report,
+      sourceDirs,
+      rawLane: null,
+      window,
+    };
     result.messages.push('未配置归档根目录（inboxProjectRoot 缺失）；未执行归档。');
     return result;
   }
+  const resolvedWindow = resolveArchiveWindow({
+    archiveRoot: paths.archive.root,
+    platform: 'wechat',
+    nowMs: effectiveNowMs,
+    ...(options.lookbackDays !== undefined ? { explicitLookbackDays: options.lookbackDays } : {}),
+    defaultLookbackDays: configuredLookbackDays,
+  });
+  const walkPolicy: WalkPolicy = {
+    allowedExtensions,
+    minMtimeMs: resolvedWindow.window.minMtimeMs,
+  };
+  const result: ArchiveResult = {
+    ...report,
+    sourceDirs,
+    rawLane: paths.rawLane,
+    window: resolvedWindow.window,
+  };
   if (sourceDirs.length === 0) {
     result.messages.push(
       '未配置微信源目录（wechat.sourceDirs 为空）：没有可归档的文件；未下载的文件不在归档范围，不自动抓取聊天记录、不解密微信数据库、不读取微信数据目录。',
@@ -521,13 +327,18 @@ export async function archiveWechat(
   };
 
   // 2. 枚举源目录候选文件（跳过排除项与符号链接）。
-  const candidates: SourceCandidate[] = [];
+  const candidates: WalkCandidate[] = [];
   const seenSource = new Set<string>();
   const walkStats: WalkStats = {
     excluded: 0,
     excludedByExtension: 0,
     excludedByAge: 0,
     failed: result.failed,
+  };
+  const walkCallbacks = {
+    isExcludedDirectory,
+    isExcludedFile: (relSegments: string[]) => checkExcluded(relSegments).excluded,
+    isAllowedExtension,
   };
   for (const sourceDir of sourceDirs) {
     if (!existsSync(sourceDir)) {
@@ -545,6 +356,7 @@ export async function archiveWechat(
       },
       walkStats,
       walkPolicy,
+      walkCallbacks,
     );
   }
   result.excluded = walkStats.excluded;
@@ -552,7 +364,7 @@ export async function archiveWechat(
   result.excludedByAge = walkStats.excludedByAge;
 
   // 3. 预筛：manifest 中 size + mtime 未变且归档文件仍存在 → 跳过（不重算 sha1）。
-  const toCheck: SourceCandidate[] = [];
+  const toCheck: WalkCandidate[] = [];
   for (const candidate of candidates) {
     const existing = bySource.get(sourceKey(candidate.sourcePath));
     if (
@@ -568,46 +380,21 @@ export async function archiveWechat(
   }
 
   // 4. 稳定性确认：两次采样之间大小 / mtime 有变化 → 跳过并记待重试。
-  const statOnce = async (filePath: string): Promise<import('node:fs').Stats | null> => {
-    try {
-      return await stat(filePath);
-    } catch (err) {
-      addPending(filePath, isBusyError(err) ? 'locked' : 'unstable');
-      return null;
-    }
-  };
-
-  const firstSample = new Map<SourceCandidate, import('node:fs').Stats>();
-  for (const candidate of toCheck) {
-    const info = await statOnce(candidate.sourcePath);
-    if (info) firstSample.set(candidate, info);
-  }
-  if (firstSample.size > 0) await sleep(stabilityDelayMs);
+  const stability = await checkStability(
+    toCheck.map((candidate) => ({ item: candidate, path: candidate.sourcePath })),
+    sleep,
+    stabilityDelayMs,
+  );
+  for (const failure of stability.failed) addPending(failure.path, failure.reason);
   const stable: StableCandidate[] = [];
-  for (const candidate of toCheck) {
-    const before = firstSample.get(candidate);
-    if (!before) continue;
-    let after: import('node:fs').Stats;
-    try {
-      after = await stat(candidate.sourcePath);
-    } catch (err) {
-      addPending(candidate.sourcePath, isBusyError(err) ? 'locked' : 'unstable');
-      continue;
-    }
-    const beforeSize = Math.floor(before.size);
-    const beforeMtime = Math.floor(before.mtimeMs);
-    const afterSize = Math.floor(after.size);
-    const afterMtime = Math.floor(after.mtimeMs);
-    if (beforeSize !== afterSize || beforeMtime !== afterMtime) {
-      addPending(candidate.sourcePath, 'unstable');
-      continue;
-    }
+  for (const outcome of stability.stable) {
+    const candidate = outcome.item;
     const month =
-      monthFromSegments(candidate.relSegments) ?? monthFromDate(new Date(afterMtime));
+      monthFromSegments(candidate.relSegments) ?? monthFromDate(new Date(outcome.mtimeMs));
     stable.push({
       ...candidate,
-      size: afterSize,
-      mtimeMs: afterMtime,
+      size: outcome.size,
+      mtimeMs: outcome.mtimeMs,
       kind: classifyKind(candidate.relSegments, candidate.fileName),
       month,
     });
@@ -767,6 +554,11 @@ export async function archiveWechat(
     } catch (err) {
       addFailure(state.filePath, `${errorCode(err)}: 写入清单失败`);
     }
+  }
+
+  // 7. 首次全量归档执行后写入基线状态（临时文件 + rename）。
+  if (resolvedWindow.firstArchiveState) {
+    writeArchiveState(paths.archive.root, 'wechat', resolvedWindow.firstArchiveState);
   }
 
   result.pendingRetry.samples = pendingSamples;

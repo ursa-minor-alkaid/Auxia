@@ -3,7 +3,7 @@
 import { existsSync, mkdirSync, readdirSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import type { ArchivePaths } from '../core/paths.js';
-import { formatCsvRow, readCsvFile } from './csv.js';
+import { formatCsvRow, readCsvFile } from '../core/archive/csv.js';
 import { chatRawManifestPath, chatRawRoot, rawManifestPath } from './paths.js';
 import type { ChatManifestRow, DerivedManifestRow, RawManifestRow, WechatKind } from './types.js';
 
