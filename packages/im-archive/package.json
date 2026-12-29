@@ -1,6 +1,6 @@
 {
   "name": "im-archive",
-  "version": "0.2.4",
+  "version": "0.3.0",
   "private": true,
   "description": "IM 归档 MCP server（微信 + QQ；stdio；复用 admin-shared 与同一份 config.json）",
   "type": "module",

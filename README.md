@@ -3,15 +3,16 @@
 <p align="center">
   <img alt="MCP stdio" src="https://img.shields.io/badge/MCP-stdio-2f6feb">
   <img alt="storage local-first" src="https://img.shields.io/badge/storage-local--first-0ea5e9">
-  <img alt="version 0.2.4" src="https://img.shields.io/badge/version-0.2.4-3fb950">
-  <img alt="admin-assistant 20 tools" src="https://img.shields.io/badge/admin--assistant-20%20tools-8957e5">
+  <img alt="version 0.3.0" src="https://img.shields.io/badge/version-0.3.0-3fb950">
+  <img alt="admin-assistant 8 tools" src="https://img.shields.io/badge/admin--assistant-8%20tools-8957e5">
+  <img alt="im-archive 13 tools" src="https://img.shields.io/badge/im--archive-13%20tools-8957e5">
   <img alt="memory 5 tools" src="https://img.shields.io/badge/memory-5%20tools-8957e5">
   <a href="LICENSE"><img alt="License: MITNC-1.0" src="https://img.shields.io/badge/License-MITNC--1.0-red.svg"></a>
 </p>
 
 <p align="center">English | <a href="docs/README.zh-CN.md">简体中文</a> | <a href="docs/README.fr.md">Français</a></p>
 
-Auxia (行政助手, "admin assistant") is a personal administrative assistant that runs inside the AI agent desktop apps you already use, delivered as two stdio MCP servers. It archives the inbox of your Gmail, Outlook, QQ and Microsoft 365 (school / company) mail accounts (or any IMAP account) and the files you receive in PC WeChat and PC QQ to local disk, and it keeps a memory that both people and agents can navigate quickly. Credentials, login and Browser Use are planned but not started yet. Everything runs locally, and adapting a host takes configuration only — never code.
+Auxia (行政助手, "admin assistant") is a personal administrative assistant that runs inside the AI agent desktop apps you already use, delivered as three stdio MCP servers. It archives the inbox of your Gmail, Outlook, QQ and Microsoft 365 (school / company) mail accounts (or any IMAP account) and the files you receive in PC WeChat and PC QQ to local disk, and it keeps a memory that both people and agents can navigate quickly. Credentials, login and Browser Use are planned but not started yet. Everything runs locally, and adapting a host takes configuration only — never code.
 
 Full implementation and usage notes (Chinese): [README.zh-CN.md](docs/README.zh-CN.md) · [Host configuration](docs/host-config/README.md)
 
@@ -21,14 +22,15 @@ Full implementation and usage notes (Chinese): [README.zh-CN.md](docs/README.zh-
 
 | Server | Purpose | Tools |
 |---|---|---|
-| `admin-assistant` (20) | Mail, WeChat and QQ archiving, Microsoft 365 authorization, status reporting, and handing redacted memory candidates to the memory server | `status`; `mail_sync` / `mail_list` / `mail_search` / `mail_delete` / `mail_export` / `mail_auth`; `wechat_archive` / `wechat_list` / `wechat_delete` / `wechat_export` / `wechat_note` / `wechat_chat_import`; `qq_archive` / `qq_list` / `qq_export` / `qq_delete` / `qq_note` / `qq_chat_import`; `memory_handoff` |
+| `admin-assistant` (8) | Mail archiving, Microsoft 365 authorization, status reporting, and handing redacted memory candidates to the memory server | `status`; `mail_sync` / `mail_list` / `mail_search` / `mail_delete` / `mail_export` / `mail_auth`; `memory_handoff` |
+| `im-archive` (13) | WeChat and QQ archiving, WeChat and QQ chat intake, and IM status reporting | `status`; `wechat_archive` / `wechat_list` / `wechat_export` / `wechat_delete` / `wechat_note` / `wechat_chat_import`; `qq_archive` / `qq_list` / `qq_export` / `qq_delete` / `qq_note` / `qq_chat_import` |
 | `memory` (5; standalone, neutral, installable on its own) | Indexing, reading, searching, direct writing and tidying of a file-based memory | `memory_index` / `memory_read` / `memory_search` / `memory_write` / `memory_compact` |
 
-Tools return **file paths plus a short summary** — never mail bodies, attachment contents or chat transcripts. The two servers stay separate: the assistant never reads or writes memory files and only drops candidates into a handoff directory, while the memory server knows nothing about mail, WeChat or the archive root.
+Tools return **file paths plus a short summary** — never mail bodies, attachment contents or chat transcripts. The three servers stay separate: the two admin servers (`admin-assistant` and `im-archive`) share the same `~/.admin-assistant/config.json` (`AA_CONFIG` / `AA_HOME`) and the same archive root, but validation is per domain — mail requires `inboxProjectRoot` + `accounts`, IM requires `inboxProjectRoot` + `wechat` (`qq` optional), and a missing or invalid section for the other domain does not affect either server. Neither admin server reads or writes memory files; they only drop candidates into a handoff directory, while the memory server knows nothing about mail, WeChat, QQ or the archive root.
 
 ### Hosts
 
-Each host needs two stdio entries and no adapter code.
+Each host needs three stdio entries (`admin-assistant`, `im-archive`, `memory`) and no adapter code.
 
 | Host | Config file | Example |
 |---|---|---|
@@ -71,38 +73,39 @@ Auxia/
 ├── AGENTS.md                   # Repository rules (document boundaries, hard constraints, Git conduct)
 ├── LICENSE                     # MIT + NO CLAUDE License (MITNC-1.0)
 ├── package.json  tsconfig.json  vitest.config.ts
-├── scripts/build.mjs           # esbuild single-file bundle + Node SEA packaging (two artifacts)
-├── scripts/package-release.mjs # Release zip (two executables + docs) and SHA256SUMS
+├── scripts/build.mjs           # esbuild single-file bundle + Node SEA packaging (three artifacts)
+├── scripts/package-release.mjs # Release zip (three executables + docs) and SHA256SUMS
 ├── .github/workflows/          # release.yml: build on windows-latest, smoke test, GitHub Release
-├── src/                        # Assistant source (20 tools)
-│   ├── index.ts  server.ts     # Wires ToolCtx and all tools into the stdio MCP server (also --auth)
+├── src/                        # Mail server source (8 tools)
+│   ├── index.ts  server.ts     # Wires ToolCtx and the mail tools into the stdio MCP server (also --auth)
 │   ├── core/                   # config (credentials by reference only) / paths / audit / guard
-│   ├── core/archive/           # Shared archive core for WeChat and QQ (csv / copy / walk / state)
-│   ├── tools/                  # status / mail (incl. mail_auth) / wechat / qq / handoff registrars
-│   ├── mail/  wechat/  qq/     # Archiving engines (WeChat and QQ include hand-delivered chat intake)
+│   ├── tools/                  # status / mail (incl. mail_auth) / handoff registrars
+│   ├── mail/                   # Mail archiving engine
 │   └── cli/auth.ts             # Interactive authorization (OAuth / device code / IMAP app-password guidance)
 ├── packages/
-│   ├── shared/                 # Shared layer (redaction, unattended deny list, neutral read-only rules)
+│   ├── shared/                 # Shared layer (redaction, unattended deny primitives, neutral read-only rules)
+│   ├── admin-shared/           # Shared layer for the two admin servers (config file, validation, paths, guard / audit factories, runtime, status core; not imported by memory)
+│   ├── im-archive/             # IM archive MCP server (13 tools: WeChat and QQ engines, shared archive core, tests)
 │   └── memory-mcp/             # Standalone, neutral memory MCP server (5 tools)
-├── tests/                      # core / mail / wechat / qq / smoke unit tests and fixtures
+├── tests/                      # core / mail / smoke unit tests and fixtures (WeChat / QQ tests live in packages/im-archive/tests/)
 ├── docs/                       # Documentation (Chinese apart from the three overviews)
 │   ├── README.zh-CN.md         # Simplified Chinese — full version
 │   ├── README.fr.md            # French overview
-│   ├── 01-需求基线.md … 05-1.5阶段方案.md  06-邮箱IMAP配置教程.md  99-变更记录.md
+│   ├── 01-需求基线.md … 05-1.7阶段方案.md  06-邮箱IMAP配置教程.md  99-变更记录.md
 │   └── host-config/            # Host configuration examples and field-level evidence
-└── dist/                       # Build output (not committed): admin-assistant.exe + memory-mcp.exe
+└── dist/                       # Build output (not committed): admin-assistant.exe + im-archive.exe + memory-mcp.exe
 ```
 
 > Archive data is not part of this repository: it is stored per project under `<project root>/resources/文档汇总/`. The assistant's global config, tokens and audit trail live in `~/.admin-assistant/`; the memory server's global data lives in `~/.memory-mcp/` (project memory defaults to `<projectRoot>/memory/`).
 
 ## Quick start
 
-**Prebuilt (no Node required).** Download `Auxia-<version>-win-x64.zip` from [Releases](https://github.com/ursa-minor-alkaid/Auxia/releases), unzip it and copy both executables to a fixed folder such as `D:\tools\admin-assistant\`; then continue from step 4. The zip also bundles `README.md`, `LICENSE` and `docs/` (including the host configuration examples). Steps 1–3 build from source for development.
+**Prebuilt (no Node required).** Download `Auxia-<version>-win-x64.zip` from [Releases](https://github.com/ursa-minor-alkaid/Auxia/releases), unzip it and copy all three executables (`admin-assistant.exe`, `im-archive.exe`, `memory-mcp.exe`) to a fixed folder such as `D:\tools\admin-assistant\`; then continue from step 4. The zip also bundles `README.md`, `LICENSE` and `docs/` (including the host configuration examples). Steps 1–3 build from source for development.
 
 1. **Requirements.** Node.js ≥ 22.5.0 and npm. The project is designed for Windows and developed and tested on Windows 10; WeChat archiving targets PC WeChat's directory layout.
-2. **Build.** `npm install`, then `npm run build`. This produces two self-contained single-file executables, `dist/admin-assistant.exe` and `dist/memory-mcp.exe` (Node SEA, so no local Node is needed at run time); when SEA is unavailable it falls back to `dist/index.cjs` + `admin-assistant.cmd` and `dist/index-memory.cjs` + `memory-mcp.cmd`. `dist/` is not committed. When copying them to a fixed folder such as `D:\tools\admin-assistant\` for host access, copy **both** executables — a folder that only holds the old `admin-assistant.exe` leaves the `memory` server unable to start.
-3. **Check.** `npm run typecheck`, `npm test`, and `npm run test:artifact` (spawns both built artifacts over stdio). `npm run package:release` (after a build) writes `dist/Auxia-<version>-win-x64.zip` and `dist/SHA256SUMS.txt`; pushing a `v*` tag (or running the workflow manually via `workflow_dispatch`) runs `.github/workflows/release.yml` to build and publish the GitHub Release.
-4. **Configure the assistant.** Write `~/.admin-assistant/config.json` (or point `AA_CONFIG` elsewhere). Credentials never go into this file — only references:
+2. **Build.** `npm install`, then `npm run build`. This produces three self-contained single-file executables, `dist/admin-assistant.exe`, `dist/im-archive.exe` and `dist/memory-mcp.exe` (Node SEA, so no local Node is needed at run time); when SEA is unavailable it falls back to `dist/index.cjs` + `admin-assistant.cmd`, `dist/index-im.cjs` + `im-archive.cmd` and `dist/index-memory.cjs` + `memory-mcp.cmd`. `dist/` is not committed. When copying them to a fixed folder such as `D:\tools\admin-assistant\` for host access, copy **all three** executables — a folder that only holds the old `admin-assistant.exe` leaves the `im-archive` and `memory` servers unable to start.
+3. **Check.** `npm run typecheck`, `npm test`, and `npm run test:artifact` (spawns all three built artifacts over stdio and checks their 8 / 13 / 5 tools); for development, `npm run start` / `npm run start:im` / `npm run start:memory` run the three servers directly from `dist/`. `npm run package:release` (after a build) writes `dist/Auxia-<version>-win-x64.zip` and `dist/SHA256SUMS.txt`; pushing a `v*` tag (or running the workflow manually via `workflow_dispatch`) runs `.github/workflows/release.yml` to build and publish the GitHub Release.
+4. **Configure the assistant.** Write `~/.admin-assistant/config.json` (or point `AA_CONFIG` elsewhere). Both admin servers (`admin-assistant` and `im-archive`) read this same file and validate their own section. Credentials never go into this file — only references:
 
    ```json
    {
@@ -127,7 +130,7 @@ Auxia/
    ```
 
 5. **Authorize mail accounts.** Gmail and QQ use an app password or authorization code, stored in the file your `secretRef` points to. Outlook is OAuth only: run `npm run auth -- <accountId>` once and sign in through the browser. Microsoft 365 school / company accounts (`provider: "m365"`) use device-code authorization by default (loopback `--loopback` / `method: "loopback"` as fallback): call `mail_auth` from your host, or run `npm run auth -- <accountId>` / `admin-assistant.exe --auth <accountId>` — see [Microsoft 365 school / company mail (m365)](#microsoft-365-school--company-mail-m365). For QQ / Gmail / Microsoft 365 IMAP setup details (credentials, servers, rate limits, troubleshooting), see [docs/06-邮箱IMAP配置教程.md](docs/06-邮箱IMAP配置教程.md).
-6. **Mount your host.** Merge the matching example from `docs/host-config/` into the host's config — one entry per server.
+6. **Mount your host.** Merge the matching example from `docs/host-config/` into the host's config — one entry per server (`admin-assistant`, `im-archive`, `memory`). Without the `im-archive` entry the 12 WeChat / QQ tools are unavailable while the 8 mail tools keep working.
 7. **The memory server needs no setup.** It reads `~/.memory-mcp/config.json` by default (`MEMORY_MCP_CONFIG` overrides the path) and falls back to defaults when the file is missing.
 
 ## Microsoft 365 school / company mail (m365)
@@ -212,8 +215,8 @@ Defaults: IMAP `outlook.office365.com:993` (TLS); `oauth.clientId` `9e5f94bc-e8a
 
 ## Status
 
-- **Implemented** (code complete, automated tests passing): M0 skeleton and host access; M1 archiving trio (mail + WeChat files + memory); phase 1.5 (standalone memory server, direct memory writes, hand-delivered WeChat chat transcripts); phase M1.6 (Microsoft 365 school / company mail via `provider: "m365"` + `mail_auth` device-code and loopback authorization); phase 1.6 (QQ file archiving + hand-delivered QQ chat transcripts, first-archive baseline with a 60-day WeChat / QQ window; assistant tools 20).
-- **Pending real-machine verification:** authorization and sync against real Gmail / Outlook / QQ / Microsoft 365 accounts (including the m365 tenant policy and Thunderbird redirect-URI shape), filtering results on a real WeChat directory and on a real QQ directory (the QQ directory layout and export format are not yet verified on a real machine; `qq.sourceDirs` must be filled in and `qq_archive` run), WorkBuddy desktop access, and all three hosts mounting both servers at once.
+- **Implemented** (code complete, automated tests passing): M0 skeleton and host access; M1 archiving trio (mail + WeChat files + memory); phase 1.5 (standalone memory server, direct memory writes, hand-delivered WeChat chat transcripts); phase M1.6 (Microsoft 365 school / company mail via `provider: "m365"` + `mail_auth` device-code and loopback authorization); phase 1.6 (QQ file archiving + hand-delivered QQ chat transcripts, first-archive baseline with a 60-day WeChat / QQ window); phase 1.7 (three MCP servers: mail `admin-assistant` 8 tools, IM `im-archive` 13 tools, memory `memory` 5 tools, 26 in total; tool names unchanged; shared `config.json` and archive root with per-domain validation; archive data, baselines and manifests need no migration).
+- **Pending real-machine verification:** authorization and sync against real Gmail / Outlook / QQ / Microsoft 365 accounts (including the m365 tenant policy and Thunderbird redirect-URI shape), filtering results on a real WeChat directory and on a real QQ directory (the QQ directory layout and export format are not yet verified on a real machine; `qq.sourceDirs` must be filled in and `qq_archive` run), WorkBuddy desktop access, and all three hosts mounting all three servers at once.
 - **Known risks (not yet verified):** school / company Microsoft 365 login borrows the Thunderbird public client ID (not under our control); device-code authorization may be blocked by school conditional access (loopback is implemented as the fallback with a manual auth-code + PKCE flow, but its `http://127.0.0.1:<port>` / `oauth.redirectHost` callback has not been verified on a real machine).
 - **Not started:** M2 (credentials, login and Browser Use) and M3 (polish: scheduled polling, memory reminders, and the like).
 
@@ -223,16 +226,17 @@ The detailed progress log, the real-machine acceptance checklist and known issue
 
 | Document | What it covers | When to read it |
 |---|---|---|
-| [README.zh-CN.md](docs/README.zh-CN.md) (second half) | Current status, configuration, mail sync, WeChat backup, memory server, acceptance checklist, known issues | When configuring, troubleshooting or accepting |
+| [README.zh-CN.md](docs/README.zh-CN.md) (second half) | Current status, configuration, three-server split, mail sync, WeChat / QQ backup, memory server, acceptance checklist, known issues | When configuring, troubleshooting or accepting |
 | [host-config/README.md](docs/host-config/README.md) | Host configuration examples, field-level evidence and measured results | When mounting a host or debugging an MCP connection |
 | [06-邮箱IMAP配置教程.md](docs/06-邮箱IMAP配置教程.md) | QQ / Gmail / Microsoft 365 IMAP setup tutorial (credentials, servers, authorization, troubleshooting; authoritative for mail account configuration) | When configuring a mail account |
-| [01-需求基线.md](docs/01-需求基线.md) | Decision ledger D1–D36, acceptance points for the five requirements, capability contracts C1–C8, explicit non-goals | **Before development**; the single source of truth |
-| [02-架构方案.md](docs/02-架构方案.md) | Directory layout (two servers / two artifacts), tool list (20 + 5), host access configuration, technology choices, milestones, open questions | **Before development** |
+| [01-需求基线.md](docs/01-需求基线.md) | Decision ledger D1–D49, acceptance points for the five requirements, capability contracts C1–C8, explicit non-goals | **Before development**; the single source of truth |
+| [02-架构方案.md](docs/02-架构方案.md) | Directory layout (three servers / three artifacts), tool list (8 + 13 + 5), host access configuration, technology choices, milestones, open questions | **Before development** |
 | [03-开发任务书.md](docs/03-开发任务书.md) | Scope, hard constraints, acceptance criteria, prohibitions, reporting format | First when taking over development |
-| [04-经验与避坑清单.md](docs/04-经验与避坑清单.md) | Research pitfalls, technical pitfalls B1–B33, process lessons | **Skim before writing code** |
+| [04-经验与避坑清单.md](docs/04-经验与避坑清单.md) | Research pitfalls, technical pitfalls B1–B45, process lessons | **Skim before writing code** |
 | [05-1.5阶段方案.md](docs/05-1.5阶段方案.md) | Phase 1.5 plan (standalone memory server, direct memory writes, hand-delivered chat transcripts) | Implementation and acceptance basis for phase 1.5 |
 | [05-1.6阶段方案.md](docs/05-1.6阶段方案.md) | Phase 1.6 plan (QQ archiving + hand-delivered QQ chat transcripts, first-archive baseline, WeChat / QQ first window 105 → 60 days) | Implementation and acceptance basis for phase 1.6 |
-| [05-MVP修订方案.md](docs/05-MVP修订方案.md) | Historical plan record (2026-12-26 MVP revision) | Where it conflicts with the baseline, 01–04 and 05-1.5 win |
+| [05-1.7阶段方案.md](docs/05-1.7阶段方案.md) | Phase 1.7 plan (three MCP servers: mail `admin-assistant` 8 tools, IM `im-archive` 13 tools, memory `memory` 5 tools; shared config and archive root, per-domain validation, one-shot breaking switch in v0.3.0) | Implementation and acceptance basis for phase 1.7 |
+| [05-MVP修订方案.md](docs/05-MVP修订方案.md) | Historical plan record (2026-12-26 MVP revision) | Where it conflicts with the baseline, 01–04 and 05-1.5 / 05-1.6 / 05-1.7 win |
 | [99-变更记录.md](docs/99-变更记录.md) | Change log of the requirement and architecture documents | When you wonder "why is it this way" |
 
 Apart from the three overviews, the documentation is written in Chinese.

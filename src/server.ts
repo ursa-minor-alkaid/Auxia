@@ -10,7 +10,7 @@ export type { McpRequestContextLike, ServerHandle } from '../packages/admin-shar
 
 const runtime = createAdminRuntime<AppConfig>({
   serverName: 'admin-assistant',
-  serverVersion: '0.2.4',
+  serverVersion: '0.3.0',
   logPrefix: '[admin-assistant]',
   loadConfig,
   createPaths: (config, env) => createPaths(config, env),
