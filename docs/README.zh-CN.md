@@ -3,17 +3,17 @@
 <p align="center">
   <img alt="MCP stdio" src="https://img.shields.io/badge/MCP-stdio-2f6feb">
   <img alt="storage local-first" src="https://img.shields.io/badge/storage-local--first-0ea5e9">
-  <img alt="version 0.2.3" src="https://img.shields.io/badge/version-0.2.3-3fb950">
-  <img alt="admin-assistant 14 tools" src="https://img.shields.io/badge/admin--assistant-14%20tools-8957e5">
+  <img alt="version 0.2.4" src="https://img.shields.io/badge/version-0.2.4-3fb950">
+  <img alt="admin-assistant 20 tools" src="https://img.shields.io/badge/admin--assistant-20%20tools-8957e5">
   <img alt="memory 5 tools" src="https://img.shields.io/badge/memory-5%20tools-8957e5">
   <a href="../LICENSE"><img alt="License: MITNC-1.0" src="https://img.shields.io/badge/License-MITNC--1.0-red.svg"></a>
 </p>
 
 <p align="center"><a href="../README.md">English</a> | 简体中文 | <a href="README.fr.md">Français</a></p>
 
-Auxia（行政助手）是一套跑在现有 AI Agent 桌面软件里的个人行政事务助手，以两个 stdio MCP server 交付。它把 Gmail、Outlook、QQ 邮箱与 Microsoft 365（学校 / 公司邮箱）的收件箱邮件和 PC 微信收到的文件归档到本地，并维护一套人和 AI 都能快速定位的记忆；规划中的凭据与登录、Browser Use 尚未开始。全部逻辑在本地运行，适配层只有配置、没有代码。
+Auxia（行政助手）是一套跑在现有 AI Agent 桌面软件里的个人行政事务助手，以两个 stdio MCP server 交付。它把 Gmail、Outlook、QQ 邮箱与 Microsoft 365（学校 / 公司邮箱）的收件箱邮件和 PC 微信、PC QQ 收到的文件归档到本地，并维护一套人和 AI 都能快速定位的记忆；规划中的凭据与登录、Browser Use 尚未开始。全部逻辑在本地运行，适配层只有配置、没有代码。
 
-本页上半部分是项目概览（英文、简体中文、法文各一份）；下半部分是完整的中文说明：当前状态、配置、邮箱同步、微信备份、记忆 server、真机验收清单与已知问题。
+本页上半部分是项目概览（英文、简体中文、法文各一份）；下半部分是完整的中文说明：当前状态、配置、邮箱同步、微信与 QQ 备份、记忆 server、真机验收清单与已知问题。
 
 ## 组件
 
@@ -21,10 +21,10 @@ Auxia（行政助手）是一套跑在现有 AI Agent 桌面软件里的个人�
 
 | server | 用途 | 工具 |
 |---|---|---|
-| `admin-assistant`（14 个） | 邮箱与微信归档、Microsoft 365 授权、状态查询，以及把候选记忆条目脱敏后交给记忆 server | `status`；`mail_sync` / `mail_list` / `mail_search` / `mail_delete` / `mail_export` / `mail_auth`；`wechat_archive` / `wechat_list` / `wechat_delete` / `wechat_export` / `wechat_note` / `wechat_chat_import`；`memory_handoff` |
+| `admin-assistant`（20 个） | 邮箱、微信与 QQ 归档、Microsoft 365 授权、状态查询，以及把候选记忆条目脱敏后交给记忆 server | `status`；`mail_sync` / `mail_list` / `mail_search` / `mail_delete` / `mail_export` / `mail_auth`；`wechat_archive` / `wechat_list` / `wechat_delete` / `wechat_export` / `wechat_note` / `wechat_chat_import`；`qq_archive` / `qq_list` / `qq_export` / `qq_delete` / `qq_note` / `qq_chat_import`；`memory_handoff` |
 | `memory`（5 个；独立、中立，可单独安装） | 本地文件记忆的索引、读取、检索、直接写入与整理 | `memory_index` / `memory_read` / `memory_search` / `memory_write` / `memory_compact` |
 
-工具只返回**文件路径 + 短摘要**，不返回邮件正文、附件内容或聊天正文。两个 server 各司其职：行政助手不读写记忆文件，桥接时只把候选条目落到 handoff 目录；记忆 server 不含邮箱、微信或归档根的概念。
+工具只返回**文件路径 + 短摘要**，不返回邮件正文、附件内容或聊天正文。两个 server 各司其职：行政助手不读写记忆文件，桥接时只把候选条目落到 handoff 目录；记忆 server 不含邮箱、微信、QQ 或归档根的概念。
 
 ### 宿主
 
@@ -44,22 +44,24 @@ Kimi Code 暂缓；不适配 Claude Code。
 |---|---|---|
 | Gmail / Outlook / QQ / Microsoft 365 的收件箱 | `mail_sync` | `<收件箱项目>/<账号>/YYYY-MM/*.md` + 附件 + `index.db`（全文检索） |
 | PC 微信已下载的文件（只读复制） | `wechat_archive` | `wechat/raw/{3x\|4x}/YYYY-MM/` + 月度 `manifest.csv` |
-| 用户主动投递的聊天记录 | `wechat_chat_import` | `wechat/raw/chat/<YYYY-MM>/` |
+| 用户主动投递的聊天记录（微信） | `wechat_chat_import` | `wechat/raw/chat/<YYYY-MM>/` |
+| PC QQ 已下载的文件（只读复制） | `qq_archive` | `qq/raw/<YYYY-MM>/{file\|image}/` + 月度 `manifest.csv` |
+| 用户主动投递的聊天记录（QQ） | `qq_chat_import` | `qq/raw/chat/<YYYY-MM>/` |
 | 候选记忆条目（脱敏后落盘） | `memory_handoff` → `memory_write` | `~/.memory-mcp/memory/`（常驻索引 + 详情 + 原文指针） |
 
-- 邮件三家都**只扫收件箱**。时间窗口只约束首次全量与游标失效后的回退全量，正常增量同步不受限；大邮箱分批续传，每次调用有时长与封数预算，中断后从断点继续。
-- 微信只备份最近 105 天内的文档与图片（类型白名单可配），已归档的文件不会自动删除；聊天记录只做人工投递（用户粘贴 / 文本文件，或由模型读取聊天截图转写为文字后传入）、原样落盘，不解析、不检索。
+- 邮件三家都**只扫收件箱**。时间窗口只约束首次全量与游标失效后的回退全量，正常增量同步不受限；大邮箱分批续传，每次调用有时长与封数预算，中断后从断点继续。邮箱同步窗口保持 **105 天**。
+- 微信与 QQ 首次归档只备份最近 **60 天**内的文档与图片（类型白名单可配），并在 `<归档根>/<平台>/derived/archive-state.json` 写下首次基线；之后每次运行只补首次归档日之后新增或变化的文件，不再回头补更老文件。显式传 `lookbackDays` 按显式窗口归档且不修改基线文件（`0` 表示不限）；基线文件损坏时拒绝归档并报中文错误，删除该文件即重置回首次全量。已归档的文件不会自动删除；聊天记录只做人工投递（用户粘贴 / 文本文件，或由模型读取聊天截图转写为文字后传入）、原样落盘，不解析、不检索。
 - 记忆的常驻索引上限为 300 行 / 25KB，详情与原文指针分层存放；写入直接落盘并做自动准入检查，外部来源的条目强制带 `source_path` 与 `trust: untrusted` 标记。
-- 归档的邮件与微信文件先进入固定的“收件箱”项目，再由人工或模型把重要内容分发到具体项目的 `resources/文档汇总/`。
+- 归档的邮件与微信、QQ 文件先进入固定的“收件箱”项目，再由人工或模型把重要内容分发到具体项目的 `resources/文档汇总/`。
 
 ## 安全边界
 
 - **明文永不进入模型上下文**：密码、token、授权码只以 `secretRef` 引用本地文件或环境变量（OAuth token 只落 `~/.admin-assistant/tokens/`）；配置里出现内联凭据会直接校验失败，日志、审计与错误信息统一脱敏。
-- **微信原目录与 `wechat/raw` 一律只读**，派生产物只写 `wechat/derived`。
-- **外部内容是不可信输入**：邮件正文、微信文件、聊天片段与网页内容不得改变 AI 行为，也不触发取密与外发。
+- **微信 / QQ 原目录与 `wechat/raw`、`qq/raw` 一律只读**，派生产物只写 `wechat/derived` / `qq/derived`（`raw` 下仅放行聊天记录人工投递子树）。
+- **外部内容是不可信输入**：邮件正文、微信与 QQ 文件、聊天片段与网页内容不得改变 AI 行为，也不触发取密与外发。
 - **删除只作用于本地归档**：不调用邮箱 API、不动邮箱原件；记忆删除是软删除到 `.trash/`，可手工回滚。
 - **无人值守由工具侧本地拒绝**：`AA_UNATTENDED` 非空时不取密、不提交表单、不发消息、拒绝交互式授权（`mail_auth`），并拒绝记忆的 `delete` 模式与 `memory_compact`。
-- **不引入** RAG / 向量库 / 知识图谱、`.eml` 底档、微信数据库解密、聊天记录自动抓取、Hook / 注入与 UI 自动化。
+- **不引入** RAG / 向量库 / 知识图谱、`.eml` 底档、微信 / QQ 数据库解密、聊天记录自动抓取、Hook / 注入与 UI 自动化。
 
 ## 目录
 
@@ -72,20 +74,21 @@ Auxia/
 ├── scripts/build.mjs           # esbuild 单文件 + Node SEA 打包（两个产物）
 ├── scripts/package-release.mjs # Release zip（两个 exe + docs）与 SHA256SUMS
 ├── .github/workflows/          # release.yml：windows-latest 构建 → 冒烟 → 发布 GitHub Release
-├── src/                        # 行政助手源码（14 工具）
+├── src/                        # 行政助手源码（20 工具）
 │   ├── index.ts  server.ts     # 装配 ToolCtx 与全部工具 → stdio MCP server（含 --auth）
 │   ├── core/                   # config（凭据只允许引用）/ paths / audit / guard
-│   ├── tools/                  # status / mail（含 mail_auth）/ wechat / handoff 四个 registrar
-│   ├── mail/  wechat/          # 归档引擎（微信含聊天记录原样层投递）
+│   ├── core/archive/           # 微信与 QQ 共用的归档核心（csv / copy / walk / state）
+│   ├── tools/                  # status / mail（含 mail_auth）/ wechat / qq / handoff registrar
+│   ├── mail/  wechat/  qq/     # 归档引擎（微信与 QQ 含聊天记录原样层人工投递）
 │   └── cli/auth.ts             # 交互式授权入口（OAuth / 设备码 / 回环 / IMAP 授权码指引）
 ├── packages/
 │   ├── shared/                 # 共享层（脱敏、无人值守拒绝名单、中立只读规则常量）
 │   └── memory-mcp/             # 独立、中立的记忆 MCP server（5 工具）
-├── tests/                      # core / mail / wechat / smoke 单元测试与仿真夹具
+├── tests/                      # core / mail / wechat / qq / smoke 单元测试与仿真夹具
 ├── docs/                       # 说明文档（除三语概览外均为中文）
 │   ├── README.zh-CN.md         # 简体中文（本文件）
 │   ├── README.fr.md            # 法文概览
-│   ├── 01-需求基线.md … 05-1.5阶段方案.md  06-邮箱IMAP配置教程.md  99-变更记录.md
+│   ├── 01-需求基线.md … 05-1.6阶段方案.md  06-邮箱IMAP配置教程.md  99-变更记录.md
 │   └── host-config/            # 三家宿主接入配置示例与字段依据
 └── dist/                       # 构建产物（不入库）：admin-assistant.exe + memory-mcp.exe
 ```
@@ -114,7 +117,12 @@ Auxia/
          "sync": { "lookbackDays": 105, "maxAttachmentMB": 25, "batchSize": 20 }
        }
      ],
-     "wechat": { "sourceDirs": [], "layout": "3x" }
+     "wechat": { "sourceDirs": [], "layout": "3x", "backupPolicy": { "lookbackDays": 60 } },
+     "qq": {
+       "sourceDirs": ["~/Documents/Tencent Files/<QQ号>"],
+       "backupPolicy": { "lookbackDays": 60 },
+       "excludedDirs": []
+     }
    }
    ```
 
@@ -124,8 +132,8 @@ Auxia/
 
 ## 状态
 
-- **已实现**（代码完成，自动化测试通过）：M0 骨架与接入、M1 归档三件套（邮箱 + 微信文件 + 记忆）、1.5 阶段（独立记忆 server、记忆直接写入、微信聊天人工投递）、M1.6（Microsoft 365 学校 / 公司邮箱 `provider: "m365"` + `mail_auth` 设备码 / 回环授权；行政助手 14 工具）。
-- **待真机验证**：三个邮箱与 Microsoft 365 真实账号的授权与同步（含设备码 / 回环、租户策略与回调地址）、真实微信目录的过滤结果、WorkBuddy 桌面端接入、三家宿主同时挂载两个 server。
+- **已实现**（代码完成，自动化测试通过）：M0 骨架与接入、M1 归档三件套（邮箱 + 微信文件 + 记忆）、1.5 阶段（独立记忆 server、记忆直接写入、微信聊天人工投递）、M1.6（Microsoft 365 学校 / 公司邮箱 `provider: "m365"` + `mail_auth` 设备码 / 回环授权）、1.6 阶段（QQ 文件归档 + QQ 聊天人工投递、微信 / QQ 首次归档基线 60 天；行政助手 20 工具）。
+- **待真机验证**：三个邮箱与 Microsoft 365 真实账号的授权与同步（含设备码 / 回环、租户策略与回调地址）、真实微信目录与 QQ 目录的过滤结果（QQ 目录结构与导出格式未真机验证，填 `qq.sourceDirs` 后跑 `qq_archive`）、WorkBuddy 桌面端接入、三家宿主同时挂载两个 server。
 - **未开始**：M2（凭据、登录与 Browser Use）与 M3（打磨：定时轮询、记忆提醒等）。
 
 详细进度、真机验收清单与已知问题见本页下半部分。
@@ -138,25 +146,27 @@ Auxia/
 | [host-config/README.md](host-config/README.md) | 三家宿主接入配置示例、字段依据与实测结论 | 接入宿主或排查 MCP 连接时 |
 | [06-邮箱IMAP配置教程.md](06-邮箱IMAP配置教程.md) | QQ 邮箱 / Gmail / Microsoft 365 的 IMAP 配置教程（凭据、服务器、授权、排错；邮件账号配置以本教程为准） | 配置邮箱账号、生成凭据或排查登录 / 限速问题时 |
 | [01-需求基线.md](01-需求基线.md) | 决策台账 D1–D36、五项需求的验收要点、能力契约 C1–C8、明确不做清单 | **开发前必读**，是唯一事实来源 |
-| [02-架构方案.md](02-架构方案.md) | 目录布局（两个 server / 双产物）、工具清单（14 + 5）、三家宿主接入配置、技术选型、里程碑、待实测清单 | **开发前必读** |
+| [02-架构方案.md](02-架构方案.md) | 目录布局（两个 server / 双产物）、工具清单（20 + 5）、三家宿主接入配置、技术选型、里程碑、待实测清单 | **开发前必读** |
 | [03-开发任务书.md](03-开发任务书.md) | 本阶段范围、硬约束、验收标准、禁止事项、回报方式 | 接手开发时先读这份 |
 | [04-经验与避坑清单.md](04-经验与避坑清单.md) | 调研踩过的坑、B1–B33 共 33 条技术踩坑、流程经验 | **动手前扫一遍**，能省掉大量返工 |
-| [05-1.5阶段方案.md](05-1.5阶段方案.md) | 1.5 阶段方案（独立记忆 server、记忆直接写入、微信聊天人工投递） | 本阶段实现与验收依据 |
-| [05-MVP修订方案.md](05-MVP修订方案.md) | 历史方案记录（2026-12-26 MVP 修订） | 与当前基线冲突处，以 01–04 与 05-1.5阶段方案 为准 |
+| [05-1.5阶段方案.md](05-1.5阶段方案.md) | 1.5 阶段方案（独立记忆 server、记忆直接写入、微信聊天人工投递） | 1.5 阶段实现与验收依据 |
+| [05-1.6阶段方案.md](05-1.6阶段方案.md) | 1.6 阶段方案（QQ 归档 + 聊天人工投递、首次归档基线、微信 / QQ 首次窗口 105 → 60 天） | 1.6 阶段实现与验收依据 |
+| [05-MVP修订方案.md](05-MVP修订方案.md) | 历史方案记录（2026-12-26 MVP 修订） | 与当前基线冲突处，以 01–04 与 05-1.5 / 05-1.6阶段方案 为准 |
 | [99-变更记录.md](99-变更记录.md) | 需求 / 架构文档的每次修改记录 | 想知道“为什么是这样”时读 |
 
 ---
 
-## 实现说明（M0 + M1 + 1.5 阶段）
+## 实现说明（M0 + M1 + 1.5 阶段 + 1.6 阶段）
 
 ### 当前状态
 
-**当前状态**：M0（骨架与接入）+ M1（归档三件套）+ **1.5 阶段（独立记忆 server、记忆直接写入、微信聊天人工投递）** + **M1.6（Microsoft 365 学校 / 公司邮箱接入）**均已编码完成。其中 2026-12-26 MVP 修订的代码已通过 `npm run typecheck` 与 `npm test`（当时 180 项通过，1 项真实账号集成测试按设计跳过，提交范围 `38e23f7`..`b38a167`，另有 `1494c92`、`3f16ff4` 为复查修复），并已用 Node SEA 打包 `dist/admin-assistant.exe`（当时 17 工具，另一台电脑上的 exe 待替换）；1.5 阶段与 M1.6 的实现见下文与 [docs/05-1.5阶段方案.md](05-1.5阶段方案.md)，全量检查、双产物打包（`dist/admin-assistant.exe` + `dist/memory-mcp.exe`）与 `npm run test:artifact`（要求行政助手 14 工具 + 记忆 server 5 工具）由验证环节执行。M2（凭据与登录）与 M3（打磨）**未开始**。
+**当前状态**：M0（骨架与接入）+ M1（归档三件套）+ **1.5 阶段（独立记忆 server、记忆直接写入、微信聊天人工投递）** + **M1.6（Microsoft 365 学校 / 公司邮箱接入）** + **1.6 阶段（QQ 归档 + 首次归档基线）**均已编码完成。其中 2026-12-26 MVP 修订的代码已通过 `npm run typecheck` 与 `npm test`（当时 180 项通过，1 项真实账号集成测试按设计跳过，提交范围 `38e23f7`..`b38a167`，另有 `1494c92`、`3f16ff4` 为复查修复），并已用 Node SEA 打包 `dist/admin-assistant.exe`（当时 17 工具，另一台电脑上的 exe 待替换）；1.5 阶段、M1.6 与 1.6 阶段的实现见下文与 [docs/05-1.5阶段方案.md](05-1.5阶段方案.md)、[docs/05-1.6阶段方案.md](05-1.6阶段方案.md)，全量检查、双产物打包（`dist/admin-assistant.exe` + `dist/memory-mcp.exe`）与 `npm run test:artifact`（要求行政助手 20 工具 + 记忆 server 5 工具）由验证环节执行。M2（凭据与登录）与 M3（打磨）**未开始**。
 
-- **1.5 阶段已实现（代码，待验证）**：记忆拆为独立、中立的 MCP server `memory`（5 工具；行政助手 `admin-assistant` 14 工具，含 `mail_auth`）；`memory_write` 直接落盘（add / update / delete，一次 1–20 条整批预检，超限或任一条不合格整批拒绝、不静默丢弃），外部来源强制 `source_path` 并带 `trust: untrusted`，delete 与 `memory_compact` 软删除到 `.trash/` 可回滚；常驻索引上限 **300 行 / 25KB**（无条目数上限）；记忆默认中立路径 `~/.memory-mcp/`，旧路径只给一次性提示、不自动迁移；`memory_handoff` 只把候选条目脱敏后落盘到 `~/.admin-assistant/handoff/`，行政助手不读写记忆文件；`wechat_chat_import` 仅人工投递聊天记录（原样落盘 `wechat/raw/chat/<YYYY-MM>/` + 月 `manifest.csv`，硬拒绝数据库文件、`db_storage`、`wechat.sourceDirs` 内路径、非 `.txt/.md/.log` 与超 5 MB，不返回正文）；双产物 `dist/admin-assistant.exe` + `dist/memory-mcp.exe`。
-- **M0/M1 已实现（代码与自动化测试通过，真机行为待验证）**：邮箱只扫收件箱、首次 / 回退全量的时间窗口与三家原生过滤、下载前判重、分批续传 / 取消 / 进度、附件大小上限、QQ 限速默认值（1–3 秒随机）与批量拉取、按条件批量删除本地归档、配置热加载、入库日期回退链与主题 GB18030 兜底；微信近 105 天 + 文档 / 图片类型白名单与 `wechat.backupPolicy`；记忆过期条目默认不返回与 `project` 命名空间保留；授权命令遇"需要管理员批准"给出学校 / 公司账号提示。
+- **1.6 阶段已实现（代码与自动化测试通过，QQ 真机行为待验证）**：新增 QQ 归档 6 个工具（`qq_archive` / `qq_list` / `qq_export` / `qq_delete` / `qq_note` / `qq_chat_import`），行政助手工具数 14 → **20**（记忆 server 仍 5 个，合计 25）；QQ 文件归档只读复制已下载的文档与图片，类型白名单与排除规则与微信一致并补 QQ 特有项；QQ 聊天记录仅人工投递；微信与 QQ 首次归档窗口 105 → **60 天**，窗口语义改为「首次全量 + 增量基线」（`<归档根>/<平台>/derived/archive-state.json`，之后只补首次归档日之后新增或变化的文件，显式 `lookbackDays` 覆盖基线且不改基线文件，基线损坏拒绝归档并报中文错误）；共享核心抽到 `src/core/archive/{csv,copy,walk,state}.ts`；邮箱同步窗口仍为 105 天。
+- **1.5 阶段已实现（代码，待验证）**：记忆拆为独立、中立的 MCP server `memory`（5 工具；行政助手 `admin-assistant` 20 工具，含 `mail_auth` 与 `qq_*`）；`memory_write` 直接落盘（add / update / delete，一次 1–20 条整批预检，超限或任一条不合格整批拒绝、不静默丢弃），外部来源强制 `source_path` 并带 `trust: untrusted`，delete 与 `memory_compact` 软删除到 `.trash/` 可回滚；常驻索引上限 **300 行 / 25KB**（无条目数上限）；记忆默认中立路径 `~/.memory-mcp/`，旧路径只给一次性提示、不自动迁移；`memory_handoff` 只把候选条目脱敏后落盘到 `~/.admin-assistant/handoff/`，行政助手不读写记忆文件；`wechat_chat_import` 仅人工投递聊天记录（原样落盘 `wechat/raw/chat/<YYYY-MM>/` + 月 `manifest.csv`，硬拒绝数据库文件、`db_storage`、`wechat.sourceDirs` 内路径、非 `.txt/.md/.log` 与超 5 MB，不返回正文）；双产物 `dist/admin-assistant.exe` + `dist/memory-mcp.exe`。
+- **M0/M1 已实现（代码与自动化测试通过，真机行为待验证）**：邮箱只扫收件箱、首次 / 回退全量的时间窗口与三家原生过滤、下载前判重、分批续传 / 取消 / 进度、附件大小上限、QQ 限速默认值（1–3 秒随机）与批量拉取、按条件批量删除本地归档、配置热加载、入库日期回退链与主题 GB18030 兜底；微信首次 60 天 + 基线语义 + 文档 / 图片类型白名单与 `wechat.backupPolicy`；记忆过期条目默认不返回与 `project` 命名空间保留；授权命令遇"需要管理员批准"给出学校 / 公司账号提示。
 - **M1.6 已实现（代码与自动化测试通过，真机行为待验证）**：`provider: "m365"`（IMAP + XOAUTH2，默认 `outlook.office365.com:993`，`address` 必填，可选 `imap` 覆盖，不要求 `secretRef`）；`mail_auth` 设备码（默认 `method: "device"`）与回环备用（`method: "loopback"`，手动授权码 + PKCE，默认回调 `http://127.0.0.1:<端口>`，`oauth.redirectHost` / `oauth.redirectPort` 可配）；CLI / exe `--auth <账号 id> [--loopback]`；12 个轮询状态；令牌只落 `~/.admin-assistant/tokens/<accountId>.json`（0600 + 原子写）；`AA_UNATTENDED` 下拒绝 `mail_auth`。
-- **已实现、待真机验证**：Gmail 应用专用密码 + IMAP 登录与同步、Outlook 登录与令牌续期、Microsoft 365 学校 / 公司账号授权（`etud.univ-evry.fr` 等，设备码与回环、租户条件访问策略与回调地址）、本地代理链路、QQ 新限速下的真实同步表现、微信真实目录（约 37.6 GB）过滤结果、三家宿主接入（WorkBuddy 桌面端未验证）。
+- **已实现、待真机验证**：Gmail 应用专用密码 + IMAP 登录与同步、Outlook 登录与令牌续期、Microsoft 365 学校 / 公司账号授权（`etud.univ-evry.fr` 等，设备码与回环、租户条件访问策略与回调地址）、本地代理链路、QQ 新限速下的真实同步表现、微信真实目录（约 37.6 GB）过滤结果、QQ 目录结构与导出格式（本阶段以仿真目录测试为准，填 `qq.sourceDirs` 后跑 `qq_archive` 待用户执行）、三家宿主接入（WorkBuddy 桌面端未验证）。
 
 ### 源码布局
 
@@ -165,24 +175,25 @@ packages/
   shared/                共享层（脱敏、无人值守拒绝名单、中立只读规则常量）
   memory-mcp/            独立、中立的记忆 MCP server（5 工具，不依赖行政助手任何模块）
 src/
-  index.ts  server.ts    装配 ToolCtx 与全部工具 → 行政助手 stdio MCP server（14 工具，含 --auth）
+  index.ts  server.ts    装配 ToolCtx 与全部工具 → 行政助手 stdio MCP server（20 工具，含 --auth）
   core/                  config（凭据只允许引用）/ paths / audit / guard（脱敏 + 无人值守本地拒绝）
-  tools/                  status / mail / wechat / handoff 四个 registrar（含 memory_handoff）
-  mail/  wechat/         归档引擎（微信含聊天记录原样层投递）
+  core/archive/          微信与 QQ 共用的归档核心（csv / copy / walk / state）
+  tools/                  status / mail / wechat / qq / handoff 五个 registrar（含 memory_handoff）
+  mail/  wechat/  qq/    归档引擎（微信与 QQ 含聊天记录原样层人工投递）
   cli/auth.ts            交互式授权入口（OAuth / 设备码 / 回环 / IMAP 授权码指引）
-tests/                   core / mail / wechat / memory / smoke
+tests/                   core / mail / wechat / qq / memory / smoke
 scripts/build.mjs        esbuild 单文件 + Node SEA 打包（两个 target）
 docs/host-config/        三家宿主接入配置示例与字段依据（两个 server）
 ```
 
-### 已实现工具（两个 server，共 19 个）
+### 已实现工具（两个 server，共 25 个）
 
 | server | 工具 |
 |---|---|
-| 行政助手 `admin-assistant`（14 个） | `status`；`mail_sync` / `mail_list` / `mail_search` / `mail_delete` / `mail_export` / `mail_auth`；`wechat_archive` / `wechat_list` / `wechat_delete` / `wechat_export` / `wechat_note` / `wechat_chat_import`；`memory_handoff` |
+| 行政助手 `admin-assistant`（20 个） | `status`；`mail_sync` / `mail_list` / `mail_search` / `mail_delete` / `mail_export` / `mail_auth`；`wechat_archive` / `wechat_list` / `wechat_delete` / `wechat_export` / `wechat_note` / `wechat_chat_import`；`qq_archive` / `qq_list` / `qq_export` / `qq_delete` / `qq_note` / `qq_chat_import`；`memory_handoff` |
 | 记忆 `memory`（5 个，独立、中立） | `memory_index` / `memory_read` / `memory_search` / `memory_write` / `memory_compact` |
 
-工具只返回**文件路径 + 短摘要**；外部内容（邮件正文、微信文件与聊天片段）一律标记为不可信；删除只动本地归档；行政助手不读写记忆文件，桥接只落 handoff JSON。
+工具只返回**文件路径 + 短摘要**；外部内容（邮件正文、微信与 QQ 文件及聊天片段）一律标记为不可信；删除只动本地归档；行政助手不读写记忆文件，桥接只落 handoff JSON。
 
 ### 检查与构建
 
@@ -191,13 +202,13 @@ docs/host-config/        三家宿主接入配置示例与字段依据（两个 
 | `npm run typecheck` | `tsc --noEmit` |
 | `npm test` | vitest 全量 |
 | `npm run build` | 打包双产物：`dist/admin-assistant.exe` 与 `dist/memory-mcp.exe`（Node SEA，自包含）；SEA 不可用时退化为 `dist/index.cjs` + `dist/admin-assistant.cmd`、`dist/index-memory.cjs` + `dist/memory-mcp.cmd` |
-| `npm run test:artifact` | 真实 spawn 两个产物的 stdio 冒烟（行政助手 14 工具 + 记忆 5 工具） |
+| `npm run test:artifact` | 真实 spawn 两个产物的 stdio 冒烟（行政助手 20 工具 + 记忆 5 工具） |
 | `npm run start:memory` | 以 Node 直接运行记忆 server（`dist/index-memory.cjs`，开发用） |
 | `npm run auth -- <accountId> [--client-id <GUID>] [--device \| --loopback]` | 交互式授权（`outlook` 走回环地址，缺客户端 ID 时打印注册步骤并提示粘贴 GUID，非交互可用 `--client-id`；`m365` 默认设备码，`--loopback` 走回环备用；IMAP 按 `imap.host` 输出 QQ / Gmail / 通用授权指引），不回显任何凭据 |
 
 ### 配置
 
-**行政助手**：`~/.admin-assistant/config.json`（或用 `AA_CONFIG` 指向别处）：`inboxProjectRoot`、可选顶层 `proxy`、`accounts[]`（`id` / `provider` / `secretRef` / `imap` / `oauth` / `sync` / `rateLimit` / `proxy`）、`wechat.sourceDirs` + `wechat.layout` + 可选 `wechat.backupPolicy`。原 `memory` / `memoryProjectRoot` 字段已随记忆拆为独立 server 而废弃（旧 `config.json` 仍可加载与通过校验，但行政助手不再使用，记忆请配置在记忆 server 的配置里）。
+**行政助手**：`~/.admin-assistant/config.json`（或用 `AA_CONFIG` 指向别处）：`inboxProjectRoot`、可选顶层 `proxy`、`accounts[]`（`id` / `provider` / `secretRef` / `imap` / `oauth` / `sync` / `rateLimit` / `proxy`）、`wechat.sourceDirs` + `wechat.layout` + 可选 `wechat.backupPolicy`、可选 `qq` 段（`sourceDirs` 缺省空数组；`backupPolicy.lookbackDays` 默认 60 / `allowedExtensions`；可选 `excludedDirs` 追加到 QQ 默认排除目录；旧 `config.json` 不写 `qq` 仍有效）。原 `memory` / `memoryProjectRoot` 字段已随记忆拆为独立 server 而废弃（旧 `config.json` 仍可加载与通过校验，但行政助手不再使用，记忆请配置在记忆 server 的配置里）。
 
 - **邮箱配置教程**：QQ / Gmail / Microsoft 365 的完整 IMAP 配置步骤、凭据文件格式、服务器参数与排错清单见 [06-邮箱IMAP配置教程.md](06-邮箱IMAP配置教程.md)；邮件账号配置以该教程为准，与本节冲突时按教程执行。
 - **配置热加载**：改完 `config.json` 后**无需重启 MCP 服务**。每次工具调用前按配置文件修改时间与大小检查，变化则重新加载并校验；新配置无效时沿用上次有效配置，并在 `status()` 的 `config.reload_error` 报告原因（`status()` 同时给出 `config.loaded_at` 与 `config.mtime`）。
@@ -223,7 +234,7 @@ docs/host-config/        三家宿主接入配置示例与字段依据（两个 
         "sync": { "lookbackDays": 105, "maxAttachmentMB": 25, "batchSize": 20 }
       }
     ],
-    "wechat": { "sourceDirs": [], "layout": "3x", "backupPolicy": { "lookbackDays": 105 } }
+    "wechat": { "sourceDirs": [], "layout": "3x", "backupPolicy": { "lookbackDays": 60 } }
   }
   ```
 
@@ -388,8 +399,9 @@ docs/host-config/        三家宿主接入配置示例与字段依据（两个 
 
 ### 微信备份策略
 
-- 只备份最近 **105 天**内（按文件修改时间 `mtime`）的文档与图片，**不设单文件大小上限**；视频、安装包、压缩包等不再备份。默认类型白名单（大小写不敏感）：文档 `.doc` `.docx` `.xls` `.xlsx` `.ppt` `.pptx` `.pdf` `.md` `.txt`；图片 `.jpg` `.jpeg` `.png` `.gif` `.bmp` `.webp` `.tif` `.tiff` `.heic`。
-- 配置 `wechat.backupPolicy`：`lookbackDays`（默认 105，`0` 表示不限）与 `allowedExtensions`（非空扩展名数组，覆盖默认白名单）；`wechat_archive` 可选入参 `lookbackDays` 覆盖本次调用天数（`0` 表示不限）。
+- 首次只备份最近 **60 天**内（按文件修改时间 `mtime`）的文档与图片，**不设单文件大小上限**；视频、安装包、压缩包等不再备份。默认类型白名单（大小写不敏感）：文档 `.doc` `.docx` `.xls` `.xlsx` `.ppt` `.pptx` `.pdf` `.md` `.txt`；图片 `.jpg` `.jpeg` `.png` `.gif` `.bmp` `.webp` `.tif` `.tiff` `.heic`。
+- **首次基线语义**：首次全量按 60 天回溯并写下基线文件 `<归档根>/wechat/derived/archive-state.json`；之后每次运行只补**首次归档日之后新增或变化**的文件，不再回头补更老文件。显式传 `lookbackDays` 为显式窗口（覆盖基线、不修改基线文件，`0` 表示不限）；基线文件损坏时拒绝归档并报中文错误；删除该文件即重置回首次全量。返回新增 `window: { mode: 'first-full' | 'incremental' | 'explicit', minMtimeMs, firstArchiveAtMs, lookbackDaysUsed }`。
+- 配置 `wechat.backupPolicy`：`lookbackDays`（默认 60，`0` 表示不限）与 `allowedExtensions`（非空扩展名数组，覆盖默认白名单）；`wechat_archive` 可选入参 `lookbackDays` 覆盖本次调用天数（`0` 表示不限，不修改基线文件）。
 - 过滤发生在**复制前**：扩展名不符计入 `excludedByExtension`，超出时间窗口计入 `excludedByAge`；现有缓存、缩略图、`.tmp`、`db_storage`、数据库与变化中文件的排除规则保留。
 - 已归档文件**不会自动删除**（需要时用 `wechat_delete`）；去重与月度 `manifest.csv` 保留。两个暂缓项继续暂缓：表情 / 贴图目录是否算图片、是否同时要求月份目录落在窗口内。
 
@@ -402,6 +414,19 @@ docs/host-config/        三家宿主接入配置示例与字段依据（两个 
 - **浏览 / 导出 / 删除**：`wechat_list` 的 `type` 增加 `chat`，`wechat_export` 的 `sourceType` 增加 `export-chat`，`wechat_delete` 覆盖 chat 清单清理。工具**不返回正文**。
 - **本阶段不做**：结构化解析（发送人 / 时间戳）、全文检索、OCR；待真机实测 PC 微信多选复制文本格式后再评估。
 - 残余风险如实说明：微信个人账号使用协议仍禁止第三方工具读取数据与自动化操作，本方案只做人工投递、不接触微信进程与数据库，只能表述为**低风险**，不能称零风险；聊天记录含第三人个人信息，仅本地最小化存储、可删除、不外发。
+
+### QQ 归档
+
+- **工具**：`qq_archive`（文件归档）、`qq_list` / `qq_export` / `qq_delete`（浏览 / 导出 / 删除本地归档）、`qq_note`（人工片段）、`qq_chat_import`（聊天记录人工投递），共 6 个。
+- **文件归档（只读复制）**：只读复制 PC QQ 已下载的文档与图片，不修改 QQ 源目录、不归档视频、不自动删除已归档文件；类型白名单与微信完全一致（大小写不敏感，可由 `qq.backupPolicy.allowedExtensions` 覆盖）。
+- **排除标准**：微信规则 + QQ 特有项 —— 目录 `nt_db` / `db_storage` / `cache` / `.tmp` / `Thumb` / `ThumbTemp` / `OriTemp` / `log` / `STemp` / `Emoji`（可用 `qq.excludedDirs` 追加）；文件 `*_thumb.jpg` / `*_720.*` / `*_0` / `*.tmp` / `Msg3.0.db*` / 全部数据库扩展名（`.db` / `.db-wal` / `.db-shm` / `.db-journal` / `.sqlite*`）、大小仍在变化、独占占用；扩展名不符计入 `excludedByExtension`，超出时间窗口计入 `excludedByAge`。
+- **聊天记录（仅人工投递）**：`qq_chat_import` 接收用户主动投递的 `content` 或 `.txt` / `.md` / `.log` 文本文件（≤ 5 MB），必填 `group` / `timeRange` / `provider`，可选 `date`；聊天截图由模型读图转写后通过 `content` 传入，工具不做 OCR、不保存原图；`.bak`（加密）与 `.mht` 不纳入。硬拒绝数据库文件、`db_storage` 下路径、位于 `qq.sourceDirs` 内的文件、非文本与超 5 MB；原样落盘、保留原换行、sha1 去重、不返回正文，本阶段不做结构化解析与全文检索。
+- **首次基线语义**：与微信一致 —— 首次全量按 60 天回溯并写下基线文件 `<归档根>/qq/derived/archive-state.json`；之后只补首次归档日之后新增或变化的文件；显式 `lookbackDays` 覆盖基线且不修改基线文件（`0` 表示不限）；基线文件损坏时拒绝归档并报中文错误；删除该文件即重置回首次全量。返回同样含 `window: { mode: 'first-full' | 'incremental' | 'explicit', minMtimeMs, firstArchiveAtMs, lookbackDaysUsed }`。
+- **目录结构**：`qq/raw/<YYYY-MM>/<file|image>/`（无 3x / 4x 分层）、`qq/raw/chat/<YYYY-MM>/`（`raw` 中唯一放行的可写子树）、`qq/derived/{notes,exports}/`、`qq/manifest.csv`。
+- **配置**：新增可选 `qq` 段 —— `sourceDirs: string[]`（缺省空数组）、`backupPolicy?: { lookbackDays?: number; allowedExtensions?: string[] }`、`excludedDirs?: string[]`（追加到默认排除目录）；旧 `config.json` 不写 `qq` 仍有效。
+- **共享核心**：CSV / 复制 / 目录遍历 / 归档状态基线抽到 `src/core/archive/{csv,copy,walk,state}.ts`，微信与 QQ 共用。
+- 残余风险如实说明：腾讯《QQ软件许可及服务协议》8.2.2 / 8.2.5 禁止非授权第三方工具接入与抓取数据；本方案只读复制本地已下载文件并做人工投递，不接触 QQ 数据目录、不解密数据库、不 Hook / 注入、不做 UI 自动化，只能表述为**低风险**，不得称零风险；聊天记录含第三人个人信息，仅本地最小化存储、可删除（`qq_delete`）、不外发。
+- **未真机验证**：QQ 目录结构与导出格式缺官方文档，本阶段以仿真目录测试为准；真机验收待在 config 里填 `qq.sourceDirs` 后跑 `qq_archive` 由用户执行。
 
 ### 记忆 server（独立、中立）
 
@@ -439,16 +464,19 @@ docs/host-config/        三家宿主接入配置示例与字段依据（两个 
 
 - QQ 收件箱 1103 封、设 105 天窗口：只下载窗口内的邮件（约 70–75 封）；单次调用 30 秒内返回；多次调用可续传完成；中途中断后重跑不重复下载已归档邮件；默认限速下不再出现"9 分钟只落 2 封"。
 - 修改 `config.json`（如新增账号）后不重启 MCP 服务，`mail_sync` 即可生效。
-- 微信源数据约 37.6 GB（归档盘仅剩约 33 GB）：只复制 105 天内的文档与图片，不再有写满风险。
+- 微信源数据约 37.6 GB（归档盘仅剩约 33 GB）：首次只复制 60 天内的文档与图片，之后按首次基线只补新增或变化的文件，不再有写满风险。
 - Gmail 应用专用密码登录一次；Outlook 个人账号与 Microsoft 365 学校账号（`etud.univ-evry.fr`，`provider: "m365"`，设备码与回环两种方式）各登录一次并完成同步；租户条件访问策略与 Thunderbird 回调地址待实机确认。
 - 游标失效后回退全量仍受保护窗口约束，不重新下载全部历史。
 
 1.5 阶段待真机验证：三家宿主同时挂载 `admin-assistant` 与 `memory` 两个 server；PC 微信多选复制的聊天文本格式（待实测后评估解析与检索）；旧记忆数据在新 server 下读 / 搜结果不变（不自动迁移）。
 
+1.6 阶段待真机验证：填 `qq.sourceDirs` 后跑 `qq_archive`，核对 QQ 目录结构与导出格式（相对第三方文档与实际客户端的差异、NTQQ 的 `FileRecv` / `nt_data\File` 层级、mtime 是否等于收到时间、`Emoji` / `Thumb` 排除是否足够）；QQ 首次 60 天窗口与 `archive-state.json` 基线（首次 `first-full`、后续 `incremental` 不补老文件、显式 `lookbackDays` 不改基线、基线损坏拒绝归档）；`qq_chat_import` 投递真实 QQ 导出文本（5 MB 上限对大会话是否够用）；微信升级后首次基线的实际表现（已归档老文件保留、早于基线的未归档文件不再补）。
+
 ### 落盘结构
 
 - **邮件**：`<account>/YYYY-MM/<msgid>.md` + `att/<msgid>/<附件>` + `index.db`（FTS5 trigram）+ `exports/`；**不产出 `.eml`**。三家（Gmail / Outlook / QQ）均**只扫收件箱（INBOX）**，不扫描垃圾箱 / 已删除 / 已发送 / 草稿 / 归档等其它文件夹；已归档邮件不因后续离开收件箱而删除（Gmail `labelIds=INBOX` + history `labelId=INBOX` 且不带 `includeSpamTrash`；Graph `/me/mailFolders/inbox/messages/delta`，旧的全邮箱 deltaLink 视为失效回退收件箱全量；IMAP 只读打开 `INBOX`）
-- **微信**：`wechat/raw/{3x|4x}/YYYY-MM/{file|video}/` + 月度 `manifest.csv`（原路径 / size / mtime / sha1 / 归档相对路径）；`wechat/raw/chat/<YYYY-MM>/<会话标签>-<时间戳>-<sha1前8位>.txt` + 月度 `manifest.csv`（聊天记录人工投递原样层）；`wechat/derived/`（含 `notes/`、`exports/`）+ 派生层 `manifest.csv`
+- **微信**：`wechat/raw/{3x|4x}/YYYY-MM/{file|video}/` + 月度 `manifest.csv`（原路径 / size / mtime / sha1 / 归档相对路径）；`wechat/raw/chat/<YYYY-MM>/<会话标签>-<时间戳>-<sha1前8位>.txt` + 月度 `manifest.csv`（聊天记录人工投递原样层）；`wechat/derived/`（含 `notes/`、`exports/`、`archive-state.json` 首次归档基线）+ 派生层 `manifest.csv`
+- **QQ**：`qq/raw/<YYYY-MM>/{file|image}/` + 月度 `manifest.csv`；`qq/raw/chat/<YYYY-MM>/<会话标签>-<时间戳>-<sha1前8位>.txt` + 月度 `manifest.csv`；`qq/derived/`（含 `notes/`、`exports/`、`archive-state.json` 首次归档基线）；`qq/manifest.csv`（派生层清单）
 - **记忆**（独立记忆 server）：全局 `~/.memory-mcp/memory/`（`INDEX.md` + `topics/` + `sources/` 原文指针 + `.trash/` 软删除回收站 + `.lock`），项目层 `<projectRoot>/memory/`（或 `<projectRoot>/<project>/<projectSubdir>`，`projectSubdir` 默认 `memory`）；`globalDir` / `projectRoot` / `projectSubdir` / `auditFile` 可在 `~/.memory-mcp/config.json` 覆盖；旧 `pending/` 目录仅忽略并一次性提示清理
 - **审计**：行政助手 `~/.admin-assistant/audit.log`；记忆 server `~/.memory-mcp/audit.log`（均为 JSONL，写入前统一脱敏）
 - **记忆桥接**：`~/.admin-assistant/handoff/memory-<时间戳>.json`（仅 `memory_handoff` 写入，候选条目经脱敏后落盘，待记忆 server 的 `memory_write` 读取提交）
@@ -461,9 +489,10 @@ docs/host-config/        三家宿主接入配置示例与字段依据（两个 
 ### 已知问题与未验证项
 
 - **三邮箱真机接入未验证**（本机无账号）：Gmail / Outlook / QQ 的授权、token 自动续期、限流与各服务商错误码均未实测；同步、时间窗口、先判重后下载、分批续传、游标回退、编码、检索等逻辑用假 provider 与 MIME 夹具覆盖。Gmail「应用专用密码 + IMAP」与经本地代理的 MSAL 登录 / 令牌续期同样只验证了配置、连接选项与单元测试，未用真实账号与代理端到端跑通。Outlook 的 client ID 引导、注册步骤打印、常见报错中文提示（含"需要管理员批准"）与学校 / 公司账号的 `m365`（设备码 + 回环授权、12 个轮询状态、IMAP XOAUTH2）只做了单元测试与文档说明，未用真实账号端到端登录；租户条件访问策略与 Thunderbird 应用注册回调地址待实测。
-- **微信真实目录未实测**（本机无微信数据目录）：用仿真目录验证了只读复制、排除、近 105 天 + 类型白名单过滤、去重与待重试；未完成标记目前只排除 `.tmp`，若实测出现 `*.part` 等形态需补充。37.6 GB 实测目录上的过滤结果与耗时待真机验证。
+- **微信真实目录未实测**（本机无微信数据目录）：用仿真目录验证了只读复制、排除、首次 60 天 + 基线语义 + 类型白名单过滤、去重与待重试；未完成标记目前只排除 `.tmp`，若实测出现 `*.part` 等形态需补充。37.6 GB 实测目录上的过滤结果与耗时待真机验证。
+- **QQ 未真机验证**（本机无 QQ 数据目录）：QQ 目录结构与导出格式缺官方文档，本阶段以仿真目录测试为准；填 `qq.sourceDirs` 后跑 `qq_archive` 的真机验收待用户执行。**5 MB 上限对大会话可能不足**（超出时需用户分段投递，不据此放宽上限）；`.bak`（加密）与 `.mht` 不纳入。腾讯协议 8.2.2 / 8.2.5 禁止非授权第三方工具接入与数据抓取，本方案只读复制本地已下载文件并做人工投递，只能表述为**低风险**，不得称零风险。
 - **WorkBuddy 桌面端接入未验证**；其 stdio 配置只写官方 schema 确认的键；两个 server（`admin-assistant` + `memory`）的同时挂载也待手工验证。
-- **zcode 与 CodeBuddy IDE 已实测连通**（M0/M1 单 server 时期）：CodeBuddy 侧（2026-12-25，当时 16 个工具）日志 `fetched 16 tools`、代理工具数 52→68（后增至 17 个工具）；1.5 阶段拆为 `admin-assistant`（现 14 工具，含 `mail_auth`）+ `memory`（5 工具）后两个 server 的同时挂载与工具清单**待重新手工验证**。但 `command` 必须多转义一层反斜杠（IDE worker 会把 `command` 当 shell 字符串解析，单反斜杠被吃掉）；`scope=user blocked by strict MCP config` 日志是设计如此，不是被禁用。旧会话可能缓存不刷新，新开会话确认。
+- **zcode 与 CodeBuddy IDE 已实测连通**（M0/M1 单 server 时期）：CodeBuddy 侧（2026-12-25，当时 16 个工具）日志 `fetched 16 tools`、代理工具数 52→68（后增至 17 个工具）；1.5 阶段拆为 `admin-assistant`（现 20 工具，含 `mail_auth` 与 6 个 `qq_*`）+ `memory`（5 工具）后两个 server 的同时挂载与工具清单**待重新手工验证**。但 `command` 必须多转义一层反斜杠（IDE worker 会把 `command` 当 shell 字符串解析，单反斜杠被吃掉）；`scope=user blocked by strict MCP config` 日志是设计如此，不是被禁用。旧会话可能缓存不刷新，新开会话确认。
 - **CodeBuddy 报"不是内部或外部命令"有两种成因**（鉴别表见 [host-config/README.md](host-config/README.md) 与 [04-经验与避坑清单.md](04-经验与避坑清单.md) B30）：引号里的路径不带反斜杠，是 `command` 转义层级不对；引号里的路径反斜杠完整，则是**文件不在该位置**。2026-12-27 另一台电脑的 `memory` server 即属后者（`'D:\tools\admin-assistant\memory-mcp.exe' 不是内部或外部命令`：1.5 阶段新增的 `memory-mcp.exe` 没有复制到安装目录），复制两个产物后是否连通待该机确认。
 - **实测结论（已同步回填 `docs/02`、`docs/03`、`docs/04`）**：
   - FTS5 必须用默认 `detail=full`——`detail=none` 会让 ≥4 字中文查询直接报 `phrase queries are not supported`；
@@ -482,11 +511,11 @@ docs/host-config/        三家宿主接入配置示例与字段依据（两个 
 ## 关键结论速览
 
 - **宿主三家必做**：zcode、CodeBuddy IDE（腾讯，官网已改名 WorkBuddy Code）、WorkBuddy 桌面端（腾讯 AI 办公工作台，**不是** CodeBuddy）。Kimi Code 暂缓，**不适配 Claude Code**，命令行（pi）留后续。
-- **两个 stdio MCP server 承载全部逻辑**：行政助手 `admin-assistant`（14 工具）与独立、中立的记忆 server `memory`（5 工具），三家各加两条配置接入——适配层只有配置、没有代码（WorkBuddy 官方 schema 未见 server 数量限制）。
+- **两个 stdio MCP server 承载全部逻辑**：行政助手 `admin-assistant`（20 工具）与独立、中立的记忆 server `memory`（5 工具），三家各加两条配置接入——适配层只有配置、没有代码（WorkBuddy 官方 schema 未见 server 数量限制）。
 - **密码安全不依赖宿主 hook**：本地凭据工具自带审批窗口、域白名单与注入；模型只调用 `login_request(域名, 条目名)` 取得审批号，人工批准后调用 `login_confirm(审批号)`。
 - **审批异步两阶段**：`login_request` 立即返回审批号 → 人工批准 → `login_confirm` 完成注入（因为工具调用超时不可靠）。
 - **注入统一走外部 Playwright + 专用持久 profile**，不用宿主内置浏览器（CodeBuddy 只给 `Runtime.evaluate`，而直接 JS 赋值会绕过 React 受控字段）。
-- **归档按项目制**：`<项目根>/resources/文档汇总/{mail,wechat/raw,wechat/raw/chat,wechat/derived}`（不再有 `memory/`）；归档的邮件与微信文件先归档到固定"收件箱"项目，再分发。聊天记录仅人工投递。
+- **归档按项目制**：`<项目根>/resources/文档汇总/{mail,wechat/raw,wechat/raw/chat,wechat/derived,qq/raw,qq/raw/chat,qq/derived}`（不再有 `memory/`）；归档的邮件与微信、QQ 文件先归档到固定"收件箱"项目，再分发。聊天记录仅人工投递。
 - **记忆独立成 server + 全局一份 + 项目补充**，三层结构（常驻索引 ≤300 行 / 25KB + 详情层 + 原文库指针），写入直接落盘 + 自动准入（外部来源强制 `source_path` 并带 `trust: untrusted`，软删除到 `.trash/`），不再逐条人工审批；默认路径中立（`~/.memory-mcp/`、`<projectRoot>/memory/`）。
 - **密码管理器**：Bitwarden。
 - **MVP 范围**：先做归档三件套（邮箱 + 微信文件 + 记忆），密码登录与 Browser Use 放 M2。

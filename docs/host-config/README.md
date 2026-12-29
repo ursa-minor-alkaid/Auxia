@@ -1,10 +1,10 @@
 # 三家宿主接入配置示例
 
-本目录是配置示例（M0-7，1.5 阶段已更新为两个 server）。三家宿主**只加配置、不写任何适配代码**：行政助手由 stdio MCP server `admin-assistant`（14 工具，含 2026-12-27 新增的 `mail_auth`）提供，记忆由独立、中立的 stdio MCP server `memory`（5 工具）提供；仓库里不存在按宿主分支的逻辑。学校 / 公司 Microsoft 365 邮箱用 `provider: "m365"`（IMAP + XOAUTH2，授权走 `mail_auth` 或 `admin-assistant --auth <账号 id> [--loopback]`），配置与授权说明见 [README.md](../../README.md) 与 [docs/README.zh-CN.md](../README.zh-CN.md) 的对应章节；QQ / Gmail / Microsoft 365 的完整 IMAP 配置教程见 [06-邮箱IMAP配置教程.md](../06-邮箱IMAP配置教程.md)。
+本目录是配置示例（M0-7，1.5 阶段已更新为两个 server）。三家宿主**只加配置、不写任何适配代码**：行政助手由 stdio MCP server `admin-assistant`（20 工具，含 2026-12-27 新增的 `mail_auth` 与 1.6 阶段新增的 6 个 `qq_*`）提供，记忆由独立、中立的 stdio MCP server `memory`（5 工具）提供；仓库里不存在按宿主分支的逻辑。学校 / 公司 Microsoft 365 邮箱用 `provider: "m365"`（IMAP + XOAUTH2，授权走 `mail_auth` 或 `admin-assistant --auth <账号 id> [--loopback]`），配置与授权说明见 [README.md](../../README.md) 与 [docs/README.zh-CN.md](../README.zh-CN.md) 的对应章节；QQ / Gmail / Microsoft 365 的完整 IMAP 配置教程见 [06-邮箱IMAP配置教程.md](../06-邮箱IMAP配置教程.md)。
 
 ## 通用前提
 
-- **产物**：`dist/admin-assistant.exe`（14 工具）与 `dist/memory-mcp.exe`（5 工具），均为 Node SEA 单文件、自包含，不依赖本机是否装了 Node。SEA 不可用时退化为 `dist/index.cjs` + `dist/admin-assistant.cmd` 与 `dist/index-memory.cjs` + `dist/memory-mcp.cmd`（依赖本机 Node）。建议先复制到 `D:\tools\admin-assistant\` 再接入，避免路径随仓库位置变化。**复制时两个产物要一并复制**：1.5 阶段起是两个 server，安装目录里只有旧的 `admin-assistant.exe` 时 `memory` 会启动失败（报错见下文 CodeBuddy 一节的鉴别表）。新增或更名产物后，**每台**已安装的电脑都要同步一次——这一步在仓库之外，没有任何检查会提醒。
+- **产物**：`dist/admin-assistant.exe`（20 工具）与 `dist/memory-mcp.exe`（5 工具），均为 Node SEA 单文件、自包含，不依赖本机是否装了 Node。SEA 不可用时退化为 `dist/index.cjs` + `dist/admin-assistant.cmd` 与 `dist/index-memory.cjs` + `dist/memory-mcp.cmd`（依赖本机 Node）。建议先复制到 `D:\tools\admin-assistant\` 再接入，避免路径随仓库位置变化。**复制时两个产物要一并复制**：1.5 阶段起是两个 server，安装目录里只有旧的 `admin-assistant.exe` 时 `memory` 会启动失败（报错见下文 CodeBuddy 一节的鉴别表）。新增或更名产物后，**每台**已安装的电脑都要同步一次——这一步在仓库之外，没有任何检查会提醒。
 - **行政助手不依赖当前工作目录**：配置路径一律通过环境变量 `AA_CONFIG` 传入（缺省为 `~/.admin-assistant/config.json`）。这一点是硬要求——WorkBuddy 侧不允许把 `cwd` 指到任意绝对路径。
 - **记忆 server 独立配置**：默认读 `~/.memory-mcp/config.json`（环境变量 `MEMORY_MCP_CONFIG` 可覆盖，缺失时用默认值，零配置可用）；不读行政助手的 `config.json`。默认路径全局 `~/.memory-mcp/memory/`、项目层 `<projectRoot>/memory/`、审计 `~/.memory-mcp/audit.log`，示例中无需为它写 `env`。
 - **配置里不写任何密钥**：凭据只落 `~/.admin-assistant/tokens/`，`config.json` 里只写引用（文件路径或环境变量名）。
@@ -54,8 +54,8 @@
 - 单条目允许键：`type`（`stdio` / `streamableHttp` / `sse`）、`command`、`args`、`env`、`cwd`、`url`、`headers`、`disabled`。
 - **没有 `timeout`，也没有 `enabled`**——禁用用的是 `disabled: true`。
 - **`command` 里的反斜杠要多转义一层**（`admin-assistant` 与 `memory` 两个条目都一样）：IDE worker 在 `args` 为空时会把 `command` 当 shell 字符串解析，单反斜杠会被当转义符吃掉（实测 `D:\临时\...` 被解析成 `D:临时...`，报"不是内部或外部命令"）。Windows 路径在 JSON 里要写成 `"D:\\\\临时\\\\...\\\\admin-assistant.exe"`（解析后是两层 `\\`，再被 shell 解析一次还原为 `\`）；示例文件里两个条目都已按此写。`cwd` 与 `env` 的值不走这层解析，单反斜杠即可。
-- 日志里 `scope=user blocked by strict MCP config` **是正常现象**，不是被禁用：IDE 的用户级 server 由 worker 连接，再经 `codebuddy-ide-host-mcp-proxy` 代理给会话（单 server 时期连上后能在代理工具数上看到 `+16`，后增至 17 个工具；1.5 阶段拆为 `admin-assistant`（现 14 工具，含 `mail_auth`）+ `memory`（5 工具），两个条目同时出现时同理应在代理工具数上看到合计增加）。
-- 在 IDE 的 MCP 界面里编辑保存，可能把 `command` 写回单反斜杠导致再次连不上；改完以日志里的 `connect to admin-assistant compelte!` / `fetched 14 tools`（记忆 server 对应 `memory` / 5 工具）为准；这种情况下报错里单引号内的路径不带反斜杠（见下方鉴别表）。
+- 日志里 `scope=user blocked by strict MCP config` **是正常现象**，不是被禁用：IDE 的用户级 server 由 worker 连接，再经 `codebuddy-ide-host-mcp-proxy` 代理给会话（单 server 时期连上后能在代理工具数上看到 `+16`，后增至 17 个工具；1.5 阶段拆为 `admin-assistant`（现 20 工具，含 `mail_auth` 与 6 个 `qq_*`）+ `memory`（5 工具），两个条目同时出现时同理应在代理工具数上看到合计增加）。
+- 在 IDE 的 MCP 界面里编辑保存，可能把 `command` 写回单反斜杠导致再次连不上；改完以日志里的 `connect to admin-assistant compelte!` / `fetched 20 tools`（记忆 server 对应 `memory` / 5 工具）为准；这种情况下报错里单引号内的路径不带反斜杠（见下方鉴别表）。
 - `cwd` 缺省为工作区根；本 server 不依赖 cwd，写不写都行。
 - 配置是**用户级**、对所有项目生效，不随仓库提交。
 - 依据：CodeBuddy IDE 官方文档 `codebuddy.cn/docs/ide/User-guide/MCP`。
@@ -157,7 +157,7 @@
 
 ### 查看入口
 
-两个 server 在宿主里的查看入口与原来一致：仍是同一处 MCP 配置 / server 列表，各 server 分别列出自己的工具（`admin-assistant` 14 个、`memory` 5 个），排查连接也仍看同一份宿主日志；不因拆出记忆 server 新增配置位置或界面入口。
+两个 server 在宿主里的查看入口与原来一致：仍是同一处 MCP 配置 / server 列表，各 server 分别列出自己的工具（`admin-assistant` 20 个、`memory` 5 个），排查连接也仍看同一份宿主日志；不因拆出记忆 server 新增配置位置或界面入口。
 
 ### 记忆加载的补充做法
 
@@ -167,7 +167,7 @@ zcode 也可以用 `SessionStart` hook 注入 `additionalContext`，把全局与
 
 已实测（2026-12-25，本机；均为 1.5 阶段拆分为两个 server 之前、单 server 时期的记录）：
 
-- **CodeBuddy IDE**：`type: "stdio"` 路径已连通——日志 `connect to admin-assistant compelte!`、`fetched 16 tools`（当时工具数，后增至 17 个；1.5 阶段拆为 `admin-assistant`（现 14 工具，含 `mail_auth`）+ `memory` 5 工具，**两个 server 的同时挂载待重新手工验证**），经 `codebuddy-ide-host-mcp-proxy` 代理的工具数 52→68。前提是 `command` 按上文多转义一层。省略 `type` 的路径未测。
+- **CodeBuddy IDE**：`type: "stdio"` 路径已连通——日志 `connect to admin-assistant compelte!`、`fetched 16 tools`（当时工具数，后增至 17 个；1.5 阶段拆为 `admin-assistant`（1.6 阶段起 20 工具，含 `mail_auth` 与 6 个 `qq_*`）+ `memory` 5 工具，**两个 server 的同时挂载待重新手工验证**；本行为历史实测记录，`fetched 16 tools` 为当时的实际日志），经 `codebuddy-ide-host-mcp-proxy` 代理的工具数 52→68。前提是 `command` 按上文多转义一层。省略 `type` 的路径未测。
 - **zcode**：已用 `timeoutMs: 120000` 连通（进程列表可见 ZCode 拉起的 `admin-assistant.exe`）；设置页里的展示文案未逐项核对。
 - `codebuddy-ide-host-mcp-proxy` 的工具清单在旧会话里可能缓存不刷新，**新开一个会话**确认。
 - **2026-12-27 报错判定（另一台电脑）**：CodeBuddy 的 `memory` 卡片报 `'D:\tools\admin-assistant\memory-mcp.exe' 不是内部或外部命令`，单引号里的路径反斜杠完整——按上面的鉴别表判定为该机安装目录里没有 `memory-mcp.exe`（1.5 阶段新增的产物），不是 `command` 转义问题；复制两个产物后是否连通**待该机确认**。
