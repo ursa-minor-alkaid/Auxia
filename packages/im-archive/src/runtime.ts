@@ -18,7 +18,7 @@ const IM_UNATTENDED_DENY_POLICY: UnattendedDenyPolicy = { exact: [], prefixes: [
 
 const runtime = createAdminRuntime<ImAppConfig>({
   serverName: 'im-archive',
-  serverVersion: '0.3.0',
+  serverVersion: '0.3.1',
   logPrefix: '[im-archive]',
   loadConfig: loadImConfig,
   createPaths: (config, env) => createPaths(config, env),
@@ -55,7 +55,7 @@ export function runTool(ctx: ToolCtx, def: ToolDef, args: unknown, req?: ToolReq
   return runtime.runTool(ctx, def, args, req);
 }
 
-/** 单个 stdio MCP server（名称 im-archive，版本 0.3.0），只承载 IM 归档工具。 */
+/** 单个 stdio MCP server（名称 im-archive，版本 0.3.1），只承载 IM 归档工具。 */
 export function startServer(ctx: ToolCtx, tools: ToolDef[]): Promise<ServerHandle> {
   return runtime.startServer(ctx, tools);
 }

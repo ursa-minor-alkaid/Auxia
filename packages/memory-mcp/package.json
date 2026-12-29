@@ -1,6 +1,6 @@
 {
   "name": "memory-mcp",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "private": true,
   "description": "独立、中立的记忆 MCP server（stdio；常驻索引 + 主题详情 + 来源指针）",
   "type": "module",

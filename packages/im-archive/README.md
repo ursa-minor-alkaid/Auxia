@@ -1,6 +1,6 @@
 # im-archive
 
-IM 归档 MCP server（stdio 传输；server 名 `im-archive`，版本 `0.3.0`）。负责本地微信与 QQ 已下载文件的只读归档、浏览、导出、删除与聊天片段人工投递；邮箱管理由同仓库的 `admin-assistant` 提供，记忆由 `memory` 提供。
+IM 归档 MCP server（stdio 传输；server 名 `im-archive`，版本 `0.3.1`）。负责本地微信与 QQ 已下载文件的只读归档、浏览、导出、删除与聊天片段人工投递；邮箱管理由同仓库的 `admin-assistant` 提供，记忆由 `memory` 提供。
 
 ## 安装与运行
 
