@@ -275,7 +275,7 @@
 
 - `oauth.clientId` 默认使用 Thunderbird 公共客户端 ID，同意页显示的应用名是“Thunderbird”而不是本工具，这属于正常现象（借用公共客户端身份，非正规做法，对方更改应用身份后可能失效）。
 - 网络需要代理时，在顶层或账号级配置 `proxy`（如 `http://127.0.0.1:7890`）；IMAP 连接与微软登录、令牌请求都会走代理。带用户名密码的代理地址会被拒绝。
-- 首次全量同步受 `sync.lookbackDays` / `mail_sync` 的 `since` 限制；日常增量不受窗口限制。
+- 首次归档（`mode: "archive"`）受 `sync.lookbackDays` / `mail_sync` 的 `since` 限制；`mode: "search"` 只检索元数据、不落盘且不受此窗口约束；日常增量归档不受窗口限制。
 
 ### 4.4 授权：设备码（主）与回环（备）
 
@@ -316,7 +316,7 @@ D:\tools\admin-assistant\admin-assistant.exe --auth school-mail --loopback
 | 状态 / 报错 | 含义 | 处理 |
 | --- | --- | --- |
 | `pending` | 尚未在浏览器完成登录 | 完成登录后继续 `poll` |
-| `authorized` | 授权完成，令牌已保存 | 直接开始同步 |
+| `authorized` | 授权完成，令牌已保存 | 默认调用 `mail_sync` 只检索元数据；如需归档，显式调用 `mail_sync({ "mode": "archive" })` 并先确认全局归档目录 |
 | `expired` | 验证码已过期（约 15 分钟） | 重新执行 `--auth` 或 `mail_auth action=start` 拿新码 |
 | `declined` | 用户取消或管理员拒绝 | 需要时重新发起授权 |
 | `consent_required` | 需要用户同意权限（`AADSTS65001`） | 重新发起并在同意页同意；仍不行联系管理员 |
@@ -330,15 +330,16 @@ D:\tools\admin-assistant\admin-assistant.exe --auth school-mail --loopback
 
 ### 4.5 同步与验证
 
-1. 授权完成后调用 `mail_sync`（MCP 工具，或经新版 exe 的服务入口）。首次同步建议带时间窗口，避免一次拉全部历史：
-   - MCP：`mail_sync({ "account": "school-mail", "since": "2026-09-11" })`
+1. 授权完成后调用 `mail_sync`（MCP 工具，或经新版 exe 的服务入口）：默认 `mode: "search"` 只向邮箱查询元数据（不下载、不落盘），可用来确认账号连通与查看待归档邮件。**归档必须显式传 `mode: "archive"`**，且需要已配置 `mailArchiveRoot` 或本次传 `archiveDir`（全局绝对路径，支持 `~` 前缀展开）；两者都没有时工具返回 `need_archive_dir`，请先向用户询问归档目录，不要自行猜测。首次归档建议带时间窗口，避免一次拉全部历史：
+   - MCP（归档）：`mail_sync({ "mode": "archive", "account": "school-mail", "since": "2026-09-11" })`；首次也可传 `"archiveDir": "D:/MailArchive"`，校验通过后会在开始归档前写回 `~/.admin-assistant/config.json` 的 `mailArchiveRoot` 并沿用
    - 也可在账号配置中写 `sync.lookbackDays` 作为默认窗口。
-2. `mail_sync` 每次调用有**时间 / 封数预算**（默认单次约 20 秒、每账号最多 200 封），返回 `processed`、`remaining`、`hasMore`。未完成时进度会被保留并显示为“未完成同步”，再次调用同一账号会自动从断点续传，不需要重头跑。
-3. 归档结果：`<inboxProjectRoot>/resources/文档汇总/mail/<account-id>/YYYY-MM/<msgid>.md` 为邮件正文与附件链接，附件单独落在同名 `att/` 目录；`mail/index.db` 为 SQLite FTS5 全文索引。例如：
-   - 正文：`resources\文档汇总\mail\school-mail\2026-10\<message-id>.md`
+2. `mode: "archive"` 每次调用有**时间 / 封数预算**（默认单次约 20 秒、每账号最多 200 封），返回 `processed`、`remaining`、`hasMore`；`mode: "search"` 无进度状态、即时返回。未完成时进度会被保留并显示为“未完成同步”，**续传只在 `mode: "archive"` 下发生，且需用户明确要求后才可继续，不做后台自动续传**。
+3. 归档结果（`mode: "archive"`）：`<mailArchiveRoot>/mail/<account-id>/YYYY-MM/<msgid>.md` 为邮件正文与附件链接，附件单独落在同名 `att/` 目录；`<mailArchiveRoot>/mail/index.db` 为 SQLite FTS5 全文索引（注意 `mail/` 这一层）。例如：
+   - 正文：`<mailArchiveRoot>\mail\school-mail\2026-10\<message-id>.md`
    - 检索：`mail_list({ "account": "school-mail" })` 或 `mail_search({ "query": "...", "account": "school-mail" })`
+   - 未配置 `mailArchiveRoot` 时，旧的项目内 `<inboxProjectRoot>/resources/文档汇总/mail/` 仅供只读工具回退，归档会被拒绝，旧归档不会自动迁移。
 4. 只同步收件箱 `INBOX`，不会拉已发送、垃圾箱、草稿等文件夹。
-5. 验证令牌健康：调用 `status()`，该账号应显示 `provider: "m365"`、`tokenHealth: "ok"`；同步停在半路会提示“有未完成的同步，请再次调用 mail_sync 继续”。
+5. 验证令牌健康：调用 `status()`，该账号应显示 `provider: "m365"`、`tokenHealth: "ok"`、`mailRoot` 与 `mailRootSource`（`config` / `legacy`）；归档停在半路会提示“有未完成的同步，请再次显式以 `mode: "archive"` 调用 `mail_sync` 继续”。
 
 ### 4.6 常见坑
 
@@ -346,7 +347,7 @@ D:\tools\admin-assistant\admin-assistant.exe --auth school-mail --loopback
 - **不要拿 Thunderbird 的 clientId 去走 `provider: "outlook"` / Graph**：权限范围不匹配，会被拒；学校邮箱只用 `provider: "m365"`。
 - **exe 升级后忘了重启宿主**：配置可以热加载，但运行中的旧 MCP 进程仍是旧代码；必须重载或重启宿主，否则看不到 `mail_auth` 和 `m365`。
 - **升级时只替换了一个 exe**：两个可执行文件（`admin-assistant.exe`、`memory-mcp.exe`）要一起替换。
-- **删除 `mail/index.db` 或同步游标**：会导致下次同步回退全量重拉，不要删；中途停下保留进度即可续传。
+- **删除 `mail/index.db` 或同步游标**：会导致下次 `mode: "archive"` 调用回退全量重拉，不要删；中途停下保留进度，需用户显式以 `mode: "archive"` 调用 `mail_sync` 才续传，不做后台自动续传。
 - **设备码被学校策略拦下**：先看状态码，按上表改用回环备用，或联系学校 IT；不要反复重试同一方式。
 - **授权页显示 Thunderbird**：默认借用该公共客户端身份，属正常。
 

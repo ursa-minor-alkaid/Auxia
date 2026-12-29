@@ -3,7 +3,7 @@
 <p align="center">
   <img alt="MCP stdio" src="https://img.shields.io/badge/MCP-stdio-2f6feb">
   <img alt="storage local-first" src="https://img.shields.io/badge/storage-local--first-0ea5e9">
-  <img alt="version 0.3.0" src="https://img.shields.io/badge/version-0.3.0-3fb950">
+  <img alt="version 0.3.1" src="https://img.shields.io/badge/version-0.3.1-3fb950">
   <img alt="admin-assistant 8 tools" src="https://img.shields.io/badge/admin--assistant-8%20tools-8957e5">
   <img alt="im-archive 13 tools" src="https://img.shields.io/badge/im--archive-13%20tools-8957e5">
   <img alt="memory 5 tools" src="https://img.shields.io/badge/memory-5%20tools-8957e5">
@@ -12,7 +12,7 @@
 
 <p align="center">English | <a href="docs/README.zh-CN.md">简体中文</a> | <a href="docs/README.fr.md">Français</a></p>
 
-Auxia (行政助手, "admin assistant") is a personal administrative assistant that runs inside the AI agent desktop apps you already use, delivered as three stdio MCP servers. It archives the inbox of your Gmail, Outlook, QQ and Microsoft 365 (school / company) mail accounts (or any IMAP account) and the files you receive in PC WeChat and PC QQ to local disk, and it keeps a memory that both people and agents can navigate quickly. Credentials, login and Browser Use are planned but not started yet. Everything runs locally, and adapting a host takes configuration only — never code.
+Auxia (行政助手, "admin assistant") is a personal administrative assistant that runs inside the AI agent desktop apps you already use, delivered as three stdio MCP servers. It archives the inbox of your Gmail, Outlook, QQ and Microsoft 365 (school / company) mail accounts (or any IMAP account) only when you explicitly ask — nothing is archived by default — copies the files you receive in PC WeChat and PC QQ to local disk, and keeps a memory that both people and agents can navigate quickly. Credentials, login and Browser Use are planned but not started yet. Everything runs locally, and adapting a host takes configuration only — never code.
 
 Full implementation and usage notes (Chinese): [README.zh-CN.md](docs/README.zh-CN.md) · [Host configuration](docs/host-config/README.md)
 
@@ -26,7 +26,7 @@ Full implementation and usage notes (Chinese): [README.zh-CN.md](docs/README.zh-
 | `im-archive` (13) | WeChat and QQ archiving, WeChat and QQ chat intake, and IM status reporting | `status`; `wechat_archive` / `wechat_list` / `wechat_export` / `wechat_delete` / `wechat_note` / `wechat_chat_import`; `qq_archive` / `qq_list` / `qq_export` / `qq_delete` / `qq_note` / `qq_chat_import` |
 | `memory` (5; standalone, neutral, installable on its own) | Indexing, reading, searching, direct writing and tidying of a file-based memory | `memory_index` / `memory_read` / `memory_search` / `memory_write` / `memory_compact` |
 
-Tools return **file paths plus a short summary** — never mail bodies, attachment contents or chat transcripts. The three servers stay separate: the two admin servers (`admin-assistant` and `im-archive`) share the same `~/.admin-assistant/config.json` (`AA_CONFIG` / `AA_HOME`) and the same archive root, but validation is per domain — mail requires `inboxProjectRoot` + `accounts`, IM requires `inboxProjectRoot` + `wechat` (`qq` optional), and a missing or invalid section for the other domain does not affect either server. Neither admin server reads or writes memory files; they only drop candidates into a handoff directory, while the memory server knows nothing about mail, WeChat, QQ or the archive root.
+Tools return **file paths plus a short summary** — never mail bodies, attachment contents or chat transcripts. The three servers stay separate: the two admin servers (`admin-assistant` and `im-archive`) share the same `~/.admin-assistant/config.json` (`AA_CONFIG` / `AA_HOME`) and the same `<inboxProjectRoot>/resources/文档汇总/{wechat,qq}` root for WeChat / QQ, but validation is per domain — mail requires `inboxProjectRoot` + `accounts`, IM requires `inboxProjectRoot` + `wechat` (`qq` optional), and a missing or invalid section for the other domain does not affect either server. Since phase 1.9 the mail archive root is determined by `mailArchiveRoot` (`<mailArchiveRoot>/mail`), separate from WeChat / QQ; without `mailArchiveRoot`, the legacy in-project `mail/` directory is read-only fallback only, archiving is refused, and old archives are not migrated. Neither admin server reads or writes memory files; they only drop candidates into a handoff directory, while the memory server knows nothing about mail, WeChat, QQ or the archive root.
 
 ### Hosts
 
@@ -44,17 +44,18 @@ Kimi Code is deferred; Claude Code is not supported.
 
 | Source | Entry tool | Lands in |
 |---|---|---|
-| Gmail / Outlook / QQ / Microsoft 365 inboxes | `mail_sync` | `<inbox project>/<account>/YYYY-MM/*.md` + attachments + `index.db` (full-text search) |
+| Gmail / Outlook / QQ / Microsoft 365 inboxes | `mail_sync` | Default `mode: "search"`: metadata only, writes nothing. `mode: "archive"` (explicit request only): `<confirmed archive dir>/mail/<account>/YYYY-MM/*.md` + attachments + `mail/index.db` (full-text search) |
 | Files already downloaded by PC WeChat (read-only copy) | `wechat_archive` | `wechat/raw/{3x\|4x}/YYYY-MM/` + monthly `manifest.csv` |
 | Chat transcripts you paste in yourself (WeChat) | `wechat_chat_import` | `wechat/raw/chat/<YYYY-MM>/` |
 | Files already downloaded by PC QQ (read-only copy) | `qq_archive` | `qq/raw/<YYYY-MM>/{file\|image}/` + monthly `manifest.csv` |
 | Chat transcripts you paste in yourself (QQ) | `qq_chat_import` | `qq/raw/chat/<YYYY-MM>/` |
 | Candidate memory entries (redacted on write) | `memory_handoff` → `memory_write` | `~/.memory-mcp/memory/` (resident index + details + source pointers) |
 
-- All three mail providers scan the **inbox only**. The time window bounds the first full sync and the fallback full sync after a cursor is invalidated; ordinary incremental sync is never windowed. Large mailboxes sync in batches under a per-call time and message budget and resume from where they stopped. The mail sync window stays at **105 days**.
+- **Mail archiving is opt-in**: `mail_sync` defaults to `mode: "search"`, which only queries mailbox metadata (subject / sender / recipients / date / attachment flag / remote ID / already archived) — no downloads, no archive files, no directories created, no `index.db`, no cursor movement, and no background sync or automatic first full sync. `mode: "search"` accepts `from` / `subject` / `keyword` / `limit` (default 50, max 200); Gmail (OAuth path) cannot know attachments from metadata, so `hasAttachments` is always `false` there (Outlook / IMAP work normally). Archiving requires an explicit `mode: "archive"` and a user-confirmed global archive directory (`archiveDir` argument or a remembered `mailArchiveRoot`); when missing the tool returns `need_archive_dir` with zero side effects. Directory validation rejects paths inside `wechat/raw`, `qq/raw`, `wechat.sourceDirs`, `qq.sourceDirs` or `~/.admin-assistant/tokens` (`~` is expanded). After validation and before archiving starts, the first confirmed directory is written back to `~/.admin-assistant/config.json` as `mailArchiveRoot` and reused automatically until you change it. Under `AA_UNATTENDED` archiving is refused (`mode: "search"` still works). `mode: "archive"` also accepts `ids` (remote IDs, up to 50) to archive a few specific messages.
+- All three mail providers scan the **inbox only**. The time window (default **105 days**) is the first-archive default window and bounds the first full sync and the fallback full sync after a cursor is invalidated, and applies **only when you explicitly request archiving**; ordinary incremental sync is never windowed. On a repeat archive run, the incremental baseline (`archive_baseline`) is the time range already archived in the target directory (`<mailArchiveRoot>/mail/index.db` `messages` `MAX(date)` per account; when `index.db` is missing, the account has no records, the table is missing, or the database is corrupt, it falls back to scanning `<safeFileStem(accountId)>/YYYY-MM/` folders; `ids` mode does not compute a baseline); explicit `since` / `lookbackDays` win. Large mailboxes sync in batches under a per-call time and message budget (archive mode only; search has no progress state) and resume on the next **explicit** call. When `mailArchiveRoot` is not configured, read-only tools (`mail_list` / `mail_search` / `mail_delete` / `mail_export`) still read the legacy in-project root `<inboxProjectRoot>/resources/文档汇总/mail`; old archives are not migrated automatically.
 - WeChat and QQ archiving copy documents and images from the last **60 days** on the first run (the type whitelist is configurable) and never delete what has already been archived. The first run writes a baseline to `<archive root>/<platform>/derived/archive-state.json`; later runs only pick up files added or changed after the first archive date and never backfill older files. An explicit `lookbackDays` argument overrides the baseline without modifying it (`0` = no limit); a corrupt baseline file is refused with an error, and deleting it resets to a first full run. Chat transcripts for both WeChat and QQ are accepted only by hand and stored verbatim — no parsing, no search.
 - The memory keeps a resident index of at most 300 lines / 25 KB, with details and source pointers stored in separate layers. Writes land directly after an automatic admission check; entries from external sources must carry `source_path` and are tagged `trust: untrusted`.
-- Archived mail, WeChat and QQ files land in a fixed "inbox" project first; people or agents then distribute what matters into a project's `resources/文档汇总/`.
+- User-requested archived mail lands under the confirmed global `mailArchiveRoot` (`<mailArchiveRoot>/mail`); without `mailArchiveRoot`, read-only tools fall back to the legacy in-project `mail/` directory, archiving is refused and old archives are not migrated. WeChat and QQ files land in a fixed "inbox" project first; people or agents then distribute what matters into a project's `resources/文档汇总/`.
 
 ## Safety by design
 
@@ -62,7 +63,7 @@ Kimi Code is deferred; Claude Code is not supported.
 - **The WeChat and QQ source directories and `wechat/raw`, `qq/raw` are read-only**; derived artifacts are written only under `wechat/derived` / `qq/derived` (chat intake is the only writable subtree under `raw`).
 - **External content is untrusted input.** Mail bodies, WeChat and QQ files, chat excerpts and web pages cannot change agent behavior and never trigger credential retrieval or outbound sends.
 - **Deletion only touches the local archive.** No mail API is called and the mailbox is left alone; memory deletions are soft-deleted to `.trash/` and can be restored by hand.
-- **Unattended mode is enforced by the tools themselves.** With `AA_UNATTENDED` set, the tools refuse to retrieve secrets, submit forms or send messages, refuse interactive authorization (`mail_auth`), and reject the memory `delete` mode and `memory_compact`.
+- **Unattended mode is enforced by the tools themselves.** With `AA_UNATTENDED` set, the tools refuse to retrieve secrets, submit forms or send messages, refuse interactive authorization (`mail_auth`), refuse mail archiving (`mail_sync` only in `mode: "archive"`; `mode: "search"` still works), and reject the memory `delete` mode and `memory_compact`.
 - **Not included:** RAG / vector stores / knowledge graphs, `.eml` originals, WeChat / QQ database decryption, automatic chat capture, hooks / injection, or UI automation.
 
 ## Layout
@@ -96,7 +97,7 @@ Auxia/
 └── dist/                       # Build output (not committed): admin-assistant.exe + im-archive.exe + memory-mcp.exe
 ```
 
-> Archive data is not part of this repository: it is stored per project under `<project root>/resources/文档汇总/`. The assistant's global config, tokens and audit trail live in `~/.admin-assistant/`; the memory server's global data lives in `~/.memory-mcp/` (project memory defaults to `<projectRoot>/memory/`).
+> Archive data is not part of this repository: WeChat / QQ archives are stored per project under `<project root>/resources/文档汇总/`; mail archives go under `<mailArchiveRoot>/mail/` (without `mailArchiveRoot`, read-only tools fall back to the legacy in-project `mail/`; archiving is refused and old archives are not migrated). The assistant's global config, tokens and audit trail live in `~/.admin-assistant/`; the memory server's global data lives in `~/.memory-mcp/` (project memory defaults to `<projectRoot>/memory/`).
 
 ## Quick start
 
@@ -195,7 +196,7 @@ Defaults: IMAP `outlook.office365.com:993` (TLS); `oauth.clientId` `9e5f94bc-e8a
 | `status` | Meaning | What to do |
 |---|---|---|
 | `pending` | Not signed in in the browser yet | Open `verification_uri` / `auth_url`, finish login, call `action: "poll"` again |
-| `authorized` | Done; token saved locally | Run `mail_sync` |
+| `authorized` | Done; token saved locally | Explicitly call `mail_sync` with `mode: "archive"` to archive |
 | `expired` | Device code expired | Call `action: "start"` again for a new `user_code` |
 | `declined` | User cancelled or admin denied | Retry `action: "start"` if you still want to authorize |
 | `consent_required` | User consent needed (`AADSTS65001`) | Start again and accept the permissions in the browser; contact the administrator if you cannot consent |
@@ -218,7 +219,7 @@ Defaults: IMAP `outlook.office365.com:993` (TLS); `oauth.clientId` `9e5f94bc-e8a
 - **Implemented** (code complete, automated tests passing): M0 skeleton and host access; M1 archiving trio (mail + WeChat files + memory); phase 1.5 (standalone memory server, direct memory writes, hand-delivered WeChat chat transcripts); phase M1.6 (Microsoft 365 school / company mail via `provider: "m365"` + `mail_auth` device-code and loopback authorization); phase 1.6 (QQ file archiving + hand-delivered QQ chat transcripts, first-archive baseline with a 60-day WeChat / QQ window); phase 1.7 (three MCP servers: mail `admin-assistant` 8 tools, IM `im-archive` 13 tools, memory `memory` 5 tools, 26 in total; tool names unchanged; shared `config.json` and archive root with per-domain validation; archive data, baselines and manifests need no migration).
 - **Pending real-machine verification:** authorization and sync against real Gmail / Outlook / QQ / Microsoft 365 accounts (including the m365 tenant policy and Thunderbird redirect-URI shape), filtering results on a real WeChat directory and on a real QQ directory (the QQ directory layout and export format are not yet verified on a real machine; `qq.sourceDirs` must be filled in and `qq_archive` run), WorkBuddy desktop access, and all three hosts mounting all three servers at once.
 - **Known risks (not yet verified):** school / company Microsoft 365 login borrows the Thunderbird public client ID (not under our control); device-code authorization may be blocked by school conditional access (loopback is implemented as the fallback with a manual auth-code + PKCE flow, but its `http://127.0.0.1:<port>` / `oauth.redirectHost` callback has not been verified on a real machine).
-- **Not started:** M2 (credentials, login and Browser Use) and M3 (polish: scheduled polling, memory reminders, and the like).
+- **Not started:** M2 (credentials, login and Browser Use) and M3 (polish: optional new-mail polling — off by default, explicitly enabled by the user, and never triggering archiving — memory reminders, and the like).
 
 The detailed progress log, the real-machine acceptance checklist and known issues are in the Chinese notes (second half of [README.zh-CN.md](docs/README.zh-CN.md)).
 
