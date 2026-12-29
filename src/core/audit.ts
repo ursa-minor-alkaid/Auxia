@@ -1,2 +1,2 @@
-export { createAudit } from '../../packages/shared/audit.js';
-export type { Audit, AuditEntry, AuditRecord } from '../../packages/shared/audit.js';
+export { createAudit } from '../../packages/admin-shared/audit.js';
+export type { Audit, AuditEntry, AuditRecord } from '../../packages/admin-shared/audit.js';

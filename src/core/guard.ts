@@ -1,9 +1,9 @@
+import { createGuard as createSharedAdminGuard, isDeniedByPolicy } from '../../packages/admin-shared/guard.js';
+import type { Guard as SharedGuard, UnattendedDenyPolicy } from '../../packages/admin-shared/guard.js';
 import type { Audit } from './audit.js';
-import { createGuard as createSharedGuard } from '../../packages/shared/guard.js';
-import type { Guard as SharedGuard } from '../../packages/shared/guard.js';
 
-export { isUnattendedEnv, redact, UnattendedDeniedError } from '../../packages/shared/guard.js';
-export type { ToolTextResult } from '../../packages/shared/guard.js';
+export { isUnattendedEnv, redact, UnattendedDeniedError } from '../../packages/admin-shared/guard.js';
+export type { ToolTextResult } from '../../packages/admin-shared/guard.js';
 
 export interface GuardOptions {
   audit: Audit;
@@ -19,23 +19,22 @@ export interface GuardOptions {
  *
  * 记忆 server 有自己的拒绝策略（见 packages/memory-mcp）。
  */
-const UNATTENDED_DENY_EXACT = new Set(['browser_submit', 'mail_auth']);
-const UNATTENDED_DENY_PREFIXES = ['login_'];
+export const MAIL_UNATTENDED_DENY_POLICY: UnattendedDenyPolicy = {
+  exact: ['browser_submit', 'mail_auth'],
+  prefixes: ['login_'],
+};
 
 export function isDeniedUnattendedTool(toolName: string): boolean {
-  return (
-    UNATTENDED_DENY_EXACT.has(toolName) ||
-    UNATTENDED_DENY_PREFIXES.some((prefix) => toolName.startsWith(prefix))
-  );
+  return isDeniedByPolicy(toolName, MAIL_UNATTENDED_DENY_POLICY);
 }
 
 export type Guard = SharedGuard;
 
 export function createGuard(options: GuardOptions): Guard {
-  return createSharedGuard({
+  return createSharedAdminGuard({
     audit: options.audit,
     env: options.env,
-    isDeniedTool: isDeniedUnattendedTool,
+    deny: MAIL_UNATTENDED_DENY_POLICY,
     logPrefix: '[admin-assistant]',
   });
 }

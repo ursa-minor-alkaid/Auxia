@@ -1,8 +1,17 @@
-import { existsSync, readFileSync, statfsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import type { MailAccountConfig } from '../core/config.js';
 import { expandHome } from '../core/paths.js';
+import type { ArchivePaths } from '../core/paths.js';
+import { archiveStatePath, readArchiveState } from '../core/archive/state.js';
+import type { ArchivePlatform } from '../core/archive/state.js';
 import { readAuthCodeSafe, resolveTokenPath } from '../mail/secret.js';
+import {
+  aggregatePendingIssues,
+  buildStatusCore,
+  checkDirs,
+} from '../../packages/admin-shared/status-core.js';
+import type { DiskStatus, StatusConfigBlock } from '../../packages/admin-shared/status-core.js';
 import type { ToolCtx, ToolDef, ToolResult } from './types.js';
 
 type TokenHealth = 'ok' | 'missing' | 'refresh_failed' | 'invalid';
@@ -27,26 +36,9 @@ interface AccountStatus {
   incompleteSync: AccountIncompleteSync | null;
 }
 
-interface DiskStatus {
-  path: string;
-  freeBytes: number;
-  totalBytes: number;
-  freeGB: number;
-  totalGB: number;
-}
-
 interface StatusSummary {
   configured: boolean;
-  config: {
-    path: string;
-    error?: string;
-    /** 最近一次成功加载配置的时间（ISO 8601） */
-    loaded_at: string;
-    /** 配置文件的修改时间（ISO 8601；文件不存在时为 null） */
-    mtime: string | null;
-    /** 最近一次重载失败的原因（中文）；成功或未失败时为 null */
-    reload_error: string | null;
-  };
+  config: StatusConfigBlock;
   archive: {
     root: string;
     dirs: Record<string, boolean>;
@@ -125,23 +117,6 @@ function tokenHealth(account: MailAccountConfig, env: NodeJS.ProcessEnv, ctx: To
     return 'ok';
   } catch {
     return 'invalid';
-  }
-}
-
-function diskStatus(target: string): DiskStatus | null {
-  try {
-    const stats = statfsSync(target);
-    const freeBytes = Number(stats.bavail) * Number(stats.bsize);
-    const totalBytes = Number(stats.blocks) * Number(stats.bsize);
-    return {
-      path: target,
-      freeBytes,
-      totalBytes,
-      freeGB: Math.round((freeBytes / 1024 ** 3) * 100) / 100,
-      totalGB: Math.round((totalBytes / 1024 ** 3) * 100) / 100,
-    };
-  } catch {
-    return null;
   }
 }
 
@@ -229,21 +204,17 @@ function readSyncProgress(dbPath: string | null): Map<string, SyncProgressRow> |
   }
 }
 
-async function buildStatus(ctx: ToolCtx): Promise<StatusSummary> {
-  const { config, paths, guard } = ctx;
-  const ensured = await paths.ensure();
-  const archive = paths.archive;
+interface MailStatusSection {
+  dirs: Record<string, boolean>;
+  mailIndex: { path: string | null; exists: boolean };
+  accounts: AccountStatus[];
+  pendingIssues: string[];
+}
 
-  const dirs: Record<string, boolean> = {};
-  if (archive) {
-    dirs.mail = existsSync(archive.mail);
-    dirs['wechat/raw'] = existsSync(archive.wechatRaw);
-    dirs['wechat/derived'] = existsSync(archive.wechatDerived);
-    dirs['wechat/derived/notes'] = existsSync(archive.wechatDerivedNotes);
-    dirs['qq/raw'] = existsSync(archive.qqRaw);
-    dirs['qq/derived'] = existsSync(archive.qqDerived);
-    dirs['qq/derived/notes'] = existsSync(archive.qqDerivedNotes);
-  }
+/** 邮箱域段落：mail 目录、索引库、各账号 token 健康与同步状态。 */
+function buildMailStatusSection(ctx: ToolCtx, archive: ArchivePaths | null): MailStatusSection {
+  const { config } = ctx;
+  const dirs = archive ? checkDirs([['mail', archive.mail]]) : {};
 
   const mailIndexPath = archive ? archive.mailIndexDb : null;
   const mailIndexExists = mailIndexPath !== null && existsSync(mailIndexPath);
@@ -288,12 +259,6 @@ async function buildStatus(ctx: ToolCtx): Promise<StatusSummary> {
     : [];
 
   const pendingIssues: string[] = [];
-  if (!config.configured) {
-    pendingIssues.push(config.error ?? '未配置（缺少 config.json）');
-  }
-  for (const failed of ensured.failed) {
-    pendingIssues.push(`目录不可用：${failed.path}（${failed.error}）`);
-  }
   for (const account of accounts) {
     if (account.tokenHealth === 'missing') {
       pendingIssues.push(`账号 ${account.id} 凭据缺失（missing）`);
@@ -311,33 +276,82 @@ async function buildStatus(ctx: ToolCtx): Promise<StatusSummary> {
       );
     }
   }
-  if (ctx.configState.reloadError) {
-    pendingIssues.push(`配置重载失败（沿用上次有效配置）：${guard.redact(ctx.configState.reloadError)}`);
-  }
 
-  const summary: StatusSummary = {
-    configured: config.configured,
-    config: {
-      path: config.configPath,
-      ...(config.error ? { error: guard.redact(config.error) } : {}),
-      loaded_at: ctx.configState.loadedAt,
-      mtime: ctx.configState.mtimeMs === null ? null : new Date(ctx.configState.mtimeMs).toISOString(),
-      reload_error: ctx.configState.reloadError === null ? null : guard.redact(ctx.configState.reloadError),
-    },
-    archive: archive
-      ? {
-          root: archive.root,
-          dirs,
-        }
-      : null,
-    createdDirs: ensured.created,
-    failedDirs: ensured.failed,
-    disk: diskStatus(archive ? archive.root : paths.home.root),
-    mailIndex: { path: mailIndexPath, exists: mailIndexExists },
-    accounts,
+  return { dirs, mailIndex: { path: mailIndexPath, exists: mailIndexExists }, accounts, pendingIssues };
+}
+
+interface BaselineStatus {
+  path: string;
+  exists: boolean;
+  valid: boolean;
+  firstArchiveAt: string | null;
+}
+
+/** 读取首次归档基线状态（只报存在 / 是否合法 / 首次归档时间，不返回状态文件内容）。 */
+function readBaselineStatus(archiveRoot: string, platform: ArchivePlatform): BaselineStatus {
+  const path = archiveStatePath(archiveRoot, platform);
+  if (!existsSync(path)) return { path, exists: false, valid: false, firstArchiveAt: null };
+  try {
+    const state = readArchiveState(archiveRoot, platform);
+    return {
+      path,
+      exists: true,
+      valid: state !== null,
+      firstArchiveAt: state !== null ? state.firstArchiveAt : null,
+    };
+  } catch {
+    return { path, exists: true, valid: false, firstArchiveAt: null };
+  }
+}
+
+interface ImStatusSection {
+  dirs: Record<string, boolean>;
+  baseline: { wechat: BaselineStatus; qq: BaselineStatus } | null;
+  pendingIssues: string[];
+}
+
+/** IM 域段落：wechat / qq 归档目录存在性与首次归档基线状态。 */
+function buildImStatusSection(archive: ArchivePaths | null): ImStatusSection {
+  if (!archive) return { dirs: {}, baseline: null, pendingIssues: [] };
+  const dirs = checkDirs([
+    ['wechat/raw', archive.wechatRaw],
+    ['wechat/derived', archive.wechatDerived],
+    ['wechat/derived/notes', archive.wechatDerivedNotes],
+    ['qq/raw', archive.qqRaw],
+    ['qq/derived', archive.qqDerived],
+    ['qq/derived/notes', archive.qqDerivedNotes],
+  ]);
+  const baseline = {
+    wechat: readBaselineStatus(archive.root, 'wechat'),
+    qq: readBaselineStatus(archive.root, 'qq'),
+  };
+  return { dirs, baseline, pendingIssues: [] };
+}
+
+async function buildStatus(ctx: ToolCtx): Promise<StatusSummary> {
+  const { paths, guard } = ctx;
+  const core = await buildStatusCore(ctx, ['mail', 'im']);
+  const archive = paths.archive;
+  const mail = buildMailStatusSection(ctx, archive);
+  const im = buildImStatusSection(archive);
+  const dirs = { ...mail.dirs, ...im.dirs };
+  const pendingIssues = aggregatePendingIssues({
+    coreIssues: core.coreIssues,
+    domainIssues: [...mail.pendingIssues, ...im.pendingIssues],
+    reloadError: ctx.configState.reloadError,
+    redact: (input) => guard.redact(input),
+  });
+  return {
+    configured: core.configured,
+    config: core.config,
+    archive: core.archive ? { root: core.archive.root, dirs } : null,
+    createdDirs: core.createdDirs,
+    failedDirs: core.failedDirs,
+    disk: core.disk,
+    mailIndex: mail.mailIndex,
+    accounts: mail.accounts,
     pendingIssues,
   };
-  return summary;
 }
 
 const STATUS_DESCRIPTION = [

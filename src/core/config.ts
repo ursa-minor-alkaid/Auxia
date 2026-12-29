@@ -1,6 +1,20 @@
-import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
-import { expandHome, resolveAppHome } from './paths.js';
+import { readConfigJsonFile, resolveConfigPath } from '../../packages/admin-shared/config-file.js';
+import {
+  fail,
+  isRecord,
+  validateConfigRoot,
+  validateDeprecatedMemoryConfig,
+  validateDeprecatedMemoryRoot,
+  validateExtensionArray,
+  validateNonNegativeInteger,
+  validateNonEmptyString,
+  validateStringArray,
+} from '../../packages/admin-shared/validate.js';
+import type { MemoryConfig } from '../../packages/admin-shared/validate.js';
+
+export { ConfigValidationError } from '../../packages/admin-shared/validate.js';
+export type { MemoryConfig };
+export { resolveConfigPath };
 
 export type MailProvider = 'gmail' | 'outlook' | 'imap' | 'm365';
 
@@ -98,16 +112,6 @@ export interface QqConfig {
   excludedDirs?: string[];
 }
 
-/**
- * @deprecated 已迁移到独立的记忆 server；保留仅为兼容旧 config.json 的加载与校验，行政助手不再读取。
- */
-export interface MemoryConfig {
-  maxLines?: number;
-  maxBytes?: number;
-  maxEntries?: number;
-  proposalTtlHours?: number;
-}
-
 export interface AppConfig {
   /** 配置文件是否成功读取并通过校验；false 时其余字段为占位值，status() 报告未配置。 */
   configured: boolean;
@@ -130,25 +134,6 @@ export interface AppConfig {
   memory: MemoryConfig;
 }
 
-export class ConfigValidationError extends Error {
-  constructor(message: string) {
-    super(message);
-    this.name = 'ConfigValidationError';
-  }
-}
-
-/** 会出现明文凭据的键名（按完整键名匹配，避免误伤 path / name 等引用字段）。 */
-const FORBIDDEN_INLINE_KEY =
-  /^(?:password|passwd|pwd|secret|client_?secret|token|access_?token|refresh_?token|id_?token|api_?key|auth_?code|authorization_?code|session_?key|session_?token|bw_?session|授权码|密码|会话密钥)$/i;
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-function fail(message: string): never {
-  throw new ConfigValidationError(message);
-}
-
 /** 校验 YYYY-MM-DD 且为真实存在的日期（如拒绝 2026-02-30）。 */
 function isValidDateOnly(value: string): boolean {
   const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value);
@@ -160,26 +145,6 @@ function isValidDateOnly(value: string): boolean {
   const leap = (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
   const maxDays = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][month - 1]!;
   return day <= maxDays;
-}
-
-/** 返回第一个疑似内联凭据字段的路径（只返回键名路径，不返回值）。 */
-function findInlineSecret(value: unknown, trail: string[]): string | null {
-  if (Array.isArray(value)) {
-    for (let i = 0; i < value.length; i += 1) {
-      const found = findInlineSecret(value[i], [...trail, String(i)]);
-      if (found) return found;
-    }
-    return null;
-  }
-  if (isRecord(value)) {
-    for (const [key, child] of Object.entries(value)) {
-      const next = [...trail, key];
-      if (FORBIDDEN_INLINE_KEY.test(key)) return next.join('.');
-      const found = findInlineSecret(child, next);
-      if (found) return found;
-    }
-  }
-  return null;
 }
 
 function validateSecretRef(raw: unknown, where: string): SecretRef {
@@ -359,14 +324,6 @@ function validateAccount(raw: unknown, index: number, seenIds: Set<string>): Mai
   return account as unknown as MailAccountConfig;
 }
 
-function validateStringArray(raw: unknown, where: string): string[] {
-  if (!Array.isArray(raw)) fail(`${where} 必须是字符串数组`);
-  return raw.map((item, index) => {
-    if (typeof item !== 'string' || item.trim() === '') fail(`${where}[${index}] 必须是非空字符串`);
-    return item.trim();
-  });
-}
-
 /** 校验可选的 qq 段：缺省时为 { sourceDirs: [] }，不影响旧 config.json。 */
 function validateQqConfig(raw: unknown): QqConfig {
   if (raw === undefined) return { sourceDirs: [] };
@@ -379,22 +336,17 @@ function validateQqConfig(raw: unknown): QqConfig {
     if (!isRecord(bpRaw)) fail('字段 "qq.backupPolicy" 必须是对象');
     const policy: QqBackupPolicyConfig = {};
     if (bpRaw.lookbackDays !== undefined) {
-      const value = bpRaw.lookbackDays;
-      if (typeof value !== 'number' || !Number.isInteger(value) || value < 0) {
-        fail('qq.backupPolicy.lookbackDays 必须是大于等于 0 的整数（0 表示不限）');
-      }
-      policy.lookbackDays = value;
+      policy.lookbackDays = validateNonNegativeInteger(
+        bpRaw.lookbackDays,
+        'qq.backupPolicy.lookbackDays',
+        '（0 表示不限）',
+      );
     }
     if (bpRaw.allowedExtensions !== undefined) {
-      if (!Array.isArray(bpRaw.allowedExtensions) || bpRaw.allowedExtensions.length === 0) {
-        fail('qq.backupPolicy.allowedExtensions 必须是非空字符串数组');
-      }
-      policy.allowedExtensions = bpRaw.allowedExtensions.map((item, idx) => {
-        if (typeof item !== 'string' || !/^\.[A-Za-z0-9]+$/.test(item.trim())) {
-          fail(`qq.backupPolicy.allowedExtensions[${idx}] 必须以点开头且后跟字母数字（如 .pdf）`);
-        }
-        return item.trim();
-      });
+      policy.allowedExtensions = validateExtensionArray(
+        bpRaw.allowedExtensions,
+        'qq.backupPolicy.allowedExtensions',
+      );
     }
     backupPolicy = policy;
   }
@@ -409,17 +361,28 @@ function validateQqConfig(raw: unknown): QqConfig {
   };
 }
 
-export interface ValidatedConfig {
+/** 邮箱域配置：inboxProjectRoot + accounts + 顶层 proxy + 账号级字段。 */
+export interface MailDomainConfig {
   inboxProjectRoot: string;
   /** @deprecated 已迁移到独立的记忆 server；保留仅为兼容旧 config.json 的校验。 */
   memoryProjectRoot?: string;
   proxy?: string;
   accounts: MailAccountConfig[];
+}
+
+/** IM 域配置：wechat + 可选 qq。 */
+export interface ImDomainConfig {
   wechat: WechatConfig;
   qq: QqConfig;
+}
+
+export interface ValidatedConfig extends MailDomainConfig, ImDomainConfig {
   /** @deprecated 已迁移到独立的记忆 server；保留仅为兼容旧 config.json 的校验。 */
   memory: MemoryConfig;
 }
+
+/** 配置域：供 loadConfigForDomains 按域组合校验。 */
+export type ConfigDomain = 'mail' | 'im';
 
 /** 生效代理：账号级 proxy 优先，否则用顶层 proxy；都未配置返回 undefined。 */
 export function resolveAccountProxy(account: MailAccountConfig, appProxy?: string): string | undefined {
@@ -428,34 +391,33 @@ export function resolveAccountProxy(account: MailAccountConfig, appProxy?: strin
   return typeof appProxy === 'string' && appProxy.trim() !== '' ? appProxy.trim() : undefined;
 }
 
-export function validateConfig(raw: unknown): ValidatedConfig {
-  if (!isRecord(raw)) fail('配置文件根节点必须是 JSON 对象');
-
-  const inlineKey = findInlineSecret(raw, []);
-  if (inlineKey) {
-    fail(
-      `配置字段 "${inlineKey}" 疑似内联凭据；禁止在 config.json 中内联密码 / token / 授权码 / 密钥，请改用账号的 secretRef（file 或 env 引用）`,
-    );
-  }
-
-  const inboxProjectRootRaw = raw.inboxProjectRoot;
-  if (typeof inboxProjectRootRaw !== 'string' || inboxProjectRootRaw.trim() === '') {
-    fail('必填字段 "inboxProjectRoot" 缺失或不是非空字符串');
-  }
-  const inboxProjectRoot = inboxProjectRootRaw.trim();
-  let memoryProjectRoot: string | undefined;
-  if (raw.memoryProjectRoot !== undefined) {
-    if (typeof raw.memoryProjectRoot !== 'string' || raw.memoryProjectRoot.trim() === '') {
-      fail('字段 "memoryProjectRoot" 必须是非空字符串');
-    }
-    memoryProjectRoot = raw.memoryProjectRoot.trim();
-  }
+/** 邮箱域校验：inboxProjectRoot、废弃 memoryProjectRoot、顶层 proxy、accounts。 */
+function validateMailDomainRecord(raw: Record<string, unknown>): MailDomainConfig {
+  const inboxProjectRoot = validateNonEmptyString(
+    raw.inboxProjectRoot,
+    '必填字段 "inboxProjectRoot" 缺失或不是非空字符串',
+  );
+  const memoryProjectRoot = validateDeprecatedMemoryRoot(raw);
   const proxy = raw.proxy !== undefined ? validateProxy(raw.proxy, 'proxy') : undefined;
   const accountsRaw = raw.accounts;
   if (!Array.isArray(accountsRaw)) fail('必填字段 "accounts" 缺失或不是数组');
   const seenIds = new Set<string>();
   const accounts = accountsRaw.map((item, index) => validateAccount(item, index, seenIds));
+  return {
+    inboxProjectRoot,
+    ...(memoryProjectRoot !== undefined ? { memoryProjectRoot } : {}),
+    ...(proxy !== undefined ? { proxy } : {}),
+    accounts,
+  };
+}
 
+/** 校验邮箱域配置（供按域拆分的 server 单独调用）。 */
+export function validateMailDomain(raw: unknown): MailDomainConfig {
+  return validateMailDomainRecord(validateConfigRoot(raw));
+}
+
+/** IM 域校验：wechat（必填）+ qq（可选）。 */
+function validateImDomainRecord(raw: Record<string, unknown>): ImDomainConfig {
   if (raw.wechat === undefined) fail('必填字段 "wechat" 缺失');
   const wechatRaw = raw.wechat;
   if (!isRecord(wechatRaw)) fail('字段 "wechat" 必须是对象');
@@ -473,63 +435,40 @@ export function validateConfig(raw: unknown): ValidatedConfig {
     if (!isRecord(bpRaw)) fail('字段 "wechat.backupPolicy" 必须是对象');
     const policy: WechatBackupPolicyConfig = {};
     if (bpRaw.lookbackDays !== undefined) {
-      const value = bpRaw.lookbackDays;
-      if (typeof value !== 'number' || !Number.isInteger(value) || value < 0) {
-        fail('wechat.backupPolicy.lookbackDays 必须是大于等于 0 的整数（0 表示不限）');
-      }
-      policy.lookbackDays = value;
+      policy.lookbackDays = validateNonNegativeInteger(
+        bpRaw.lookbackDays,
+        'wechat.backupPolicy.lookbackDays',
+        '（0 表示不限）',
+      );
     }
     if (bpRaw.allowedExtensions !== undefined) {
-      if (!Array.isArray(bpRaw.allowedExtensions) || bpRaw.allowedExtensions.length === 0) {
-        fail('wechat.backupPolicy.allowedExtensions 必须是非空字符串数组');
-      }
-      policy.allowedExtensions = bpRaw.allowedExtensions.map((item, idx) => {
-        if (typeof item !== 'string' || !/^\.[A-Za-z0-9]+$/.test(item.trim())) {
-          fail(`wechat.backupPolicy.allowedExtensions[${idx}] 必须以点开头且后跟字母数字（如 .pdf）`);
-        }
-        return item.trim();
-      });
+      policy.allowedExtensions = validateExtensionArray(
+        bpRaw.allowedExtensions,
+        'wechat.backupPolicy.allowedExtensions',
+      );
     }
     backupPolicy = policy;
   }
 
   const qq = validateQqConfig(raw.qq);
-
-  const memory: MemoryConfig = {};
-  if (raw.memory !== undefined) {
-    const memoryRaw = raw.memory;
-    if (!isRecord(memoryRaw)) fail('字段 "memory" 必须是对象');
-    for (const key of ['maxLines', 'maxBytes', 'maxEntries'] as const) {
-      const value = memoryRaw[key];
-      if (value !== undefined && (typeof value !== 'number' || !Number.isFinite(value) || value <= 0)) {
-        fail(`memory.${key} 必须是正数`);
-      }
-      if (typeof value === 'number') memory[key] = value;
-    }
-    if (memoryRaw.proposalTtlHours !== undefined) {
-      const value = memoryRaw.proposalTtlHours;
-      if (typeof value !== 'number' || !Number.isFinite(value) || value < 0.5 || value > 720) {
-        fail('memory.proposalTtlHours 必须是 0.5–720 的数');
-      }
-      memory.proposalTtlHours = value;
-    }
-  }
-
   return {
-    inboxProjectRoot,
-    ...(memoryProjectRoot !== undefined ? { memoryProjectRoot } : {}),
-    ...(proxy !== undefined ? { proxy } : {}),
-    accounts,
     wechat: { sourceDirs, layout, ...(backupPolicy !== undefined ? { backupPolicy } : {}) },
     qq,
-    memory,
   };
 }
 
-export function resolveConfigPath(env: NodeJS.ProcessEnv = process.env): string {
-  const raw = env.AA_CONFIG?.trim();
-  if (raw) return expandHome(raw);
-  return join(resolveAppHome(env), 'config.json');
+/** 校验 IM 域配置（供按域拆分的 server 单独调用）。 */
+export function validateImDomain(raw: unknown): ImDomainConfig {
+  return validateImDomainRecord(validateConfigRoot(raw));
+}
+
+/** 合并 server 使用的完整校验：同时校验邮箱域与 IM 域（行为与既有配置完全一致）。 */
+export function validateConfig(raw: unknown): ValidatedConfig {
+  const root = validateConfigRoot(raw);
+  const mail = validateMailDomainRecord(root);
+  const im = validateImDomainRecord(root);
+  const memory = validateDeprecatedMemoryConfig(root);
+  return { ...mail, ...im, memory };
 }
 
 function emptyConfig(configPath: string, error: string): AppConfig {
@@ -545,41 +484,80 @@ function emptyConfig(configPath: string, error: string): AppConfig {
   };
 }
 
-function stripBom(text: string): string {
-  return text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
+/** 按域加载配置的结果：只包含所选域的已校验段落；未选中的域为 undefined。 */
+export interface LoadedDomainConfig {
+  configured: boolean;
+  configPath: string;
+  error?: string;
+  domains: ConfigDomain[];
+  mail?: MailDomainConfig;
+  im?: ImDomainConfig;
+  /** @deprecated 已迁移到独立的记忆 server；保留仅为兼容旧 config.json 的校验。 */
+  memory: MemoryConfig;
+}
+
+function normalizeDomains(domains: readonly ConfigDomain[]): ConfigDomain[] {
+  const result: ConfigDomain[] = [];
+  if (domains.includes('mail')) result.push('mail');
+  if (domains.includes('im')) result.push('im');
+  return result;
+}
+
+/**
+ * 按域组合加载配置：永不抛出。只校验所选域的字段（共享根节点、内联凭据扫描与废弃记忆字段
+ * 兼容校验始终执行），供下一批次拆成 admin-assistant（mail）与 im-archive（im）各自调用。
+ */
+export function loadConfigForDomains(
+  env: NodeJS.ProcessEnv = process.env,
+  domains: readonly ConfigDomain[] = ['mail', 'im'],
+): LoadedDomainConfig {
+  const configPath = resolveConfigPath(env);
+  const requested = normalizeDomains(domains);
+  const json = readConfigJsonFile(configPath);
+  if (!json.ok) {
+    return { configured: false, configPath, error: json.error, domains: requested, memory: {} };
+  }
+  try {
+    const root = validateConfigRoot(json.value);
+    const mail = requested.includes('mail') ? validateMailDomainRecord(root) : undefined;
+    const im = requested.includes('im') ? validateImDomainRecord(root) : undefined;
+    const memory = validateDeprecatedMemoryConfig(root);
+    return {
+      configured: true,
+      configPath,
+      domains: requested,
+      ...(mail !== undefined ? { mail } : {}),
+      ...(im !== undefined ? { im } : {}),
+      memory,
+    };
+  } catch (err) {
+    return {
+      configured: false,
+      configPath,
+      error: err instanceof Error ? err.message : '配置校验失败',
+      domains: requested,
+      memory: {},
+    };
+  }
 }
 
 /**
  * 读取配置：永不抛出。文件缺失 / 非法 JSON / 校验失败都返回 configured=false 的占位配置，
  * 由 status() 给出中文提示；错误信息不包含任何凭据取值。
+ * 合并 server 仍同时校验邮箱域与 IM 域（行为与既有实现一致）。
  */
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
-  const configPath = resolveConfigPath(env);
-  let text: string;
-  try {
-    text = readFileSync(configPath, 'utf8');
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException).code;
-    if (code === 'ENOENT') {
-      return emptyConfig(
-        configPath,
-        `未配置：找不到配置文件 ${configPath}（请创建该文件，或通过 AA_CONFIG 指向配置文件）`,
-      );
-    }
-    return emptyConfig(configPath, `未配置：无法读取配置文件 ${configPath}（${code ?? '读取失败'}）`);
+  const loaded = loadConfigForDomains(env, ['mail', 'im']);
+  const mail = loaded.mail;
+  const im = loaded.im;
+  if (!loaded.configured || !mail || !im) {
+    return emptyConfig(loaded.configPath, loaded.error ?? '配置校验失败');
   }
-
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(stripBom(text));
-  } catch {
-    return emptyConfig(configPath, `配置文件不是合法 JSON：${configPath}`);
-  }
-
-  try {
-    const validated = validateConfig(parsed);
-    return { configured: true, configPath, ...validated };
-  } catch (err) {
-    return emptyConfig(configPath, err instanceof Error ? err.message : '配置校验失败');
-  }
+  return {
+    configured: true,
+    configPath: loaded.configPath,
+    ...mail,
+    ...im,
+    memory: loaded.memory,
+  };
 }
