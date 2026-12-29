@@ -84,6 +84,20 @@ export interface WechatConfig {
   backupPolicy?: WechatBackupPolicyConfig;
 }
 
+export interface QqBackupPolicyConfig {
+  /** 首次全量归档纳入最近多少天内修改的文件；0 表示不限；之后按首次归档基线只补新增或变化的文件。 */
+  lookbackDays?: number;
+  /** 允许的扩展名白名单（如 .pdf）。 */
+  allowedExtensions?: string[];
+}
+
+export interface QqConfig {
+  sourceDirs: string[];
+  backupPolicy?: QqBackupPolicyConfig;
+  /** 额外的目录级排除名称（追加到 QQ 默认排除目录集合）。 */
+  excludedDirs?: string[];
+}
+
 /**
  * @deprecated 已迁移到独立的记忆 server；保留仅为兼容旧 config.json 的加载与校验，行政助手不再读取。
  */
@@ -109,6 +123,7 @@ export interface AppConfig {
   proxy?: string;
   accounts: MailAccountConfig[];
   wechat: WechatConfig;
+  qq: QqConfig;
   /**
    * @deprecated 已迁移到独立的记忆 server；保留为已废弃的可选字段（config.json 中可省略，旧配置仍可通过校验），行政助手不再读取。
    */
@@ -352,6 +367,48 @@ function validateStringArray(raw: unknown, where: string): string[] {
   });
 }
 
+/** 校验可选的 qq 段：缺省时为 { sourceDirs: [] }，不影响旧 config.json。 */
+function validateQqConfig(raw: unknown): QqConfig {
+  if (raw === undefined) return { sourceDirs: [] };
+  if (!isRecord(raw)) fail('字段 "qq" 必须是对象');
+  const sourceDirs =
+    raw.sourceDirs === undefined ? [] : validateStringArray(raw.sourceDirs, 'qq.sourceDirs');
+  let backupPolicy: QqBackupPolicyConfig | undefined;
+  if (raw.backupPolicy !== undefined) {
+    const bpRaw = raw.backupPolicy;
+    if (!isRecord(bpRaw)) fail('字段 "qq.backupPolicy" 必须是对象');
+    const policy: QqBackupPolicyConfig = {};
+    if (bpRaw.lookbackDays !== undefined) {
+      const value = bpRaw.lookbackDays;
+      if (typeof value !== 'number' || !Number.isInteger(value) || value < 0) {
+        fail('qq.backupPolicy.lookbackDays 必须是大于等于 0 的整数（0 表示不限）');
+      }
+      policy.lookbackDays = value;
+    }
+    if (bpRaw.allowedExtensions !== undefined) {
+      if (!Array.isArray(bpRaw.allowedExtensions) || bpRaw.allowedExtensions.length === 0) {
+        fail('qq.backupPolicy.allowedExtensions 必须是非空字符串数组');
+      }
+      policy.allowedExtensions = bpRaw.allowedExtensions.map((item, idx) => {
+        if (typeof item !== 'string' || !/^\.[A-Za-z0-9]+$/.test(item.trim())) {
+          fail(`qq.backupPolicy.allowedExtensions[${idx}] 必须以点开头且后跟字母数字（如 .pdf）`);
+        }
+        return item.trim();
+      });
+    }
+    backupPolicy = policy;
+  }
+  let excludedDirs: string[] | undefined;
+  if (raw.excludedDirs !== undefined) {
+    excludedDirs = validateStringArray(raw.excludedDirs, 'qq.excludedDirs');
+  }
+  return {
+    sourceDirs,
+    ...(backupPolicy !== undefined ? { backupPolicy } : {}),
+    ...(excludedDirs !== undefined ? { excludedDirs } : {}),
+  };
+}
+
 export interface ValidatedConfig {
   inboxProjectRoot: string;
   /** @deprecated 已迁移到独立的记忆 server；保留仅为兼容旧 config.json 的校验。 */
@@ -359,6 +416,7 @@ export interface ValidatedConfig {
   proxy?: string;
   accounts: MailAccountConfig[];
   wechat: WechatConfig;
+  qq: QqConfig;
   /** @deprecated 已迁移到独立的记忆 server；保留仅为兼容旧 config.json 的校验。 */
   memory: MemoryConfig;
 }
@@ -435,6 +493,8 @@ export function validateConfig(raw: unknown): ValidatedConfig {
     backupPolicy = policy;
   }
 
+  const qq = validateQqConfig(raw.qq);
+
   const memory: MemoryConfig = {};
   if (raw.memory !== undefined) {
     const memoryRaw = raw.memory;
@@ -461,6 +521,7 @@ export function validateConfig(raw: unknown): ValidatedConfig {
     ...(proxy !== undefined ? { proxy } : {}),
     accounts,
     wechat: { sourceDirs, layout, ...(backupPolicy !== undefined ? { backupPolicy } : {}) },
+    qq,
     memory,
   };
 }
@@ -479,6 +540,7 @@ function emptyConfig(configPath: string, error: string): AppConfig {
     inboxProjectRoot: '',
     accounts: [],
     wechat: { sourceDirs: [], layout: '3x' },
+    qq: { sourceDirs: [] },
     memory: {},
   };
 }

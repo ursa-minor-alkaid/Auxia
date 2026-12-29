@@ -75,6 +75,9 @@ describe('status 工具', () => {
         'wechat/raw': true,
         'wechat/derived': true,
         'wechat/derived/notes': true,
+        'qq/raw': true,
+        'qq/derived': true,
+        'qq/derived/notes': true,
       });
       expect(summary.archive?.dirs).not.toHaveProperty('memory');
       expect(summary.disk).not.toBeNull();

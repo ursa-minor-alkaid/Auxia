@@ -25,6 +25,12 @@ const ADMIN_TOOLS = [
   'wechat_export',
   'wechat_note',
   'wechat_chat_import',
+  'qq_archive',
+  'qq_list',
+  'qq_export',
+  'qq_delete',
+  'qq_note',
+  'qq_chat_import',
   'memory_handoff',
 ];
 

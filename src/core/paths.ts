@@ -35,6 +35,10 @@ export interface ArchivePaths {
   wechatRaw: string;
   wechatDerived: string;
   wechatDerivedNotes: string;
+  qq: string;
+  qqRaw: string;
+  qqDerived: string;
+  qqDerivedNotes: string;
 }
 
 export interface EnsureDirsResult {
@@ -97,6 +101,7 @@ export function createPaths(config: AppConfig, env: NodeJS.ProcessEnv = process.
   if (config.configured && config.inboxProjectRoot.trim() !== '') {
     const root = join(expandHome(config.inboxProjectRoot), 'resources', '文档汇总');
     const wechat = join(root, 'wechat');
+    const qq = join(root, 'qq');
     archive = {
       root,
       mail: join(root, 'mail'),
@@ -105,6 +110,10 @@ export function createPaths(config: AppConfig, env: NodeJS.ProcessEnv = process.
       wechatRaw: join(wechat, 'raw'),
       wechatDerived: join(wechat, 'derived'),
       wechatDerivedNotes: join(wechat, 'derived', 'notes'),
+      qq,
+      qqRaw: join(qq, 'raw'),
+      qqDerived: join(qq, 'derived'),
+      qqDerivedNotes: join(qq, 'derived', 'notes'),
     };
   }
 
@@ -118,6 +127,10 @@ export function createPaths(config: AppConfig, env: NodeJS.ProcessEnv = process.
         archive.wechatRaw,
         archive.wechatDerived,
         archive.wechatDerivedNotes,
+        archive.qq,
+        archive.qqRaw,
+        archive.qqDerived,
+        archive.qqDerivedNotes,
       );
     }
     const created: string[] = [];

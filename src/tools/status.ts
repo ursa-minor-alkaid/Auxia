@@ -240,6 +240,9 @@ async function buildStatus(ctx: ToolCtx): Promise<StatusSummary> {
     dirs['wechat/raw'] = existsSync(archive.wechatRaw);
     dirs['wechat/derived'] = existsSync(archive.wechatDerived);
     dirs['wechat/derived/notes'] = existsSync(archive.wechatDerivedNotes);
+    dirs['qq/raw'] = existsSync(archive.qqRaw);
+    dirs['qq/derived'] = existsSync(archive.qqDerived);
+    dirs['qq/derived/notes'] = existsSync(archive.qqDerivedNotes);
   }
 
   const mailIndexPath = archive ? archive.mailIndexDb : null;

@@ -180,7 +180,7 @@ describe('stdio MCP 冒烟（源码经 tsx 启动）', () => {
       | Array<{ name: string; description?: string; inputSchema?: { type?: string } }>
       | undefined;
     expect(Array.isArray(tools)).toBe(true);
-    // 工具清单 = 行政助手 14 个工具（status + mail 6 + wechat 6 + memory_handoff）；
+    // 工具清单 = 行政助手 20 个工具（status + mail 6 + wechat 6 + qq 6 + memory_handoff）；
     // 必须与预期集合完全一致：不允许清单外工具、不允许重名、不允许缺失。
     const names = tools?.map((tool) => tool.name) ?? [];
     const expectedToolNames = [
@@ -197,6 +197,12 @@ describe('stdio MCP 冒烟（源码经 tsx 启动）', () => {
       'wechat_export',
       'wechat_note',
       'wechat_chat_import',
+      'qq_archive',
+      'qq_list',
+      'qq_export',
+      'qq_delete',
+      'qq_note',
+      'qq_chat_import',
       'memory_handoff',
     ];
     expect([...names].sort()).toEqual([...expectedToolNames].sort());

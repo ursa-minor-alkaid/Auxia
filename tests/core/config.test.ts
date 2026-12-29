@@ -378,6 +378,56 @@ describe('config 加载与校验', () => {
     }
   });
 
+  it('qq 段可选：缺省时使用 { sourceDirs: [] }，合法字段保留、非法字段拒绝', () => {
+    const dir = tempDir();
+    const configPath = join(dir, 'config.json');
+    const base = validConfig(join(dir, 'inbox'));
+    const load = () => loadConfig({ AA_CONFIG: configPath, AA_HOME: join(dir, 'home') });
+
+    // 旧配置没有 qq 段仍然通过，并补默认值。
+    writeJson(configPath, base);
+    const legacy = load();
+    expect(legacy.configured).toBe(true);
+    expect(legacy.qq).toEqual({ sourceDirs: [] });
+
+    writeJson(configPath, {
+      ...base,
+      qq: {
+        sourceDirs: ['D:/qq/file'],
+        backupPolicy: { lookbackDays: 0, allowedExtensions: ['.pdf', '.JPG'] },
+        excludedDirs: ['CustomDir'],
+      },
+    });
+    const ok = load();
+    expect(ok.configured).toBe(true);
+    expect(ok.qq).toEqual({
+      sourceDirs: ['D:/qq/file'],
+      backupPolicy: { lookbackDays: 0, allowedExtensions: ['.pdf', '.JPG'] },
+      excludedDirs: ['CustomDir'],
+    });
+
+    const invalidCases: Array<[unknown, string]> = [
+      ['yes', 'qq'],
+      [{ sourceDirs: 'D:/qq' }, 'sourceDirs'],
+      [{ sourceDirs: [123] }, 'sourceDirs'],
+      [{ sourceDirs: [], excludedDirs: [''] }, 'excludedDirs'],
+      [{ sourceDirs: [], excludedDirs: 'x' }, 'excludedDirs'],
+      [{ sourceDirs: [], backupPolicy: [] }, 'backupPolicy'],
+      [{ sourceDirs: [], backupPolicy: { lookbackDays: -1 } }, 'lookbackDays'],
+      [{ sourceDirs: [], backupPolicy: { lookbackDays: 1.5 } }, 'lookbackDays'],
+      [{ sourceDirs: [], backupPolicy: { allowedExtensions: [] } }, 'allowedExtensions'],
+      [{ sourceDirs: [], backupPolicy: { allowedExtensions: ['pdf'] } }, 'allowedExtensions'],
+      [{ sourceDirs: [], backupPolicy: { allowedExtensions: ['.p!df'] } }, 'allowedExtensions'],
+      [{ sourceDirs: [], backupPolicy: { allowedExtensions: [1] } }, 'allowedExtensions'],
+    ];
+    for (const [qq, keyword] of invalidCases) {
+      writeJson(configPath, { ...base, qq });
+      const bad = load();
+      expect(bad.configured).toBe(false);
+      expect(bad.error).toContain(keyword);
+    }
+  });
+
   it('memoryProjectRoot 与 memory.proposalTtlHours 校验', () => {
     const dir = tempDir();
     const configPath = join(dir, 'config.json');
