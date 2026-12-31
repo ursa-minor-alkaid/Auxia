@@ -41,8 +41,14 @@ export const MEMORY_WRITE_MAX_ITEMS = 20;
 export const MEMORY_ENTRY_MODES = ['add', 'update', 'delete'] as const;
 export type MemoryEntryMode = (typeof MEMORY_ENTRY_MODES)[number];
 
-/** 项目命名空间参数 project 的最大长度。 */
-export const MEMORY_PROJECT_NAME_MAX_CHARS = 100;
+/** 当前项目身份的来源：环境变量 / MCP roots / 当前工作目录 / 显式 project 参数兜底。 */
+export type ProjectSource = 'env' | 'roots' | 'cwd' | 'argument';
+
+/** 当前项目身份：项目根绝对路径 + 判定来源。 */
+export interface ProjectIdentity {
+  root: string;
+  source: ProjectSource;
+}
 
 /** 通过校验后的新增 / 更新条目。 */
 export interface NormalizedAddMemoryItem {
@@ -106,6 +112,10 @@ export interface MemoryToolCtx {
   guard: Guard;
   configState: ConfigState;
   env: NodeJS.ProcessEnv;
+  /** 可选：MCP roots 提供者（stdio server 绑定 server.server.listRoots；测试可注入桩函数）。 */
+  listRoots?: () => Promise<Array<{ uri: string }>>;
+  /** 可选：当前工作目录提供者（默认 process.cwd()；测试可注入）。 */
+  getCwd?: () => string;
 }
 
 export interface ToolDef {

@@ -47,7 +47,6 @@ import {
   MEMORY_CONTENT_MAX_CHARS,
   MEMORY_ENTRY_MODES,
   MEMORY_ENTRY_TYPES,
-  MEMORY_PROJECT_NAME_MAX_CHARS,
   MEMORY_SOURCE_TYPES,
   MEMORY_TITLE_MAX_CHARS,
   MEMORY_WRITE_MAX_ITEMS,
@@ -63,7 +62,13 @@ import {
   type MemoryTrust,
   type NormalizedAddMemoryItem,
   type NormalizedDeleteMemoryItem,
+  type ProjectIdentity,
 } from './types.js';
+import {
+  projectRootSlug,
+  ProjectResolutionError,
+  resolveProjectIdentity,
+} from './project.js';
 
 export class MemoryError extends Error {
   readonly code: string;
@@ -95,50 +100,58 @@ function layerFromBase(scope: MemoryScope, base: string): MemoryLayer {
 export interface MemoryLayers {
   global: MemoryLayer;
   project: MemoryLayer | null;
-  projectName: string | null;
-}
-
-function parseProjectArg(rawProject: unknown): string | undefined {
-  if (rawProject === undefined || rawProject === null) return undefined;
-  if (typeof rawProject !== 'string') {
-    throw new MemoryError('project 必须是子项目目录名（字符串）');
-  }
-  const value = rawProject.trim();
-  if (value === '') throw new MemoryError('project 不能为空');
-  if (Array.from(value).length > MEMORY_PROJECT_NAME_MAX_CHARS) {
-    throw new MemoryError(`project 过长（上限 ${MEMORY_PROJECT_NAME_MAX_CHARS} 字符）`);
-  }
-  if (/[\\/]/.test(value) || value.includes('..') || /[\r\n\u0000]/.test(value)) {
-    throw new MemoryError('project 非法：不能包含路径分隔符、.. 或控制字符');
-  }
-  return value;
+  currentProject: ProjectIdentity | null;
+  projectReason: string | null;
 }
 
 function isInsideDir(target: string, dir: string): boolean {
   const resolvedTarget = resolve(target);
   const resolvedDir = resolve(dir);
-  return resolvedTarget === resolvedDir || resolvedTarget.startsWith(`${resolvedDir}${sep}`);
+  const prefix = resolvedDir.endsWith(sep) ? resolvedDir : `${resolvedDir}${sep}`;
+  return resolvedTarget === resolvedDir || resolvedTarget.startsWith(prefix);
 }
 
-function resolveProjectBase(ctx: MemoryToolCtx, projectName?: string): string | null {
-  const rootRaw = ctx.config.projectRoot?.trim();
-  if (!rootRaw) return null;
-  const root = expandHome(rootRaw);
-  const base = projectName
-    ? join(root, projectName, ctx.config.projectSubdir)
-    : join(root, ctx.config.projectSubdir);
-  if (!isInsideDir(base, root)) {
-    throw new MemoryError('项目记忆层路径越出 projectRoot，已拒绝');
-  }
-  return base;
+/** 项目记忆层不可用时的统一文案：说明如何提供当前项目。 */
+export function projectUnavailableMessage(reason: string | null): string {
+  const detail = reason ? `（${reason}）` : '';
+  return `当前项目无法确定，项目记忆层不可用${detail}：请设置环境变量 MEMORY_PROJECT_ROOT、由宿主通过 MCP roots 提供项目根，或显式传入 project 参数（当前项目根路径）。`;
 }
 
-export function resolveMemoryLayers(ctx: MemoryToolCtx, rawProject?: unknown): MemoryLayers {
-  const projectName = parseProjectArg(rawProject);
+export async function resolveMemoryLayers(
+  ctx: MemoryToolCtx,
+  rawProject?: unknown,
+): Promise<MemoryLayers> {
   const globalLayer = layerFromBase('global', ctx.config.globalDir);
-  const projectBase = resolveProjectBase(ctx, projectName);
-  const projectLayer = projectBase ? layerFromBase('project', projectBase) : null;
-  return { global: globalLayer, project: projectLayer, projectName: projectName ?? null };
+  let project: ProjectIdentity | null = null;
+  let projectReason: string | null = null;
+  try {
+    const resolution = await resolveProjectIdentity(ctx, rawProject);
+    project = resolution.project;
+    projectReason = resolution.reason;
+  } catch (err) {
+    if (err instanceof ProjectResolutionError) throw new MemoryError(err.message, err.code);
+    throw err;
+  }
+  let projectLayer: MemoryLayer | null = null;
+  if (project) {
+    const base = join(project.root, ctx.config.projectSubdir);
+    if (!isInsideDir(base, project.root)) {
+      throw new MemoryError('项目记忆层路径越出当前项目根，已拒绝');
+    }
+    projectLayer = layerFromBase('project', base);
+  }
+  return { global: globalLayer, project: projectLayer, currentProject: project, projectReason };
+}
+
+/** 项目层首次写入时补 `.gitignore`（内容一行 `*`，仅当文件不存在时创建，不覆盖已有文件）。 */
+function ensureProjectLayerInit(base: string): void {
+  const gitignorePath = join(base, '.gitignore');
+  if (existsSync(gitignorePath)) return;
+  try {
+    writeFileSync(gitignorePath, '*\n', { encoding: 'utf8', flag: 'wx' });
+  } catch {
+    // 并发创建或写入失败不阻断主流程
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -162,9 +175,13 @@ function isUnattendedError(err: unknown): boolean {
   );
 }
 
+/** 项目身份解析 / 校验失败：直接报错且不落任何文件（含审计），保持零落盘。 */
+const ZERO_WRITE_ERROR_CODES = new Set(['project_unavailable', 'project_invalid', 'project_mismatch']);
+
 function auditFailure(ctx: MemoryToolCtx, action: string, target: string, err: unknown): void {
   const message = ctx.guard.redact(err instanceof Error ? err.message : String(err));
   const code = err instanceof MemoryError ? err.code : '';
+  if (ZERO_WRITE_ERROR_CODES.has(code)) return;
   const result =
     code === 'limit_exceeded'
       ? 'limit_exceeded'
@@ -258,22 +275,27 @@ function formatTrashStamp(nowMs: number): string {
   );
 }
 
-/** 把被删文件移到 `<globalDir>/.trash/<时间戳>-<文件名>`；返回回收站路径（文件不存在时返回 null）。 */
+/**
+ * 把被删文件移到 `<globalDir>/.trash/<时间戳>-<项目根 slug>-<文件名>`；返回回收站路径（文件不存在时返回 null）。
+ * 没有当前项目时不加项目根前缀。
+ */
 function moveToTrash(
   globalDir: string,
   filePath: string,
   nowMs: number,
   usedTargets: Set<string>,
+  projectSlug?: string,
 ): string | null {
   if (!existsSync(filePath)) return null;
   const trashDir = join(globalDir, MEMORY_TRASH_DIR);
   mkdirSync(trashDir, { recursive: true });
   const fileName = basename(filePath);
   const stamp = formatTrashStamp(nowMs);
-  let target = join(trashDir, `${stamp}-${fileName}`);
+  const slugPart = projectSlug ? `${projectSlug}-` : '';
+  let target = join(trashDir, `${stamp}-${slugPart}${fileName}`);
   let counter = 2;
   while (usedTargets.has(target) || existsSync(target)) {
-    target = join(trashDir, `${stamp}-${counter}-${fileName}`);
+    target = join(trashDir, `${stamp}-${counter}-${slugPart}${fileName}`);
     counter += 1;
   }
   usedTargets.add(target);
@@ -472,6 +494,7 @@ function validateIsoField(
 function normalizeScope(
   raw: unknown,
   projectAvailable: boolean,
+  projectReason: string | null,
   index: number,
 ): MemoryScope {
   if (raw === undefined || raw === null || raw === '') return 'global';
@@ -483,7 +506,8 @@ function normalizeScope(
   else throw new MemoryError(`条目[${index}] 的 scope 非法："${collapseSingleLine(raw, 20)}"；只允许 global 或 project`);
   if (scope === 'project' && !projectAvailable) {
     throw new MemoryError(
-      `条目[${index}] 指定了 project 作用域，但未配置 projectRoot，项目记忆层不可用`,
+      `条目[${index}] 指定了 project 作用域，但${projectUnavailableMessage(projectReason)}`,
+      'project_unavailable',
     );
   }
   return scope;
@@ -495,6 +519,7 @@ function normalizeMemoryItem(
   index: number,
   mode: 'add' | 'update',
   projectAvailable: boolean,
+  projectReason: string | null,
 ): NormalizedAddMemoryItem {
   const contentRaw = firstString(raw, ['content', 'text', 'body', 'summary', 'value']);
   if (contentRaw === undefined || contentRaw.trim() === '') {
@@ -538,7 +563,7 @@ function normalizeMemoryItem(
   const updatedAt = validateIsoField(raw.updated_at ?? raw.updatedAt, 'updated_at', index);
   const expiresAt = validateIsoField(raw.expires_at ?? raw.expiresAt, 'expires_at', index);
 
-  const scope = normalizeScope(raw.scope ?? raw.layer, projectAvailable, index);
+  const scope = normalizeScope(raw.scope ?? raw.layer, projectAvailable, projectReason, index);
 
   let requestedTopic: string | undefined;
   const topicRaw = firstString(raw, ['topic']);
@@ -890,12 +915,14 @@ function parseScopeArg(raw: unknown): MemoryScope | undefined {
 }
 
 function scopedLayers(
-  layers: { global: MemoryLayer; project: MemoryLayer | null },
+  layers: { global: MemoryLayer; project: MemoryLayer | null; projectReason: string | null },
   scope: MemoryScope | undefined,
 ): MemoryLayer[] {
   if (scope === 'global') return [layers.global];
   if (scope === 'project') {
-    if (!layers.project) throw new MemoryError('项目记忆层不可用（未配置 projectRoot）');
+    if (!layers.project) {
+      throw new MemoryError(projectUnavailableMessage(layers.projectReason), 'project_unavailable');
+    }
     return [layers.project];
   }
   return layers.project ? [layers.global, layers.project] : [layers.global];
@@ -1015,11 +1042,12 @@ function resolveExistingTopic(
 function executeWrite(
   ctx: MemoryToolCtx,
   rawItems: UnknownRecord[],
-  rawProject: unknown,
+  layers: MemoryLayers,
 ): Record<string, unknown> {
-  const layers = resolveMemoryLayers(ctx, rawProject);
   const limits = resolveMemoryLimits(ctx.config.memory);
   const projectAvailable = layers.project !== null;
+  const projectReason = layers.projectReason;
+  const trashSlug = layers.currentProject ? projectRootSlug(layers.currentProject.root) : undefined;
   const works = new Map<string, LayerWork>();
   const getWork = (layer: MemoryLayer): LayerWork => {
     const key = resolve(layer.base);
@@ -1037,7 +1065,7 @@ function executeWrite(
     const mode = normalizeModeArg(raw.mode, index);
 
     if (mode === 'delete') {
-      const scope = normalizeScope(raw.scope ?? raw.layer, projectAvailable, index);
+      const scope = normalizeScope(raw.scope ?? raw.layer, projectAvailable, projectReason, index);
       const layer = scope === 'global' ? layers.global : (layers.project as MemoryLayer);
       const work = getWork(layer);
       const identifier = targetIdentifierOf(raw, index);
@@ -1074,7 +1102,7 @@ function executeWrite(
       continue;
     }
 
-    const item = normalizeMemoryItem(ctx, raw, index, mode, projectAvailable);
+    const item = normalizeMemoryItem(ctx, raw, index, mode, projectAvailable, projectReason);
     const layer = item.scope === 'global' ? layers.global : (layers.project as MemoryLayer);
     const work = getWork(layer);
 
@@ -1198,11 +1226,13 @@ function executeWrite(
   for (const work of works.values()) {
     mkdirSync(work.layer.topicsDir, { recursive: true });
     mkdirSync(work.layer.sourcesDir, { recursive: true });
+    if (work.layer.scope === 'project') ensureProjectLayerInit(work.layer.base);
   }
 
   for (const op of ops) {
     const scope = op.layer.scope;
     const indexPath = op.layer.indexPath;
+    const opTrashSlug = scope === 'project' ? trashSlug : undefined;
     if (op.kind === 'add') {
       writeFileSync(
         op.topicPath,
@@ -1296,7 +1326,13 @@ function executeWrite(
       }
       let sourcePointerTrashPath: string | null = null;
       if (op.trashSourcePointer) {
-        sourcePointerTrashPath = moveToTrash(ctx.config.globalDir, op.trashSourcePointer, nowMs, usedTrash);
+        sourcePointerTrashPath = moveToTrash(
+          ctx.config.globalDir,
+          op.trashSourcePointer,
+          nowMs,
+          usedTrash,
+          opTrashSlug,
+        );
         if (sourcePointerTrashPath) trashed.push(sourcePointerTrashPath);
       }
       updatedCount += 1;
@@ -1328,11 +1364,23 @@ function executeWrite(
         detail: `mode=update; id=${op.id}; scope=${scope}; type=${op.item.type}; expires_at=${op.item.expiresAt}; trust=${trust}`,
       });
     } else {
-      const trashPath = moveToTrash(ctx.config.globalDir, op.topicPath, nowMs, usedTrash);
+      const trashPath = moveToTrash(
+        ctx.config.globalDir,
+        op.topicPath,
+        nowMs,
+        usedTrash,
+        opTrashSlug,
+      );
       if (trashPath) trashed.push(trashPath);
       let sourcePointerTrashPath: string | null = null;
       if (op.trashSourcePointer) {
-        sourcePointerTrashPath = moveToTrash(ctx.config.globalDir, op.trashSourcePointer, nowMs, usedTrash);
+        sourcePointerTrashPath = moveToTrash(
+          ctx.config.globalDir,
+          op.trashSourcePointer,
+          nowMs,
+          usedTrash,
+          opTrashSlug,
+        );
         if (sourcePointerTrashPath) trashed.push(sourcePointerTrashPath);
       }
       deletedCount += 1;
@@ -1392,7 +1440,16 @@ export interface WriteMemoryInput {
   project?: unknown;
 }
 
-export function writeMemory(ctx: MemoryToolCtx, args: WriteMemoryInput): Record<string, unknown> {
+function isProjectScopeRequest(raw: unknown): boolean {
+  if (typeof raw !== 'string') return false;
+  const key = raw.trim().toLowerCase();
+  return key === 'project' || key === '项目';
+}
+
+export async function writeMemory(
+  ctx: MemoryToolCtx,
+  args: WriteMemoryInput,
+): Promise<Record<string, unknown>> {
   const target =
     typeof args.project === 'string' && args.project.trim() !== '' ? args.project.trim() : 'global';
   try {
@@ -1401,7 +1458,17 @@ export function writeMemory(ctx: MemoryToolCtx, args: WriteMemoryInput): Record<
       (raw) => typeof raw.mode === 'string' && raw.mode.trim().toLowerCase() === 'delete',
     );
     if (wantsDelete) ctx.guard.denyIfUnattended('memory_write:delete');
-    return withMemoryLock(ctx.config.globalDir, () => executeWrite(ctx, rawItems, args.project));
+    const layers = await resolveMemoryLayers(ctx, args.project);
+    const needsProject = rawItems.some((raw) =>
+      isProjectScopeRequest(raw.scope ?? raw.layer),
+    );
+    if (needsProject && !layers.project) {
+      throw new MemoryError(
+        projectUnavailableMessage(layers.projectReason),
+        'project_unavailable',
+      );
+    }
+    return withMemoryLock(ctx.config.globalDir, () => executeWrite(ctx, rawItems, layers));
   } catch (err) {
     if (isUnattendedError(err)) throw err;
     auditFailure(ctx, 'memory_write', target, err);
@@ -1627,10 +1694,9 @@ function planCompactLayer(layer: MemoryLayer, now: Date, nowMs: number): Compact
 
 function executeCompact(
   ctx: MemoryToolCtx,
+  layers: MemoryLayers,
   scope: MemoryScope | undefined,
-  rawProject: unknown,
 ): Record<string, unknown> {
-  const layers = resolveMemoryLayers(ctx, rawProject);
   const available = scopedLayers(layers, scope);
   const now = new Date();
   const nowMs = now.getTime();
@@ -1641,11 +1707,13 @@ function executeCompact(
   }
   const scannedScopes = available.map((layer) => layer.scope);
   const limits = resolveMemoryLimits(ctx.config.memory);
+  const currentProjectRoot = layers.currentProject?.root ?? null;
+  const trashSlug = layers.currentProject ? projectRootSlug(layers.currentProject.root) : undefined;
 
   if (plans.length === 0) {
     auditSafely(ctx, {
       action: 'memory_compact',
-      target: layers.projectName ?? 'global',
+      target: currentProjectRoot ?? 'global',
       result: 'ok',
       detail: 'nothing_to_compact',
     });
@@ -1654,7 +1722,8 @@ function executeCompact(
       updatedCount: 0,
       deletedCount: 0,
       scannedScopes,
-      project: layers.projectName,
+      project: currentProjectRoot,
+      currentProject: layers.currentProject,
       trashed: [],
       entries: [],
       note: '没有需要压缩的条目（未发现过期条目或旧逻辑重复条目）。',
@@ -1669,9 +1738,13 @@ function executeCompact(
   const nowIso = now.toISOString();
 
   for (const plan of plans) {
+    const planTrashSlug = plan.layer.scope === 'project' ? trashSlug : undefined;
     if (plan.ops.some((op) => op.kind === 'update')) {
       mkdirSync(plan.layer.topicsDir, { recursive: true });
       mkdirSync(plan.layer.sourcesDir, { recursive: true });
+    }
+    if (plan.layer.scope === 'project' && plan.ops.length > 0) {
+      ensureProjectLayerInit(plan.layer.base);
     }
     for (const op of plan.ops) {
       if (op.kind === 'update') {
@@ -1713,6 +1786,7 @@ function executeCompact(
             op.trashSourcePointer,
             nowMs,
             usedTrash,
+            planTrashSlug,
           );
           if (sourcePointerTrashPath) trashed.push(sourcePointerTrashPath);
         }
@@ -1740,7 +1814,13 @@ function executeCompact(
           detail: `compact=dedup-update; id=${op.id}; scope=${plan.layer.scope}`,
         });
       } else {
-        const trashPath = moveToTrash(ctx.config.globalDir, op.topicPath, nowMs, usedTrash);
+        const trashPath = moveToTrash(
+          ctx.config.globalDir,
+          op.topicPath,
+          nowMs,
+          usedTrash,
+          planTrashSlug,
+        );
         if (trashPath) trashed.push(trashPath);
         let sourcePointerTrashPath: string | null = null;
         if (op.trashSourcePointer) {
@@ -1749,6 +1829,7 @@ function executeCompact(
             op.trashSourcePointer,
             nowMs,
             usedTrash,
+            planTrashSlug,
           );
           if (sourcePointerTrashPath) trashed.push(sourcePointerTrashPath);
         }
@@ -1785,7 +1866,8 @@ function executeCompact(
     updatedCount,
     deletedCount,
     scannedScopes,
-    project: layers.projectName,
+    project: currentProjectRoot,
+    currentProject: layers.currentProject,
     trashed,
     entries,
     metrics: {
@@ -1796,18 +1878,21 @@ function executeCompact(
   };
 }
 
-export function compactMemory(
+export async function compactMemory(
   ctx: MemoryToolCtx,
   rawScope?: unknown,
   rawProject?: unknown,
-): Record<string, unknown> {
+): Promise<Record<string, unknown>> {
   // 红线：无人值守本地拒绝（并写审计），必须发生在任何落盘之前。
   ctx.guard.denyIfUnattended('memory_compact');
   const target =
     typeof rawProject === 'string' && rawProject.trim() !== '' ? rawProject.trim() : 'global';
   try {
     const scope = parseScopeArg(rawScope);
-    return withMemoryLock(ctx.config.globalDir, () => executeCompact(ctx, scope, rawProject));
+    const layers = await resolveMemoryLayers(ctx, rawProject);
+    // 在获取锁 / 创建任何目录前校验 scope=project 是否可用。
+    scopedLayers(layers, scope);
+    return withMemoryLock(ctx.config.globalDir, () => executeCompact(ctx, layers, scope));
   } catch (err) {
     if (isUnattendedError(err)) throw err;
     auditFailure(ctx, 'memory_compact', target, err);
@@ -1825,6 +1910,7 @@ const shownNoticeKeys = new Set<string>();
 interface NoticeState {
   legacyHintShown?: boolean;
   pendingHintShown?: boolean;
+  projectLayerHintShown?: boolean;
 }
 
 function noticeStatePath(ctx: MemoryToolCtx): string {
@@ -1838,6 +1924,7 @@ function readNoticeState(ctx: MemoryToolCtx): NoticeState {
       return {
         legacyHintShown: parsed.legacyHintShown === true,
         pendingHintShown: parsed.pendingHintShown === true,
+        projectLayerHintShown: parsed.projectLayerHintShown === true,
       };
     }
   } catch {
@@ -1899,12 +1986,52 @@ function collectOneTimeNotices(ctx: MemoryToolCtx): string[] {
     changed = true;
   }
 
+  // 旧项目层目录（<projectRoot>/<projectSubdir> 或 <projectRoot>/*/<projectSubdir> 且含 INDEX.md，
+  // 同时兼容旧默认目录名 memory）：只提示，不迁移/不删除/不修改。
+  const oldProjectDirs: string[] = [];
+  if (projectRoot) {
+    const root = expandHome(projectRoot);
+    const candidateSubdirs = Array.from(new Set([ctx.config.projectSubdir, 'memory']));
+    for (const subdir of candidateSubdirs) {
+      const direct = join(root, subdir);
+      if (existsSync(join(direct, 'INDEX.md'))) oldProjectDirs.push(direct);
+      try {
+        const entries = readdirSync(root, { withFileTypes: true }).sort((a, b) =>
+          a.name.localeCompare(b.name),
+        );
+        for (const entry of entries) {
+          if (!entry.isDirectory()) continue;
+          const candidate = join(root, entry.name, subdir);
+          if (existsSync(join(candidate, 'INDEX.md'))) oldProjectDirs.push(candidate);
+        }
+      } catch {
+        // root 不存在或不可读
+      }
+    }
+  }
+  const projectLayerKey = `legacyProjectLayer|${projectRoot ?? ''}|${ctx.config.projectSubdir}`;
+  if (
+    !state.projectLayerHintShown &&
+    !shownNoticeKeys.has(projectLayerKey) &&
+    oldProjectDirs.length > 0
+  ) {
+    notices.push(
+      `旧项目层记忆未自动迁移：检测到旧目录 ${oldProjectDirs.join('、')}；本版本不迁移、不删除、不修改，如需沿用请手工处理。`,
+    );
+    state.projectLayerHintShown = true;
+    shownNoticeKeys.add(projectLayerKey);
+    changed = true;
+  }
+
   if (changed) writeNoticeState(ctx, state);
   return notices;
 }
 
-export function getMemoryIndex(ctx: MemoryToolCtx, rawProject?: unknown): Record<string, unknown> {
-  const layers = resolveMemoryLayers(ctx, rawProject);
+export async function getMemoryIndex(
+  ctx: MemoryToolCtx,
+  rawProject?: unknown,
+): Promise<Record<string, unknown>> {
+  const layers = await resolveMemoryLayers(ctx, rawProject);
   const limits = resolveMemoryLimits(ctx.config.memory);
   const now = new Date();
   const evaluation = evaluateMemoryLimits(layers, limits);
@@ -1918,20 +2045,23 @@ export function getMemoryIndex(ctx: MemoryToolCtx, rawProject?: unknown): Record
     content: globalContent.content,
     ...evaluation.global,
   };
+  const currentProjectRoot = layers.currentProject?.root ?? null;
   const projectView = layers.project
     ? {
         scope: 'project' as const,
-        project: layers.projectName,
+        project: currentProjectRoot,
         base: layers.project.base,
         available: true,
+        reason: null,
         content: projectContent?.content ?? '',
         ...(evaluation.project as MemoryIndexMetrics),
       }
     : {
         scope: 'project' as const,
-        project: layers.projectName,
+        project: null,
         base: null,
         available: false,
+        reason: layers.projectReason,
         content: '',
         ...emptyIndexMetrics(null, limits),
       };
@@ -1947,13 +2077,14 @@ export function getMemoryIndex(ctx: MemoryToolCtx, rawProject?: unknown): Record
 
   const notices = collectOneTimeNotices(ctx);
   const warnings: string[] = [...notices];
-  if (!layers.project) warnings.push('未配置 projectRoot，项目记忆层不可用（仅返回全局记忆）');
+  if (!layers.project) warnings.push(projectUnavailableMessage(layers.projectReason));
   if (!globalView.exists) warnings.push('全局 INDEX.md 尚不存在（尚无落盘记忆）');
   if (layers.project && !projectView.exists) warnings.push('项目 INDEX.md 尚不存在（尚无项目补充记忆）');
   if (ctx.configState.reloadError) warnings.push(`配置未生效：${ctx.configState.reloadError}`);
 
   return {
-    projectName: layers.projectName,
+    currentProject: layers.currentProject,
+    currentProjectReason: layers.projectReason,
     global: globalView,
     project: projectView,
     combined: evaluation.combined,
@@ -1999,13 +2130,13 @@ function matchParsedFile(
     .map((file) => ({ file, matchedBy: 'prefix' }))[0];
 }
 
-export function readMemory(
+export async function readMemory(
   ctx: MemoryToolCtx,
   rawTopic: unknown,
   rawScope?: unknown,
   rawIncludeExpired?: unknown,
   rawProject?: unknown,
-): Record<string, unknown> {
+): Promise<Record<string, unknown>> {
   if (typeof rawTopic !== 'string' || rawTopic.trim() === '') {
     throw new MemoryError('memory_read 需要 topic 参数（主题名、主题 id 或 topics/ 下的文件名）');
   }
@@ -2013,7 +2144,7 @@ export function readMemory(
   const scope = parseScopeArg(rawScope);
   const includeExpired = rawIncludeExpired === true;
   const now = new Date();
-  const layers = resolveMemoryLayers(ctx, rawProject);
+  const layers = await resolveMemoryLayers(ctx, rawProject);
   const available = scopedLayers(layers, scope);
 
   // 允许直接传入记忆目录内的绝对路径。
@@ -2131,14 +2262,14 @@ function makeSnippet(text: string, terms: string[], maxChars = 120): string {
   return `${prefix}${slice}${suffix}`;
 }
 
-export function searchMemory(
+export async function searchMemory(
   ctx: MemoryToolCtx,
   rawQuery: unknown,
   rawScope?: unknown,
   rawLimit?: unknown,
   rawIncludeExpired?: unknown,
   rawProject?: unknown,
-): Record<string, unknown> {
+): Promise<Record<string, unknown>> {
   if (typeof rawQuery !== 'string' || rawQuery.trim() === '') {
     throw new MemoryError('memory_search 需要非空 query 参数');
   }
@@ -2156,7 +2287,7 @@ export function searchMemory(
     return terms.every((term) => lower.includes(term));
   };
 
-  const layers = resolveMemoryLayers(ctx, rawProject);
+  const layers = await resolveMemoryLayers(ctx, rawProject);
   const available = scopedLayers(layers, scope);
   const hits: Array<Record<string, unknown>> = [];
   const seenTopicPaths = new Set<string>();

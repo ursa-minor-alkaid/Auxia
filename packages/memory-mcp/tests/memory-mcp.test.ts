@@ -10,7 +10,8 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join, parse, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 import { loadConfig } from '../src/config.js';
 import { buildTopicFile, parseFrontmatter } from '../src/metrics.js';
@@ -147,6 +148,17 @@ describe('memory-mcp', () => {
     return testEnv;
   }
 
+  /** 以指定项目根重建 ctx（经 MEMORY_PROJECT_ROOT 注入，不修改 process.env）。 */
+  function projectContext(
+    testEnv: TestEnv,
+    dir: string,
+    extra: Partial<MemoryToolCtx> = {},
+  ): { ctx: MemoryToolCtx; tools: Map<string, ToolDef> } {
+    const ctx = createMemoryContext({ ...testEnv.env, MEMORY_PROJECT_ROOT: dir });
+    Object.assign(ctx, extra);
+    return { ctx, tools: buildTools(ctx) };
+  }
+
   afterEach(() => {
     for (const cleanup of cleanups.splice(0)) cleanup();
   });
@@ -162,7 +174,12 @@ describe('memory-mcp', () => {
     ]);
     for (const [name, tool] of tools) {
       expect(tool.inputSchema.type, `${name} 应为 object schema`).toBe('object');
-      expect((tool.inputSchema as any).properties?.project, `${name} 应暴露 project`).toBeDefined();
+      const projectProp = (tool.inputSchema as any).properties?.project;
+      expect(projectProp, `${name} 应暴露 project`).toBeDefined();
+      // project 只接受当前项目根路径：不再限目录名长度，也不限制路径分隔符。
+      expect(projectProp.maxLength).toBeUndefined();
+      expect(projectProp.minLength).toBeUndefined();
+      expect(String(projectProp.description)).toContain('路径');
     }
     expect(tools.has('memory_propose')).toBe(false);
     expect(tools.has('memory_commit')).toBe(false);
@@ -179,6 +196,9 @@ describe('memory-mcp', () => {
     expect(compactDesc).toContain('无人值守');
     expect(tools.get('memory_read')?.description).toContain('trust');
     expect(tools.get('memory_index')?.description).toContain('pending');
+    expect(tools.get('memory_index')?.description).toContain(
+      '项目记忆只属于当前项目，全局记忆跨项目共用',
+    );
   });
 
   it('memory_write add：落盘 topic / INDEX / sources，信任标记与审计正确，不回传全文', async () => {
@@ -542,24 +562,27 @@ describe('memory-mcp', () => {
     });
     expect(single.isError).toBe(false);
 
-    // 合计口径：全局 150 行 + 项目 151 行各不超限，但合计 301 行超出 300。
+    // 合计口径：全局 150 行 + 当前项目 151 行各不超限，但合计 301 行超出 300。
     const env = makeTestEnv();
     cleanups.push(env.cleanup);
-    const projectBase = join(env.projectRoot, 'A', 'memory');
+    const projectDir = join(env.root, 'projects', 'A');
+    const projectBase = join(projectDir, '.memory');
     mkdirSync(env.globalDir, { recursive: true });
     mkdirSync(projectBase, { recursive: true });
     writeFileSync(join(env.globalDir, 'INDEX.md'), indexNoteLines(150), 'utf8');
     writeFileSync(join(projectBase, 'INDEX.md'), indexNoteLines(151), 'utf8');
+    const projectEnv: NodeJS.ProcessEnv = { ...env.env, MEMORY_PROJECT_ROOT: projectDir };
+    const projectCtx = createMemoryContext(projectEnv);
+    const projectTools = buildTools(projectCtx);
 
-    const probe = await call(env.tools, env.ctx, 'memory_index', { project: 'A' });
+    const probe = await call(projectTools, projectCtx, 'memory_index', {});
     expect(probe.json?.global?.withinLimits).toBe(true);
     expect(probe.json?.project?.withinLimits).toBe(true);
     expect(probe.json?.combined?.withinLimits).toBe(false);
     expect(probe.json?.needsCompaction).toBe(true);
     expect((probe.json?.compactionReasons as string[]).join('\n')).toContain('合计');
 
-    const p = await call(env.tools, env.ctx, 'memory_write', {
-      project: 'A',
+    const p = await call(projectTools, projectCtx, 'memory_write', {
       items: [
         validItem({
           title: '项目条目',
@@ -709,15 +732,22 @@ describe('memory-mcp', () => {
     ).toBe(true);
   });
 
-  it('project 命名空间隔离与各命名空间独立配额', async () => {
-    // 默认硬上限 300 行：Wk420 预置 299 行备注，写入 1 条恰好占满 300 行，再写一条将超出。
-    const { tools, ctx, globalDir, projectRoot } = setup();
-    const baseOf = (project: string): string => join(projectRoot, project, 'memory');
-    mkdirSync(baseOf('Wk420'), { recursive: true });
-    writeFileSync(join(baseOf('Wk420'), 'INDEX.md'), indexNoteLines(299), 'utf8');
+  it('两个项目根互不可见（项目记忆只属于当前项目），全局跨项目共用且配额各自独立', async () => {
+    const env = setup();
+    const projectA = join(env.root, 'projects', 'projA');
+    const projectB = join(env.root, 'projects', 'projB');
+    mkdirSync(projectA, { recursive: true });
+    mkdirSync(projectB, { recursive: true });
+    const baseOf = (dir: string): string => join(dir, '.memory');
+    mkdirSync(baseOf(projectA), { recursive: true });
+    mkdirSync(baseOf(projectB), { recursive: true });
+    // 默认硬上限 300 行：projA 预置 299 行备注，写入 1 条恰好占满 300 行，再写一条将超出。
+    writeFileSync(join(baseOf(projectA), 'INDEX.md'), indexNoteLines(299), 'utf8');
 
-    const a1 = await call(tools, ctx, 'memory_write', {
-      project: 'Wk420',
+    const A = projectContext(env, projectA);
+    const B = projectContext(env, projectB);
+
+    const a1 = await call(A.tools, A.ctx, 'memory_write', {
       items: [
         validItem({
           title: 'A 项目条目',
@@ -728,12 +758,11 @@ describe('memory-mcp', () => {
       ],
     });
     expect(a1.isError).toBe(false);
-    const aPath = join(baseOf('Wk420'), 'topics', 'shared-topic.md');
+    const aPath = join(baseOf(projectA), 'topics', 'shared-topic.md');
     expect(existsSync(aPath)).toBe(true);
 
     // A 占满自己配额（再写一条将超出项目层上限）。
-    const a2 = await call(tools, ctx, 'memory_write', {
-      project: 'Wk420',
+    const a2 = await call(A.tools, A.ctx, 'memory_write', {
       items: [
         validItem({
           title: 'A 第二条',
@@ -746,9 +775,8 @@ describe('memory-mcp', () => {
     expect(a2.isError).toBe(true);
     expect(a2.text).toContain('超过上限');
 
-    // B 命名空间不受 A 占用影响，独立计算配额。
-    const b1 = await call(tools, ctx, 'memory_write', {
-      project: 'Wk410',
+    // B 独立计算配额，不受 A 占用影响。
+    const b1 = await call(B.tools, B.ctx, 'memory_write', {
       items: [
         validItem({
           title: 'B 项目条目',
@@ -759,71 +787,419 @@ describe('memory-mcp', () => {
       ],
     });
     expect(b1.isError).toBe(false);
-    const bPath = join(baseOf('Wk410'), 'topics', 'shared-topic.md');
+    const bPath = join(baseOf(projectB), 'topics', 'shared-topic.md');
     expect(existsSync(bPath)).toBe(true);
+    const b2 = await call(B.tools, B.ctx, 'memory_write', {
+      items: [
+        validItem({
+          title: 'B 第二条',
+          content: 'beta-second',
+          scope: 'project',
+          topic: 'second-topic',
+        }),
+      ],
+    });
+    expect(b2.isError).toBe(false);
 
-    const readA = await call(tools, ctx, 'memory_read', {
+    // 项目 A 写 → A 读得到、B 读不到（B 的 project 层只看自己的目录）。
+    const readA = await call(A.tools, A.ctx, 'memory_read', {
       topic: 'shared-topic',
       scope: 'project',
-      project: 'Wk420',
     });
     expect(readA.isError).toBe(false);
     expect(readA.json?.content).toContain('alpha-marker');
     expect(readA.json?.path).toBe(aPath);
-    const readB = await call(tools, ctx, 'memory_read', {
+    const readB = await call(B.tools, B.ctx, 'memory_read', {
       topic: 'shared-topic',
       scope: 'project',
-      project: 'Wk410',
     });
+    expect(readB.isError).toBe(false);
     expect(readB.json?.content).toContain('beta-marker');
     expect(readB.json?.path).toBe(bPath);
-
-    const searchA = await call(tools, ctx, 'memory_search', {
-      query: 'alpha-marker',
+    const readSecondOnA = await call(A.tools, A.ctx, 'memory_read', {
+      topic: 'second-topic',
       scope: 'project',
-      project: 'Wk420',
     });
-    expect(searchA.json?.total).toBe(1);
-    const searchWrong = await call(tools, ctx, 'memory_search', {
+    expect(readSecondOnA.isError).toBe(true);
+
+    const searchWrong = await call(B.tools, B.ctx, 'memory_search', {
       query: 'alpha-marker',
       scope: 'project',
-      project: 'Wk410',
     });
     expect(searchWrong.json?.total).toBe(0);
+    const searchWrongA = await call(A.tools, A.ctx, 'memory_search', {
+      query: 'beta-marker',
+      scope: 'project',
+    });
+    expect(searchWrongA.json?.total).toBe(0);
 
-    const indexA = await call(tools, ctx, 'memory_index', { project: 'Wk420' });
-    expect(indexA.json?.projectName).toBe('Wk420');
-    expect(indexA.json?.project?.base).toBe(baseOf('Wk420'));
-    expect(indexA.json?.project?.withinLimits).toBe(true);
-    expect(indexA.json?.global?.exists).toBe(false);
-    expect(existsSync(join(globalDir, 'INDEX.md'))).toBe(false);
+    // 全局层跨项目共用：B 写全局，A、B 都能读到。
+    const globalWrite = await call(B.tools, B.ctx, 'memory_write', {
+      items: [validItem({ title: '全局条目', content: 'global-marker 全局共用', topic: 'global-topic' })],
+    });
+    expect(globalWrite.isError).toBe(false);
+    const readGlobalA = await call(A.tools, A.ctx, 'memory_read', {
+      topic: 'global-topic',
+      scope: 'global',
+    });
+    expect(readGlobalA.isError).toBe(false);
+    expect(readGlobalA.json?.content).toContain('global-marker');
+    const readGlobalB = await call(B.tools, B.ctx, 'memory_read', {
+      topic: 'global-topic',
+      scope: 'global',
+    });
+    expect(readGlobalB.json?.content).toContain('global-marker');
 
-    // 非法 project 参数被拒绝。
-    for (const invalid of ['a/b', 'a\\b', '..', '', 'x'.repeat(101), 123]) {
-      const rejected = await call(tools, ctx, 'memory_index', { project: invalid });
-      expect(rejected.isError, `project=${String(invalid)} 应被拒绝`).toBe(true);
-    }
+    const indexA = await call(A.tools, A.ctx, 'memory_index', {});
+    expect(indexA.json?.currentProject?.source).toBe('env');
+    expect(String(indexA.json?.currentProject?.root).toLowerCase()).toBe(
+      resolve(projectA).toLowerCase(),
+    );
+    expect(indexA.json?.project?.base).toBe(baseOf(projectA));
+    expect(indexA.json?.project?.available).toBe(true);
+    expect(indexA.json?.global?.exists).toBe(true);
   });
 
-  it('未配置 projectRoot 时仅全局可用，项目层报告不可用而非崩溃', async () => {
-    const { tools, ctx } = setup({ projectRoot: null });
-    const projectWrite = await call(tools, ctx, 'memory_write', {
+  it('判定失败时仅全局可用，项目层报告不可用并给出原因', async () => {
+    const env = setup();
+    env.ctx.getCwd = () => dirname(process.execPath);
+    const projectWrite = await call(env.tools, env.ctx, 'memory_write', {
       items: [validItem({ scope: 'project', title: '项目条目', content: '内容' })],
     });
     expect(projectWrite.isError).toBe(true);
-    expect(projectWrite.text).toContain('projectRoot');
+    expect(projectWrite.text).toContain('MEMORY_PROJECT_ROOT');
+    expect(projectWrite.text).toContain('roots');
+    expect(projectWrite.text).toContain('project');
 
-    const globalWrite = await call(tools, ctx, 'memory_write', {
+    const globalWrite = await call(env.tools, env.ctx, 'memory_write', {
       items: [validItem({ title: '全局条目', content: '全局内容' })],
     });
     expect(globalWrite.isError).toBe(false);
 
-    const indexRes = await call(tools, ctx, 'memory_index', {});
+    const indexRes = await call(env.tools, env.ctx, 'memory_index', {});
     expect(indexRes.isError).toBe(false);
     expect(indexRes.json?.global?.exists).toBe(true);
+    expect(indexRes.json?.currentProject).toBe(null);
+    expect(typeof indexRes.json?.currentProjectReason).toBe('string');
     expect(indexRes.json?.project?.available).toBe(false);
     expect(indexRes.json?.project?.base).toBe(null);
-    expect((indexRes.json?.warnings as string[]).join('\n')).toContain('projectRoot');
+    expect(typeof indexRes.json?.project?.reason).toBe('string');
+    expect((indexRes.json?.warnings as string[]).join('\n')).toContain('MEMORY_PROJECT_ROOT');
+  });
+
+  it('判定失败时 scope=project 的读写全部报错拒绝且零落盘（不创建任何目录或文件）', async () => {
+    const env = setup();
+    mkdirSync(env.globalDir, { recursive: true });
+    env.ctx.getCwd = () => dirname(process.execPath);
+    const before = snapshotTree(env.root);
+
+    const write = await call(env.tools, env.ctx, 'memory_write', {
+      items: [validItem({ scope: 'project', title: '项目条目', content: '内容' })],
+    });
+    expect(write.isError).toBe(true);
+    expect(write.text).toContain('MEMORY_PROJECT_ROOT');
+
+    const read = await call(env.tools, env.ctx, 'memory_read', { topic: 'any', scope: 'project' });
+    expect(read.isError).toBe(true);
+    expect(read.text).toContain('MEMORY_PROJECT_ROOT');
+
+    const search = await call(env.tools, env.ctx, 'memory_search', {
+      query: 'any',
+      scope: 'project',
+    });
+    expect(search.isError).toBe(true);
+    expect(search.text).toContain('MEMORY_PROJECT_ROOT');
+
+    const compact = await call(env.tools, env.ctx, 'memory_compact', { scope: 'project' });
+    expect(compact.isError).toBe(true);
+    expect(compact.text).toContain('MEMORY_PROJECT_ROOT');
+
+    const indexRes = await call(env.tools, env.ctx, 'memory_index', {});
+    expect(indexRes.isError).toBe(false);
+    expect(indexRes.json?.currentProject).toBe(null);
+    expect(indexRes.json?.project?.available).toBe(false);
+
+    expect(snapshotTree(env.root)).toEqual(before);
+  });
+
+  it('项目身份判定来源：env → roots → cwd 优先顺序与每次调用重新解析（不缓存）', async () => {
+    const env = setup();
+    const envDir = join(env.root, 'p-env');
+    const rootsDir = join(env.root, 'p-roots');
+    const cwdDir = join(env.root, 'p-cwd');
+    mkdirSync(envDir, { recursive: true });
+    mkdirSync(rootsDir, { recursive: true });
+    mkdirSync(cwdDir, { recursive: true });
+
+    // env 优先于 roots 与 cwd。
+    const envCtx = createMemoryContext({ ...env.env, MEMORY_PROJECT_ROOT: envDir });
+    envCtx.listRoots = async () => [{ uri: pathToFileURL(rootsDir).href }];
+    envCtx.getCwd = () => cwdDir;
+    const envIndex = await call(buildTools(envCtx), envCtx, 'memory_index', {});
+    expect(envIndex.isError).toBe(false);
+    expect(envIndex.json?.currentProject?.source).toBe('env');
+    expect(String(envIndex.json?.currentProject?.root).toLowerCase()).toBe(
+      resolve(envDir).toLowerCase(),
+    );
+
+    // 无 env 时 roots 优先于 cwd（file:// URI 转路径）。
+    const rootsCtx = createMemoryContext(env.env);
+    rootsCtx.listRoots = async () => [{ uri: pathToFileURL(rootsDir).href }];
+    rootsCtx.getCwd = () => cwdDir;
+    const rootsIndex = await call(buildTools(rootsCtx), rootsCtx, 'memory_index', {});
+    expect(rootsIndex.isError).toBe(false);
+    expect(rootsIndex.json?.currentProject?.source).toBe('roots');
+    expect(String(rootsIndex.json?.currentProject?.root).toLowerCase()).toBe(
+      resolve(rootsDir).toLowerCase(),
+    );
+
+    // 无 env、roots 失败 / 空时回退 cwd；且同一 ctx 第二次调用重新解析（不缓存）。
+    const cwdCtx = createMemoryContext(env.env);
+    cwdCtx.listRoots = async () => {
+      throw new Error('roots 不可用');
+    };
+    let currentCwd = cwdDir;
+    cwdCtx.getCwd = () => currentCwd;
+    const cwdTools = buildTools(cwdCtx);
+    const cwdIndex = await call(cwdTools, cwdCtx, 'memory_index', {});
+    expect(cwdIndex.isError).toBe(false);
+    expect(cwdIndex.json?.currentProject?.source).toBe('cwd');
+    expect(String(cwdIndex.json?.currentProject?.root).toLowerCase()).toBe(
+      resolve(cwdDir).toLowerCase(),
+    );
+    currentCwd = envDir;
+    const reResolved = await call(cwdTools, cwdCtx, 'memory_index', {});
+    expect(reResolved.isError).toBe(false);
+    expect(reResolved.json?.currentProject?.source).toBe('cwd');
+    expect(String(reResolved.json?.currentProject?.root).toLowerCase()).toBe(
+      resolve(envDir).toLowerCase(),
+    );
+
+    // roots 返回空列表同样回退 cwd。
+    const emptyRootsCtx = createMemoryContext(env.env);
+    emptyRootsCtx.listRoots = async () => [];
+    emptyRootsCtx.getCwd = () => cwdDir;
+    const emptyRootsIndex = await call(buildTools(emptyRootsCtx), emptyRootsCtx, 'memory_index', {});
+    expect(emptyRootsIndex.json?.currentProject?.source).toBe('cwd');
+  });
+
+  it('显式 project 参数：只接受路径、须等于当前项目根，自动判定失败时作为兜底', async () => {
+    const env = setup();
+    const projectA = join(env.root, 'projects', 'projA');
+    const projectB = join(env.root, 'projects', 'projB');
+    mkdirSync(projectA, { recursive: true });
+    mkdirSync(projectB, { recursive: true });
+    const A = projectContext(env, projectA);
+
+    // 路径须等于自动判定的当前项目根；相等时确认通过。
+    const confirmed = await call(A.tools, A.ctx, 'memory_index', { project: projectA });
+    expect(confirmed.isError).toBe(false);
+    expect(confirmed.json?.currentProject?.source).toBe('env');
+    expect(String(confirmed.json?.currentProject?.root).toLowerCase()).toBe(
+      resolve(projectA).toLowerCase(),
+    );
+
+    // 别的项目根：报错「项目记忆只属于当前项目」。
+    const otherProject = await call(A.tools, A.ctx, 'memory_index', { project: projectB });
+    expect(otherProject.isError).toBe(true);
+    expect(otherProject.text).toContain('项目记忆只属于当前项目');
+
+    // 只接受路径：项目名、相对路径、非字符串、空字符串均拒绝。
+    for (const invalid of ['projA', 'a/b', '..', '', '   ', 123]) {
+      const rejected = await call(A.tools, A.ctx, 'memory_index', { project: invalid });
+      expect(rejected.isError, `project=${String(invalid)} 应被拒绝`).toBe(true);
+    }
+
+    // 自动判定失败时，显式路径作为兜底来源（source=argument）。
+    const failCtx = createMemoryContext(env.env);
+    failCtx.getCwd = () => dirname(process.execPath);
+    const failTools = buildTools(failCtx);
+    const fallback = await call(failTools, failCtx, 'memory_index', { project: projectA });
+    expect(fallback.isError).toBe(false);
+    expect(fallback.json?.currentProject?.source).toBe('argument');
+    expect(String(fallback.json?.currentProject?.root).toLowerCase()).toBe(
+      resolve(projectA).toLowerCase(),
+    );
+    expect(fallback.json?.project?.available).toBe(true);
+    expect(fallback.json?.project?.base).toBe(join(projectA, '.memory'));
+
+    const fallbackWrite = await call(failTools, failCtx, 'memory_write', {
+      project: projectA,
+      items: [
+        validItem({
+          scope: 'project',
+          title: '兜底写入',
+          content: 'fallback-marker',
+          topic: 'fallback-topic',
+        }),
+      ],
+    });
+    expect(fallbackWrite.isError).toBe(false);
+    expect(existsSync(join(projectA, '.memory', 'topics', 'fallback-topic.md'))).toBe(true);
+
+    // 显式路径自身也必须可用（不存在 / 被排除的目录拒绝）。
+    const badExplicit = await call(failTools, failCtx, 'memory_index', {
+      project: join(env.root, 'no-such-project'),
+    });
+    expect(badExplicit.isError).toBe(true);
+  });
+
+  it('cwd 兜底安全检查：拒绝安装目录 / globalDir 及其父子 / 已废弃 projectRoot / 文件系统根 / 不存在的目录', async () => {
+    const env = setup();
+    const projectRoot = env.projectRoot;
+    mkdirSync(projectRoot, { recursive: true });
+    mkdirSync(env.globalDir, { recursive: true });
+    mkdirSync(join(env.globalDir, 'child'), { recursive: true });
+
+    const checkRejected = async (cwdValue: string, expectedHint: string): Promise<void> => {
+      const ctx = createMemoryContext(env.env);
+      ctx.getCwd = () => cwdValue;
+      const res = await call(buildTools(ctx), ctx, 'memory_index', {});
+      expect(res.isError).toBe(false);
+      expect(res.json?.currentProject, `cwd=${cwdValue} 应被拒绝`).toBe(null);
+      const reasonText = `${res.json?.currentProjectReason ?? ''}\n${(
+        res.json?.warnings as string[]
+      ).join('\n')}`;
+      expect(reasonText).toContain(expectedHint);
+    };
+
+    await checkRejected(dirname(process.execPath), '安装目录');
+    await checkRejected(env.globalDir, 'globalDir');
+    await checkRejected(join(env.globalDir, 'child'), 'globalDir');
+    await checkRejected(env.root, 'globalDir');
+    await checkRejected(projectRoot, 'projectRoot');
+    await checkRejected(parse(projectRoot).root, '文件系统根目录');
+    await checkRejected(join(env.root, 'missing-dir'), '目录不存在');
+
+    // env 显式指向不可用目录：不再回退 cwd，判定失败并说明 MEMORY_PROJECT_ROOT 不可用。
+    const validCwd = join(env.root, 'valid-project');
+    mkdirSync(validCwd, { recursive: true });
+    const envCtx = createMemoryContext({
+      ...env.env,
+      MEMORY_PROJECT_ROOT: join(env.root, 'missing-env-project'),
+    });
+    envCtx.getCwd = () => validCwd;
+    const envIndex = await call(buildTools(envCtx), envCtx, 'memory_index', {});
+    expect(envIndex.isError).toBe(false);
+    expect(envIndex.json?.currentProject).toBe(null);
+    expect(String(envIndex.json?.currentProjectReason)).toContain('MEMORY_PROJECT_ROOT');
+
+    // 对照：合法存在的项目目录可作为 cwd 来源。
+    const okCtx = createMemoryContext(env.env);
+    okCtx.getCwd = () => validCwd;
+    const okIndex = await call(buildTools(okCtx), okCtx, 'memory_index', {});
+    expect(okIndex.json?.currentProject?.source).toBe('cwd');
+  });
+
+  it('projectSubdir 默认 .memory；旧配置显式 projectSubdir 沿用其值', async () => {
+    const env = setup();
+    const projectDir = join(env.root, 'projects', 'projDefault');
+    mkdirSync(projectDir, { recursive: true });
+    const A = projectContext(env, projectDir);
+    const indexA = await call(A.tools, A.ctx, 'memory_index', {});
+    expect(indexA.json?.project?.base).toBe(join(projectDir, '.memory'));
+
+    const legacyEnv = setup({ projectSubdir: 'memory' });
+    const legacyProject = join(legacyEnv.root, 'projects', 'projLegacy');
+    mkdirSync(legacyProject, { recursive: true });
+    const L = projectContext(legacyEnv, legacyProject);
+    const indexL = await call(L.tools, L.ctx, 'memory_index', {});
+    expect(indexL.json?.project?.base).toBe(join(legacyProject, 'memory'));
+  });
+
+  it('项目目录初始化：.gitignore 仅在首次写入时创建（内容为 *）且不覆盖已有文件；只读工具不创建目录', async () => {
+    const env = setup();
+    const projectDir = join(env.root, 'projects', 'projInit');
+    mkdirSync(projectDir, { recursive: true });
+    const A = projectContext(env, projectDir);
+    const projectBase = join(projectDir, '.memory');
+
+    // memory_index / memory_read / memory_search 不创建目录。
+    const indexRes = await call(A.tools, A.ctx, 'memory_index', {});
+    expect(indexRes.isError).toBe(false);
+    expect(existsSync(projectBase)).toBe(false);
+    await call(A.tools, A.ctx, 'memory_read', { topic: 'nothing', scope: 'project' });
+    expect(existsSync(projectBase)).toBe(false);
+    await call(A.tools, A.ctx, 'memory_search', { query: 'nothing', scope: 'project' });
+    expect(existsSync(projectBase)).toBe(false);
+
+    // 只写全局层不会初始化项目目录。
+    const globalOnly = await call(A.tools, A.ctx, 'memory_write', {
+      items: [validItem({ title: '全局条目', content: 'global-only', topic: 'global-only' })],
+    });
+    expect(globalOnly.isError).toBe(false);
+    expect(existsSync(projectBase)).toBe(false);
+
+    // 首次写项目层：创建 topics / sources / .gitignore。
+    const first = await call(A.tools, A.ctx, 'memory_write', {
+      items: [
+        validItem({ scope: 'project', title: '项目一条', content: 'first', topic: 'first-topic' }),
+      ],
+    });
+    expect(first.isError).toBe(false);
+    expect(existsSync(join(projectBase, 'topics'))).toBe(true);
+    expect(existsSync(join(projectBase, 'sources'))).toBe(true);
+    const gitignorePath = join(projectBase, '.gitignore');
+    expect(existsSync(gitignorePath)).toBe(true);
+    expect(readFileSync(gitignorePath, 'utf8').trim()).toBe('*');
+
+    // 已有 .gitignore 不被覆盖。
+    writeFileSync(gitignorePath, '# custom\n*\n', 'utf8');
+    const second = await call(A.tools, A.ctx, 'memory_write', {
+      items: [
+        validItem({ scope: 'project', title: '项目二条', content: 'second', topic: 'second-topic' }),
+      ],
+    });
+    expect(second.isError).toBe(false);
+    expect(readFileSync(gitignorePath, 'utf8')).toBe('# custom\n*\n');
+  });
+
+  it('旧项目层目录只在 memory_index 一次性提示（不迁移、不删除、不修改）', async () => {
+    const env = setup({ projectSubdir: 'memory' });
+    const projectRoot = env.projectRoot;
+    const direct = join(projectRoot, 'memory');
+    const nested = join(projectRoot, 'Wk410', 'memory');
+    mkdirSync(direct, { recursive: true });
+    mkdirSync(nested, { recursive: true });
+    writeFileSync(join(direct, 'INDEX.md'), indexNoteLines(2), 'utf8');
+    writeFileSync(join(nested, 'INDEX.md'), indexNoteLines(2), 'utf8');
+    const before = snapshotTree(projectRoot);
+
+    const first = await call(env.tools, env.ctx, 'memory_index', {});
+    expect(first.isError).toBe(false);
+    const notices = (first.json?.notices as string[]).join('\n');
+    expect(notices).toContain('旧项目层记忆未自动迁移');
+    expect(notices).toContain(direct);
+    expect(notices).toContain(nested);
+    expect(snapshotTree(projectRoot)).toEqual(before);
+
+    const second = await call(env.tools, env.ctx, 'memory_index', {});
+    expect((second.json?.notices as string[]).join('\n')).not.toContain('旧项目层记忆未自动迁移');
+    expect(snapshotTree(projectRoot)).toEqual(before);
+  });
+
+  it('回收站：项目层删除的文件名带项目根 slug 前缀，仍落在全局 <globalDir>/.trash', async () => {
+    const env = setup();
+    const projectDir = join(env.root, 'projects', 'projTrash');
+    mkdirSync(projectDir, { recursive: true });
+    const A = projectContext(env, projectDir);
+    const added = await call(A.tools, A.ctx, 'memory_write', {
+      items: [
+        validItem({ scope: 'project', title: '待删除', content: 'trash-marker', topic: 'trash-me' }),
+      ],
+    });
+    expect(added.isError).toBe(false);
+    const deleted = await call(A.tools, A.ctx, 'memory_write', {
+      items: [{ mode: 'delete', scope: 'project', topic: 'trash-me' }],
+    });
+    expect(deleted.isError).toBe(false);
+    const trashDir = join(env.globalDir, '.trash');
+    const trashNames = readdirSync(trashDir);
+    expect(trashNames).toHaveLength(1);
+    const trashName = trashNames[0] as string;
+    expect(trashName).toContain('projTrash');
+    expect(trashName.endsWith('-trash-me.md')).toBe(true);
+    expect(existsSync(join(projectDir, '.memory', 'topics', 'trash-me.md'))).toBe(false);
   });
 
   it('一次性提示：忽略旧 pending/ 目录并提示清理，检测旧版记忆目录但不自动迁移', async () => {
@@ -897,7 +1273,7 @@ describe('memory-mcp', () => {
     const defaults = loadConfig({ MEMORY_MCP_CONFIG: join(root, 'missing.json') });
     expect(defaults.configured).toBe(true);
     expect(defaults.memory).toEqual({ maxLines: 300, maxBytes: 25600 });
-    expect(defaults.projectSubdir).toBe('memory');
+    expect(defaults.projectSubdir).toBe('.memory');
     expect(defaults.globalDir.replace(/\\/g, '/')).toContain('/.memory-mcp/memory');
     expect(defaults.auditFile.replace(/\\/g, '/')).toContain('/.memory-mcp/audit.log');
     expect('proposalTtlHours' in defaults.memory).toBe(false);

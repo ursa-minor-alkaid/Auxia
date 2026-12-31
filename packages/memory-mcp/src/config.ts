@@ -7,7 +7,7 @@ import { isAbsolute, join, resolve } from 'node:path';
 
 export const MEMORY_CONFIG_DIR = '.memory-mcp';
 export const MEMORY_CONFIG_FILE = 'config.json';
-export const DEFAULT_PROJECT_SUBDIR = 'memory';
+export const DEFAULT_PROJECT_SUBDIR = '.memory';
 export const DEFAULT_MAX_LINES = 300;
 export const DEFAULT_MAX_BYTES = 25600;
 
@@ -18,9 +18,9 @@ export interface MemoryMcpConfig {
   error?: string;
   /** 全局记忆层根目录（INDEX.md / topics/ / sources/ / .trash/ / .lock / pending/）。 */
   globalDir: string;
-  /** 可选项目记忆根目录；未配置时项目记忆层不可用。 */
+  /** 已废弃：旧版项目记忆根目录（仅用于旧目录一次性提示与安全检查，不再决定项目层位置）。 */
   projectRoot?: string;
-  /** 项目记忆子目录（默认 memory），项目层为 <projectRoot>/<projectSubdir>。 */
+  /** 项目记忆子目录（默认 .memory），项目层为 <当前项目根>/<projectSubdir>。 */
   projectSubdir: string;
   auditFile: string;
   memory: {

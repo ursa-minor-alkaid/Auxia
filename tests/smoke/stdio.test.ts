@@ -159,7 +159,16 @@ function prepareMemoryEnv(): { tempRoot: string; env: NodeJS.ProcessEnv } {
     }),
     'utf8',
   );
-  return { tempRoot, env: { ...process.env, MEMORY_MCP_CONFIG: configPath, AA_UNATTENDED: '' } };
+  // 无项目根场景：MEMORY_PROJECT_ROOT 指向不存在的目录，项目层应报告 available:false 并给出原因。
+  return {
+    tempRoot,
+    env: {
+      ...process.env,
+      MEMORY_MCP_CONFIG: configPath,
+      MEMORY_PROJECT_ROOT: join(tempRoot, 'no-such-project'),
+      AA_UNATTENDED: '',
+    },
+  };
 }
 
 describe('stdio MCP 冒烟（源码经 tsx 启动）', () => {
@@ -273,7 +282,18 @@ describe('stdio MCP 冒烟（源码经 tsx 启动）', () => {
     expect(call.isError).not.toBe(true);
     const content = call.content as Array<{ type: string; text: string }> | undefined;
     expect(content?.[0]?.type).toBe('text');
-    JSON.parse(content?.[0]?.text ?? '{}');
+    const indexResult = JSON.parse(content?.[0]?.text ?? '{}') as {
+      currentProject?: unknown;
+      currentProjectReason?: unknown;
+      project?: { available?: boolean; reason?: unknown };
+      warnings?: unknown[];
+    };
+    expect(indexResult.currentProject).toBe(null);
+    expect(indexResult.project?.available).toBe(false);
+    const reasonText = `${String(indexResult.currentProjectReason ?? '')}\n${String(
+      indexResult.project?.reason ?? '',
+    )}\n${(indexResult.warnings ?? []).join('\n')}`;
+    expect(reasonText).toContain('MEMORY_PROJECT_ROOT');
 
     const exitCode = await client.closeAndWait();
     expect(exitCode).toBe(0);

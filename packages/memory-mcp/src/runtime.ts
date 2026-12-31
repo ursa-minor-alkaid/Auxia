@@ -11,6 +11,7 @@ import {
   readConfigFileSignature,
 } from './config.js';
 import type { MemoryMcpConfig } from './config.js';
+import { ROOTS_TIMEOUT_MS } from './project.js';
 import type { MemoryToolCtx, ToolDef, ToolResult } from './types.js';
 
 export interface ServerHandle {
@@ -141,6 +142,12 @@ export async function startMemoryServer(
           { name: 'memory', version: '0.3.2' },
           { capabilities: { tools: {} } },
         );
+        // 当前项目根的 roots/list 来源：每次工具调用都会重新请求（不缓存），超时 ≤ 2s。
+        ctx.listRoots = async () => {
+          const result = await server.server.listRoots(undefined, { timeout: ROOTS_TIMEOUT_MS });
+          const roots = Array.isArray(result?.roots) ? result.roots : [];
+          return roots.map((root) => ({ uri: root.uri }));
+        };
         for (const def of tools) {
           const inputSchema = fromJsonSchema(
             def.inputSchema as unknown as Parameters<typeof fromJsonSchema>[0],

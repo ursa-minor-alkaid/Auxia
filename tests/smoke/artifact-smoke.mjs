@@ -135,9 +135,28 @@ const TARGETS = [
         'utf8',
       );
       return {
-        env: { ...process.env, MEMORY_MCP_CONFIG: configPath, AA_UNATTENDED: '' },
+        env: {
+          ...process.env,
+          MEMORY_MCP_CONFIG: configPath,
+          MEMORY_PROJECT_ROOT: join(tempRoot, 'no-such-project'),
+          AA_UNATTENDED: '',
+        },
         verify(text) {
-          JSON.parse(text);
+          const summary = JSON.parse(text);
+          if (summary.currentProject !== null) {
+            throw new Error(
+              `无项目根时 currentProject 应为 null，实际：${JSON.stringify(summary.currentProject)}`,
+            );
+          }
+          if (!summary.project || summary.project.available !== false) {
+            throw new Error(`无项目根时 project.available 应为 false：${JSON.stringify(summary.project)}`);
+          }
+          const reasonText = `${String(summary.currentProjectReason ?? '')}\n${String(
+            summary.project.reason ?? '',
+          )}\n${(summary.warnings ?? []).join('\n')}`;
+          if (!reasonText.includes('MEMORY_PROJECT_ROOT')) {
+            throw new Error(`无项目根时缺少明确原因（应说明 MEMORY_PROJECT_ROOT）：${reasonText}`);
+          }
         },
       };
     },
