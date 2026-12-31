@@ -49,12 +49,13 @@ Kimi Code 暂缓；不适配 Claude Code。
 | 用户主动投递的聊天记录（微信） | `wechat_chat_import` | `wechat/raw/chat/<YYYY-MM>/` |
 | PC QQ 已下载的文件（只读复制） | `qq_archive` | `qq/raw/<YYYY-MM>/{file\|image}/` + 月度 `manifest.csv` |
 | 用户主动投递的聊天记录（QQ） | `qq_chat_import` | `qq/raw/chat/<YYYY-MM>/` |
-| 候选记忆条目（脱敏后落盘） | `memory_handoff` → `memory_write` | `~/.memory-mcp/memory/`（常驻索引 + 详情 + 原文指针） |
+| 候选记忆条目（脱敏后落盘） | `memory_handoff` → `memory_write` | 全局 `~/.memory-mcp/memory/`（跨项目共用）+ 项目 `<项目根>/.memory/`（各项目独立）——常驻索引 + 详情 + 原文指针 |
 
 - **邮件默认不归档**：`mail_sync` 默认 `mode: "search"`，只向邮箱查询元数据（主题 / 发件人 / 收件人 / 日期 / 是否有附件 / 远端 ID / 是否已归档），不下载正文与附件、不写归档文件、不建目录、不写 `index.db`、不推进游标，也不做后台自动同步或自动首次全量。`mode: "search"` 另支持 `from` / `subject` / `keyword` / `limit`（默认 50、上限 200）；Gmail（OAuth 路径）元数据检索无法得知附件，`hasAttachments` 固定为 `false`（Outlook / IMAP 正常）。只有用户明确要求时才归档：必须显式传 `mode: "archive"`，且归档目录为用户确认过的全局绝对路径（`archiveDir` 参数或已记住的配置 `mailArchiveRoot`；支持 `~` 展开，校验拒绝指向或位于 `wechat/raw`、`qq/raw`、`wechat.sourceDirs`、`qq.sourceDirs`、`~/.admin-assistant/tokens` 内的路径），缺失时返回 `need_archive_dir` 且零副作用；归档目录首次由工具询问用户确认后，校验通过即在开始归档前写回 `~/.admin-assistant/config.json` 记住并自动沿用，直到用户再次修改。`AA_UNATTENDED` 下归档被拒绝（仅 `mode: "archive"`，search 不受限）；`mode: "archive"` 另支持 `ids`（远端 ID 数组 1–50）精确归档少量邮件。未配置 `mailArchiveRoot` 时只读工具（`mail_list` / `mail_search` / `mail_delete` / `mail_export`）仍读旧的项目内归档根 `<inboxProjectRoot>/resources/文档汇总/mail`，旧归档不会自动迁移。
 - 邮件三家都**只扫收件箱**。时间窗口（默认 **105 天**，首次归档默认窗口）只约束首次全量与游标失效后的回退全量，且**仅在用户明确要求归档时执行**；正常增量同步不受限。再次全量归档（`ids` 模式不计算基线）时，先查目标目录已归档邮件的时间段（`<mailArchiveRoot>/mail/index.db` 的 `messages` 按账号 `MAX(date)`；`index.db` 缺失、该账号无记录、表缺失或库损坏时回退扫描 `<safeFileStem(accountId)>/YYYY-MM/` 目录推算）在该 `archive_baseline` 基线上增量，显式 `since` / `lookbackDays` 优先；大邮箱分批续传（仅 `mode: "archive"`），每次调用有时长与封数预算，下次**显式**以 `mode: "archive"` 调用时从断点续传。
 - 微信与 QQ 首次归档只备份最近 **60 天**内的文档与图片（类型白名单可配），并在 `<归档根>/<平台>/derived/archive-state.json` 写下首次基线；之后每次运行只补首次归档日之后新增或变化的文件，不再回头补更老文件。显式传 `lookbackDays` 按显式窗口归档且不修改基线文件（`0` 表示不限）；基线文件损坏时拒绝归档并报中文错误，删除该文件即重置回首次全量。已归档的文件不会自动删除；聊天记录只做人工投递（用户粘贴 / 文本文件，或由模型读取聊天截图转写为文字后传入）、原样落盘，不解析、不检索。
 - 记忆的常驻索引上限为 300 行 / 25KB，详情与原文指针分层存放；写入直接落盘并做自动准入检查，外部来源的条目强制带 `source_path` 与 `trust: untrusted` 标记。
+- 项目记忆按项目独立存放在 `<项目根>/.memory/`：各项目独立索引与配额、互不可见、不共用；只有全局记忆 `~/.memory-mcp/memory/` 跨项目共用。项目身份在每次工具调用重新解析：环境变量 `MEMORY_PROJECT_ROOT` → MCP roots（宿主声明的工作区）→ 进程 cwd（带安全检查：拒绝安装目录 / `globalDir` / 已废弃 `projectRoot` / 文件系统根，且必须是存在的目录）；判定失败即报错，项目层读写直接拒绝、不回落任何共用目录、不创建文件（`memory_index` 返回 `currentProject: null` 与原因）。`project` 参数可选，只接受当前项目根路径（绝对或 `~` 开头），指向别的项目直接报错、不允许跨项目读写。项目记忆目录由 server 自动写 `.gitignore`（内容 `*`，仅不存在时创建、不覆盖）防止记忆随 git 提交。
 - 用户明确要求归档的邮件落在已确认的全局归档目录 `<mailArchiveRoot>/mail`（未配置 `mailArchiveRoot` 时只读工具仍读旧的项目内 `mail/`，归档被拒绝、旧归档不自动迁移）；微信、QQ 文件先进入固定的“收件箱”项目；再由人工或模型把重要内容分发到具体项目的 `resources/文档汇总/`。
 
 ## 安全边界
@@ -97,7 +98,7 @@ Auxia/
 └── dist/                       # 构建产物（不入库）：admin-assistant.exe + im-archive.exe + memory-mcp.exe
 ```
 
-> 归档数据不在本仓库：按项目制存放在各项目的 `<项目根>/resources/文档汇总/`。行政助手的全局配置、token 与审计在 `~/.admin-assistant/`；记忆 server 的全局数据在 `~/.memory-mcp/`（项目记忆默认 `<projectRoot>/memory/`）。
+> 归档数据不在本仓库：按项目制存放在各项目的 `<项目根>/resources/文档汇总/`。行政助手的全局配置、token 与审计在 `~/.admin-assistant/`；记忆 server 的全局数据在 `~/.memory-mcp/`（项目记忆按项目独立存放在各项目的 `<项目根>/.memory/`）。
 
 ## 快速开始
 
@@ -132,7 +133,7 @@ Auxia/
 
 5. **授权邮箱**：Gmail 与 QQ 用应用专用密码 / 授权码，写进 `secretRef` 指向的本地文件即可；Outlook 只能走 OAuth，运行 `npm run auth -- <账号 id>` 完成一次浏览器登录。学校 / 公司账号改用 `provider: "m365"`，用设备码（`mail_auth` / `npm run auth -- <账号 id>` / `admin-assistant.exe --auth <账号 id>`）或回环备用（加 `--loopback` 或 `mail_auth` 的 `method: "loopback"`）授权；被拦下（提示“需要管理员批准”）时，见下文「学校 / 公司账号（微软 365）」一节；QQ / Gmail / Microsoft 365 的完整 IMAP 配置教程见 [06-邮箱IMAP配置教程.md](06-邮箱IMAP配置教程.md)（冲突时以教程为准）。
 6. **挂载宿主**：把 `docs/host-config/` 里对应宿主的示例合并进宿主配置，三个 server（`admin-assistant`、`im-archive`、`memory`）各一条。未加 `im-archive` 条目时，微信 / QQ 12 个工具不可用，邮箱 8 个工具照常。
-7. **记忆 server 零配置**：默认读 `~/.memory-mcp/config.json`（`MEMORY_MCP_CONFIG` 可覆盖路径），文件缺失时用默认值。
+7. **记忆 server 零配置**：默认读 `~/.memory-mcp/config.json`（`MEMORY_MCP_CONFIG` 可覆盖路径），文件缺失时用默认值；项目身份每次调用按 `MEMORY_PROJECT_ROOT` → MCP roots → cwd（带安全检查）解析，失败即报错不回落，可选 env `MEMORY_PROJECT_ROOT` 显式指定当前项目根；`projectSubdir` 默认 `.memory`，`projectRoot` 字段已废弃（仅兼容解析与旧目录检测提示）；旧 `<projectRoot>/memory/`、`<projectRoot>/<project>/memory/` 不自动迁移。
 
 ## 状态
 
@@ -169,8 +170,8 @@ Auxia/
 
 - **1.7 阶段已实现（代码与自动化测试通过；三 server 同时挂载待手工验证）**：拆分为三个 MCP server（同一仓库、共 26 工具）——邮箱管理 `admin-assistant`（**8** 工具：`status` + `mail_sync` / `mail_list` / `mail_search` / `mail_delete` / `mail_export` / `mail_auth` + `memory_handoff`）、IM 归档 `im-archive`（**13** 工具：`status` + `wechat_*` 6 + `qq_*` 6）、记忆 `memory`（**5** 工具，不变）；工具名一律不变，只换所属 server。两个行政 server 共用同一份 `~/.admin-assistant/config.json`（`AA_CONFIG` / `AA_HOME`）与同一微信 / QQ 归档根 `<inboxProjectRoot>/resources/文档汇总/{wechat,qq}`（1.9 阶段起邮件归档根由 `mailArchiveRoot` 决定，为 `<mailArchiveRoot>/mail`，与微信 / QQ 不再同一根；未配置时项目内旧 `mail/` 仅供只读回退、归档被拒绝，旧归档不迁移），校验按域分权；归档数据、基线文件（`archive-state.json`）与清单**零迁移**，旧 `config.json` 不改即可让两个 server 同时工作。共用层抽到 `packages/admin-shared/`（记忆 server 不 import）；IM 包 `packages/im-archive/`。v0.3.0 为**一次性破坏性切换**，不做过渡双跑：宿主需新增一条 `im-archive` 配置（示例见 `docs/host-config/`），未加则微信 / QQ 12 个工具不可用、邮箱 8 个不受影响；三个 exe 需一并复制到安装目录。
 - **1.6 阶段已实现（代码与自动化测试通过，QQ 真机行为待验证）**：新增 QQ 归档 6 个工具（`qq_archive` / `qq_list` / `qq_export` / `qq_delete` / `qq_note` / `qq_chat_import`），行政助手工具数 14 → **20**（记忆 server 仍 5 个，合计 25）；QQ 文件归档只读复制已下载的文档与图片，类型白名单与排除规则与微信一致并补 QQ 特有项；QQ 聊天记录仅人工投递；微信与 QQ 首次归档窗口 105 → **60 天**，窗口语义改为「首次全量 + 增量基线」（`<归档根>/<平台>/derived/archive-state.json`，之后只补首次归档日之后新增或变化的文件，显式 `lookbackDays` 覆盖基线且不改基线文件，基线损坏拒绝归档并报中文错误）；共享核心抽到 `src/core/archive/{csv,copy,walk,state}.ts`；邮箱同步窗口仍为 105 天（仅在用户明确请求归档时适用）。
-- **1.5 阶段已实现（代码，待验证）**：记忆拆为独立、中立的 MCP server `memory`（5 工具；行政助手 `admin-assistant` 20 工具，含 `mail_auth` 与 `qq_*`）；`memory_write` 直接落盘（add / update / delete，一次 1–20 条整批预检，超限或任一条不合格整批拒绝、不静默丢弃），外部来源强制 `source_path` 并带 `trust: untrusted`，delete 与 `memory_compact` 软删除到 `.trash/` 可回滚；常驻索引上限 **300 行 / 25KB**（无条目数上限）；记忆默认中立路径 `~/.memory-mcp/`，旧路径只给一次性提示、不自动迁移；`memory_handoff` 只把候选条目脱敏后落盘到 `~/.admin-assistant/handoff/`，行政助手不读写记忆文件；`wechat_chat_import` 仅人工投递聊天记录（原样落盘 `wechat/raw/chat/<YYYY-MM>/` + 月 `manifest.csv`，硬拒绝数据库文件、`db_storage`、`wechat.sourceDirs` 内路径、非 `.txt/.md/.log` 与超 5 MB，不返回正文）；双产物 `dist/admin-assistant.exe` + `dist/memory-mcp.exe`。
-- **M0/M1 已实现（代码与自动化测试通过，真机行为待验证）**：邮箱只扫收件箱、首次 / 回退全量的时间窗口与三家原生过滤（仅在用户显式请求归档时执行；默认不归档）、下载前判重、分批续传 / 取消 / 进度、附件大小上限、QQ 限速默认值（1–3 秒随机）与批量拉取、按条件批量删除本地归档、配置热加载、入库日期回退链与主题 GB18030 兜底；微信首次 60 天 + 基线语义 + 文档 / 图片类型白名单与 `wechat.backupPolicy`；记忆过期条目默认不返回与 `project` 命名空间保留；授权命令遇"需要管理员批准"给出学校 / 公司账号提示。
+- **1.5 阶段已实现（代码，待验证）**：记忆拆为独立、中立的 MCP server `memory`（5 工具；行政助手 `admin-assistant` 20 工具，含 `mail_auth` 与 `qq_*`）；`memory_write` 直接落盘（add / update / delete，一次 1–20 条整批预检，超限或任一条不合格整批拒绝、不静默丢弃），外部来源强制 `source_path` 并带 `trust: untrusted`，delete 与 `memory_compact` 软删除到 `.trash/` 可回滚；常驻索引上限 **300 行 / 25KB**（无条目数上限）；记忆默认中立路径 `~/.memory-mcp/`（全局跨项目共用）、项目层 `<项目根>/.memory/`（1.10 阶段起各项目独立、互不可见、不共用），旧路径只给一次性提示、不自动迁移；`memory_handoff` 只把候选条目脱敏后落盘到 `~/.admin-assistant/handoff/`，行政助手不读写记忆文件；`wechat_chat_import` 仅人工投递聊天记录（原样落盘 `wechat/raw/chat/<YYYY-MM>/` + 月 `manifest.csv`，硬拒绝数据库文件、`db_storage`、`wechat.sourceDirs` 内路径、非 `.txt/.md/.log` 与超 5 MB，不返回正文）；双产物 `dist/admin-assistant.exe` + `dist/memory-mcp.exe`。
+- **M0/M1 已实现（代码与自动化测试通过，真机行为待验证）**：邮箱只扫收件箱、首次 / 回退全量的时间窗口与三家原生过滤（仅在用户显式请求归档时执行；默认不归档）、下载前判重、分批续传 / 取消 / 进度、附件大小上限、QQ 限速默认值（1–3 秒随机）与批量拉取、按条件批量删除本地归档、配置热加载、入库日期回退链与主题 GB18030 兜底；微信首次 60 天 + 基线语义 + 文档 / 图片类型白名单与 `wechat.backupPolicy`；记忆过期条目默认不返回；`project` 参数语义在 1.10 阶段改为仅确认 / 兜底当前项目根（子项目命名空间已删除）；授权命令遇"需要管理员批准"给出学校 / 公司账号提示。
 - **M1.6 已实现（代码与自动化测试通过，真机行为待验证）**：`provider: "m365"`（IMAP + XOAUTH2，默认 `outlook.office365.com:993`，`address` 必填，可选 `imap` 覆盖，不要求 `secretRef`）；`mail_auth` 设备码（默认 `method: "device"`）与回环备用（`method: "loopback"`，手动授权码 + PKCE，默认回调 `http://127.0.0.1:<端口>`，`oauth.redirectHost` / `oauth.redirectPort` 可配）；CLI / exe `--auth <账号 id> [--loopback]`；12 个轮询状态；令牌只落 `~/.admin-assistant/tokens/<accountId>.json`（0600 + 原子写）；`AA_UNATTENDED` 下拒绝 `mail_auth`。
 - **已实现、待真机验证**：Gmail 应用专用密码 + IMAP 登录与同步、Outlook 登录与令牌续期、Microsoft 365 学校 / 公司账号授权（`etud.univ-evry.fr` 等，设备码与回环、租户条件访问策略与回调地址）、本地代理链路、QQ 新限速下的真实同步表现、微信真实目录（约 37.6 GB）过滤结果、QQ 目录结构与导出格式（本阶段以仿真目录测试为准，填 `qq.sourceDirs` 后跑 `qq_archive` 待用户执行）、三家宿主接入（WorkBuddy 桌面端未验证）。
 
@@ -464,8 +465,7 @@ docs/host-config/        三家宿主接入配置示例与字段依据（三个 
   ```jsonc
   {
     "globalDir": "~/.memory-mcp/memory",
-    "projectRoot": "",
-    "projectSubdir": "memory",
+    "projectSubdir": ".memory",
     "auditFile": "~/.memory-mcp/audit.log",
     "memory": {
       "maxLines": 300,
@@ -474,13 +474,14 @@ docs/host-config/        三家宿主接入配置示例与字段依据（三个 
   }
   ```
 
-  - `globalDir`（默认 `~/.memory-mcp/memory`）、`projectRoot`（未配置时项目层不可用）、`projectSubdir`（默认 `memory`；项目层 `<projectRoot>/<projectSubdir>`，带 `project` 参数时 `<projectRoot>/<project>/<projectSubdir>`）、`auditFile`（默认 `~/.memory-mcp/audit.log`）、`memory { maxLines: 300, maxBytes: 25600 }`。
-- **中立路径与旧数据**：默认全局 `~/.memory-mcp/memory/`、项目层 `<projectRoot>/memory/`、审计 `~/.memory-mcp/audit.log`。检测到旧目录（`~/.admin-assistant/memory`、`<projectRoot>/resources/文档汇总/memory`）时只给**一次性提示，不自动迁移**；用户可在记忆 server 配置里把 `globalDir` / `projectSubdir` 指回旧位置，或手工移动。行政助手 `config.json` 里的 `memory` / `memoryProjectRoot` 已废弃（仍可加载，不再使用）。
+  - `globalDir`（默认 `~/.memory-mcp/memory`）、`projectSubdir`（默认 `.memory`；项目层为 `<项目根>/.memory`）、`auditFile`（默认 `~/.memory-mcp/audit.log`）、`memory { maxLines: 300, maxBytes: 25600 }`；`projectRoot` 字段已废弃（仍可解析以兼容旧 `config.json`，仅用于旧目录检测提示，不再参与项目层路径计算）；`project` 子项目命名空间（`<projectRoot>/<project>/<projectSubdir>`）已删除。
+- **项目身份与项目层**：项目层记忆为每个项目文件夹内 `<项目根>/.memory/`（`INDEX.md` + `topics/` + `sources/`），各项目独立索引与配额、**互不可见、不共用**；只有全局记忆 `~/.memory-mcp/memory/` 跨项目共用。项目身份优先级：环境变量 `MEMORY_PROJECT_ROOT` → MCP roots（宿主声明的工作区）→ 进程 cwd（带安全检查：拒绝安装目录 / `globalDir` / 已废弃 `projectRoot` / 文件系统根，且必须是存在的目录），每次工具调用重新解析、不缓存。判定失败即报错：项目层读写直接拒绝、不回落任何共用目录、不创建任何文件，`memory_index` 返回 `currentProject: null` + 原因；成功返回 `currentProject: { root, source }`（`source` ∈ `env` / `roots` / `cwd` / `argument`）。`project` 参数可选、只接受当前项目根路径（绝对或 `~` 开头）用于确认或兜底，指向别的项目直接报错、**不允许跨项目读写**。项目记忆目录由 server 自动写 `.gitignore`（内容 `*`）防止记忆随 git 提交（仅不存在时创建、不覆盖已有文件；读取类工具不创建目录）。
+- **中立路径与旧数据**：默认全局 `~/.memory-mcp/memory/`、项目层 `<项目根>/.memory/`、审计 `~/.memory-mcp/audit.log`。检测到旧目录（`~/.admin-assistant/memory`、`<projectRoot>/resources/文档汇总/memory`、`<projectRoot>/memory`、`<projectRoot>/<project>/memory`）时只给**一次性提示，不自动迁移**（旧目录原样保留，迁移单独进行）；用户可手工移动（不再把 `projectSubdir` 指回 `<projectRoot>/memory`）。行政助手 `config.json` 里的 `memory` / `memoryProjectRoot` 已废弃（仍可加载，不再使用）。
 - **写入直接落盘（无两段式）**：已删除「提议 → 人工确认 → 提交」（无 `memory_propose` / `memory_commit`、无 pending 落盘、无 TTL、无审批号）。`memory_write` 直接生效：`items` 一次 **1–20 条**，`mode` 为 `add` / `update` / `delete`；**整批预检后落盘**，任一条不合格或超限则整批拒绝、不静默丢弃（返回原因）；自动准入检查（敏感明文拒绝、单条 ≤400 字符、类型白名单、路径不越界、E3 字段齐全）；同 `topic` 走 update 覆盖（`add` 撞名整批拒绝并提示改用 `update`）。
 - **外部来源自动写入**：邮件 / 微信 / 网页（`source` 非「人工」）自动写入时强制 `source_path`，条目带 `trust: untrusted` 标记；`memory_read` / `memory_search` 返回时透传 `trust` 字段（人工 `trusted`）。旧 `pending/` 目录仅忽略并一次性提示清理。
 - **软删除与审计**：`delete` 与 `memory_compact` 的清理把文件移入 `<globalDir>/.trash/<时间戳>-<文件名>`，可手工回滚；写入 / 删除 / 压缩写记忆审计。
 - **无人值守**：`AA_UNATTENDED` 非空（且不为 `0` / `false` / `no` / `off`）时工具侧允许 `add` / `update`，**拒绝 `memory_write` 的 `delete` 模式与 `memory_compact`** 并写审计，不依赖宿主权限档。
-- **容量上限**：常驻索引 **300 行 / 25KB**（`memory.maxLines` / `memory.maxBytes`），**无条目数上限**；全局、项目命名空间各自受约束，且「全局 + 当前项目合计」同受同一上限；超限整批拒绝并提示，不静默丢弃。`memory_read` / `memory_search` 默认隐藏 `expires_at` 已过期条目（`includeExpired: true` 包含）。
+- **容量上限**：常驻索引 **300 行 / 25KB**（`memory.maxLines` / `memory.maxBytes`），**无条目数上限**；全局层、当前项目层各自受约束，且「全局 + 当前项目层合计」同受同一上限；超限整批拒绝并提示，不静默丢弃。`memory_read` / `memory_search` 默认隐藏 `expires_at` 已过期条目（`includeExpired: true` 包含）。
 - **`memory_compact`**：直接执行（无待审步骤）——清理过期条目、合并旧逻辑遗留的重复条目（`<base>-<6位hex>.md` 且存在 `<base>.md`），被删文件软删除到 `.trash/`，可传 `scope` / `project`。
 - **并发**：记忆 server 可被多家宿主同时挂载；写入与压缩期间以 `<globalDir>/.lock` 独占锁（`wx` 创建、有限重试、超时拒绝并写审计，启动时清理陈旧锁）。
 - **桥接（仅在行政助手侧）**：`memory_handoff(items)` 把 1–20 条候选条目经共享脱敏后写到 `~/.admin-assistant/handoff/memory-<时间戳>.json`，返回路径与条目数，并提示在记忆 server 中用 `memory_write` 提交该文件；不 spawn 记忆进程、不读写记忆目录。
@@ -506,14 +507,14 @@ docs/host-config/        三家宿主接入配置示例与字段依据（三个 
 - **邮件**（仅在用户显式请求归档时产生，默认 `mode: "search"` 不落盘）：`<account>/YYYY-MM/<msgid>.md` + `att/<msgid>/<附件>` + `index.db`（FTS5 trigram）+ `exports/`；**不产出 `.eml`**。三家（Gmail / Outlook / QQ）均**只扫收件箱（INBOX）**，不扫描垃圾箱 / 已删除 / 已发送 / 草稿 / 归档等其它文件夹；已归档邮件不因后续离开收件箱而删除（Gmail `labelIds=INBOX` + history `labelId=INBOX` 且不带 `includeSpamTrash`；Graph `/me/mailFolders/inbox/messages/delta`，旧的全邮箱 deltaLink 视为失效回退收件箱全量；IMAP 只读打开 `INBOX`）
 - **微信**：`wechat/raw/{3x|4x}/YYYY-MM/{file|video}/` + 月度 `manifest.csv`（原路径 / size / mtime / sha1 / 归档相对路径）；`wechat/raw/chat/<YYYY-MM>/<会话标签>-<时间戳>-<sha1前8位>.txt` + 月度 `manifest.csv`（聊天记录人工投递原样层）；`wechat/derived/`（含 `notes/`、`exports/`、`archive-state.json` 首次归档基线）+ 派生层 `manifest.csv`
 - **QQ**：`qq/raw/<YYYY-MM>/{file|image}/` + 月度 `manifest.csv`；`qq/raw/chat/<YYYY-MM>/<会话标签>-<时间戳>-<sha1前8位>.txt` + 月度 `manifest.csv`；`qq/derived/`（含 `notes/`、`exports/`、`archive-state.json` 首次归档基线）；`qq/manifest.csv`（派生层清单）
-- **记忆**（独立记忆 server）：全局 `~/.memory-mcp/memory/`（`INDEX.md` + `topics/` + `sources/` 原文指针 + `.trash/` 软删除回收站 + `.lock`），项目层 `<projectRoot>/memory/`（或 `<projectRoot>/<project>/<projectSubdir>`，`projectSubdir` 默认 `memory`）；`globalDir` / `projectRoot` / `projectSubdir` / `auditFile` 可在 `~/.memory-mcp/config.json` 覆盖；旧 `pending/` 目录仅忽略并一次性提示清理
+- **记忆**（独立记忆 server）：全局 `~/.memory-mcp/memory/`（`INDEX.md` + `topics/` + `sources/` 原文指针 + `.trash/` 软删除回收站 + `.lock`，跨项目共用），项目层 `<项目根>/.memory/`（`INDEX.md` + `topics/` + `sources/` + 自动写的 `.gitignore`，各项目独立、互不可见、不共用）；`globalDir` / `projectSubdir`（默认 `.memory`）/ `auditFile` 可在 `~/.memory-mcp/config.json` 覆盖；`projectRoot` 已废弃（仅兼容解析与旧目录检测提示）；`project` 子项目命名空间已删除；旧 `pending/` 目录仅忽略并一次性提示清理；旧 `<projectRoot>/memory/`、`<projectRoot>/<project>/memory/` 不自动迁移
 - **审计**：行政助手 `~/.admin-assistant/audit.log`；记忆 server `~/.memory-mcp/audit.log`（均为 JSONL，写入前统一脱敏）
 - **记忆桥接**：`~/.admin-assistant/handoff/memory-<时间戳>.json`（仅 `memory_handoff` 写入，候选条目经脱敏后落盘，待记忆 server 的 `memory_write` 读取提交）
 - **收件箱与分发**：用户明确要求归档的邮件（归档目录以用户确认的全局归档目录 `archiveDir` / `mailArchiveRoot` 为准；未配置时只读工具仍读旧的项目内归档根 `<inboxProjectRoot>/resources/文档汇总/mail`，旧归档不自动迁移）与微信文件先归档到 `inboxProjectRoot` 指向的固定“收件箱项目”；分发时由人工或模型把归档文件**复制**到目标项目 `<项目根>/resources/文档汇总/` 的对应子目录（`mail_export` 导出到归档内 `exports/`，`wechat_export` 可用 `dest` 指定导出目录），不直接移动收件箱内的归档以免索引 / manifest 失效，也不触碰邮箱服务端与微信原目录
 
 ### 宿主接入
 
-见 [docs/host-config/README.md](host-config/README.md)：三家各三条 stdio 配置（`admin-assistant` + `im-archive` + `memory`）、字段依据、与架构方案的差异、记忆加载落点，以及 `memory_write`（delete 模式）/ `memory_compact` 的可选人工闸门加固配置。邮箱 server **不依赖当前工作目录**，配置路径通过 `AA_CONFIG` 传入；`im-archive` 复用同一 `AA_CONFIG`（同一份 `config.json`）；记忆 server 默认读 `~/.memory-mcp/config.json`（`MEMORY_MCP_CONFIG` 可覆盖），三家 server 的查看入口与原来一致。
+见 [docs/host-config/README.md](host-config/README.md)：三家各三条 stdio 配置（`admin-assistant` + `im-archive` + `memory`）、字段依据、与架构方案的差异、记忆加载落点，以及 `memory_write`（delete 模式）/ `memory_compact` 的可选人工闸门加固配置。邮箱 server **不依赖当前工作目录**，配置路径通过 `AA_CONFIG` 传入；`im-archive` 复用同一 `AA_CONFIG`（同一份 `config.json`）；记忆 server 默认读 `~/.memory-mcp/config.json`（`MEMORY_MCP_CONFIG` 可覆盖），可选 env `MEMORY_PROJECT_ROOT` 显式指定当前项目根（不写时按 MCP roots → cwd 解析项目身份），三家 server 的查看入口与原来一致。
 
 ### 已知问题与未验证项
 
@@ -533,7 +534,7 @@ docs/host-config/        三家宿主接入配置示例与字段依据（三个 
   - WorkBuddy 的 `timeout` / `runtime` / `minWorkbuddyVersion` 与"只允许一个 server"在官方文档与 schema 中查不到依据（本项目只配三个必要的 server：`admin-assistant`、`im-archive` 与 `memory`）。
 - `status()` 只报"游标是否存在"、上次同步时间与是否有未完成的同步（`incompleteSync`），不回传游标内容；并报 `mailRoot` / `mailRootSource`（`'config' | 'legacy'`）显示当前邮件归档根及来源。
 - `wechat_note` 写入的片段未登记到派生层 `manifest.csv`（片段没有原样层 sha1 可追溯）。
-- **记忆**：常驻索引超限时整批拒绝并提示人工整理（不静默丢弃）；`memory_compact` 直接软删除到 `.trash/`；每月定时提醒仍属 M3。**记忆数据未自动迁移**：旧目录（`~/.admin-assistant/memory`、`<projectRoot>/resources/文档汇总/memory`）只给一次性提示，需在记忆 server 配置里把 `globalDir` / `projectSubdir` 指回旧位置或手工移动。旧版 `pending/` 文件被忽略并提示清理。
+- **记忆**：常驻索引超限时整批拒绝并提示人工整理（不静默丢弃）；`memory_compact` 直接软删除到全局 `<globalDir>/.trash/`；每月定时提醒仍属 M3。**记忆数据未自动迁移**：旧目录（`~/.admin-assistant/memory`、`<projectRoot>/resources/文档汇总/memory`、`<projectRoot>/memory`、`<projectRoot>/<project>/memory`）只给一次性提示，需手工移动（迁移单独进行）。旧版 `pending/` 文件被忽略并提示清理。
 - **微信聊天记录**：PC 微信多选复制的文本格式**未实测**；本阶段不做聊天记录的结构化解析与检索（发送人 / 时间戳、全文检索、OCR），待真机实测复制文本格式后再评估。**较长的纯 ASCII 会话标签可能让返回路径里的文件名被脱敏规则遮盖（中文标签不受影响）**。
 - **文档冲突说明**：`docs/05-MVP修订方案.md` 是历史方案记录，与当前基线冲突处以 docs/01–04 与 docs/05-1.5阶段方案.md 为准。
 - 主题乱码的 GB18030 兜底只覆盖解码结果含替换字符 U+FFFD 的裸 GBK 字节情形；反馈中那封"腾讯企业微信"邮件的原始邮件头样本尚未取得，需真机样本核实。微信表情 / 贴图目录是否算图片、是否要求月份目录落在窗口内两项按约定继续暂缓。
@@ -548,7 +549,7 @@ docs/host-config/        三家宿主接入配置示例与字段依据（三个 
 - **审批异步两阶段**：`login_request` 立即返回审批号 → 人工批准 → `login_confirm` 完成注入（因为工具调用超时不可靠）。
 - **注入统一走外部 Playwright + 专用持久 profile**，不用宿主内置浏览器（CodeBuddy 只给 `Runtime.evaluate`，而直接 JS 赋值会绕过 React 受控字段）。
 - **归档根**：微信 / QQ 在 `<项目根>/resources/文档汇总/{wechat/raw,wechat/derived,qq/raw,qq/derived}`（不再有 `memory/`）；1.9 阶段起邮件归档根由 `mailArchiveRoot` 决定（`<mailArchiveRoot>/mail`），与微信 / QQ 不再同一根；未配置 `mailArchiveRoot` 时旧项目内 `mail/` 仅供只读回退、归档被拒绝，旧归档不迁移。邮件默认不归档，仅在用户明确要求时归档到已确认的全局归档目录；微信、QQ 文件先归档到固定"收件箱"项目，再分发。聊天记录仅人工投递。
-- **记忆独立成 server + 全局一份 + 项目补充**，三层结构（常驻索引 ≤300 行 / 25KB + 详情层 + 原文库指针），写入直接落盘 + 自动准入（外部来源强制 `source_path` 并带 `trust: untrusted`，软删除到 `.trash/`），不再逐条人工审批；默认路径中立（`~/.memory-mcp/`、`<projectRoot>/memory/`）。
+- **记忆独立成 server + 全局一份 + 项目补充**，三层结构（常驻索引 ≤300 行 / 25KB + 详情层 + 原文库指针），写入直接落盘 + 自动准入（外部来源强制 `source_path` 并带 `trust: untrusted`，软删除到 `.trash/`），不再逐条人工审批；默认路径中立（全局 `~/.memory-mcp/`、项目 `<项目根>/.memory/`，各项目独立、互不可见、不共用）。
 - **密码管理器**：Bitwarden。
 - **MVP 范围**：先做归档三件套（邮箱 + 微信文件 + 记忆），密码登录与 Browser Use 放 M2。
 

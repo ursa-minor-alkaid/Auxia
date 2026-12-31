@@ -21,8 +21,7 @@
     "memory": {
       "type": "stdio",
       "command": "D:\\\\tools\\\\admin-assistant\\\\memory-mcp.exe",
-      "args": [],
-      "cwd": "D:\\tools\\admin-assistant"
+      "args": []
     }
   }
 }

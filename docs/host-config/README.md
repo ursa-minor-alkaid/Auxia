@@ -7,7 +7,7 @@
 - **产物**：`dist/admin-assistant.exe`（邮箱，8 工具）、`dist/im-archive.exe`（IM 归档，13 工具）与 `dist/memory-mcp.exe`（记忆，5 工具），均为 Node SEA 单文件、自包含，不依赖本机是否装了 Node。SEA 不可用时退化为 `dist/index.cjs` + `dist/admin-assistant.cmd`、`dist/index-im.cjs` + `dist/im-archive.cmd` 与 `dist/index-memory.cjs` + `dist/memory-mcp.cmd`（依赖本机 Node）。建议先复制到 `D:\tools\admin-assistant\` 再接入，避免路径随仓库位置变化。**复制时三个产物要一并复制**：安装目录里缺少 `memory-mcp.exe` 或 `im-archive.exe` 时对应 server 会启动失败（报错见下文 CodeBuddy 一节的鉴别表）。新增或更名产物后，**每台**已安装的电脑都要同步一次——这一步在仓库之外，没有任何检查会提醒。
 - **行政助手不依赖当前工作目录**：配置路径一律通过环境变量 `AA_CONFIG` 传入（缺省为 `~/.admin-assistant/config.json`）。这一点是硬要求——WorkBuddy 侧不允许把 `cwd` 指到任意绝对路径。
 - **IM 归档 server 与 `admin-assistant` 共用同一份 `config.json` 与 `AA_CONFIG`**：`im-archive` 只读 IM 域（`inboxProjectRoot` + `wechat` 必填、`qq` 可选），`accounts` 段存在与否、是否合法都不影响它；它不读记忆 server 的 `MEMORY_MCP_CONFIG` / `~/.memory-mcp/config.json`。
-- **记忆 server 独立配置**：默认读 `~/.memory-mcp/config.json`（环境变量 `MEMORY_MCP_CONFIG` 可覆盖，缺失时用默认值，零配置可用）；不读行政助手的 `config.json`。默认路径全局 `~/.memory-mcp/memory/`、项目层 `<projectRoot>/memory/`、审计 `~/.memory-mcp/audit.log`，示例中无需为它写 `env`。
+- **记忆 server 独立配置**：默认读 `~/.memory-mcp/config.json`（环境变量 `MEMORY_MCP_CONFIG` 可覆盖，缺失时用默认值，零配置可用）；不读行政助手的 `config.json`。默认路径全局 `~/.memory-mcp/memory/`（跨项目共用）、项目层 `<项目根>/.memory/`（各项目独立、互不可见、不共用）、审计 `~/.memory-mcp/audit.log`；示例中无需为它写 `env`，如宿主未能通过 MCP roots / 进程 cwd 提供当前项目，可选设 `env.MEMORY_PROJECT_ROOT` 显式指定当前项目根（优先级高于 MCP roots 与 cwd）。
 - **配置里不写任何密钥**：凭据只落 `~/.admin-assistant/tokens/`，`config.json` 里只写引用（文件路径或环境变量名）。
 - **配置文件改动后无需重启 MCP 服务**：行政助手与 IM 归档 server 每次工具调用前按 `config.json` 的修改时间与大小自动重载并校验；新配置无效时沿用上次有效配置，并在 `status()` 的 `config.reload_error` 报告原因。记忆 server 同理按 `~/.memory-mcp/config.json` 热加载，无效时沿用上次有效配置并在 `memory_index` 的 warnings 提示。
 - 三份示例里的路径都是占位，接入前按本机实际情况替换。
@@ -29,15 +29,16 @@
 ```jsonc
 {
   "globalDir": "~/.memory-mcp/memory",
-  "projectRoot": "",
-  "projectSubdir": "memory",
+  "projectSubdir": ".memory",
   "auditFile": "~/.memory-mcp/audit.log",
   "memory": { "maxLines": 300, "maxBytes": 25600 }
 }
 ```
 
-- `globalDir`（默认 `~/.memory-mcp/memory`）、`projectRoot`（未配置时项目层不可用）、`projectSubdir`（默认 `memory`）、`auditFile`（默认 `~/.memory-mcp/audit.log`）、`memory { maxLines: 300, maxBytes: 25600 }`（常驻索引上限，无条目数上限）。
-- 旧数据不自动迁移：检测到 `~/.admin-assistant/memory` 或 `<projectRoot>/resources/文档汇总/memory` 时只给一次性提示，可将 `globalDir` / `projectSubdir` 指回旧位置或手工移动。
+- `globalDir`（默认 `~/.memory-mcp/memory`，跨项目共用）、`projectSubdir`（默认 `.memory`；项目层为 `<项目根>/.memory`，各项目独立索引与配额、互不可见、不共用）、`auditFile`（默认 `~/.memory-mcp/audit.log`）、`memory { maxLines: 300, maxBytes: 25600 }`（常驻索引上限，无条目数上限）；`projectRoot` 字段已废弃（保留解析以兼容旧 `config.json`，仅用于旧目录检测提示，不再参与项目层路径计算）；`project` 子项目命名空间（`<projectRoot>/<project>/<projectSubdir>`）已删除。
+- **项目身份判定**：每次工具调用按 环境变量 `MEMORY_PROJECT_ROOT` → MCP roots（宿主声明的工作区）→ 进程 cwd（带安全检查：拒绝安装目录 / `globalDir` / 已废弃 `projectRoot` / 文件系统根，且必须是存在的目录）解析、不缓存；判定失败即报错，项目层读写直接拒绝、不回落任何共用目录、不创建文件，`memory_index` 返回 `currentProject: null` 与原因。`project` 参数可选，只接受当前项目根路径（绝对或 `~` 开头），指向别的项目直接报错、不允许跨项目读写。
+- **`.gitignore`**：项目记忆目录内由 server 自动写 `.gitignore`（内容 `*`）防止记忆随 git 提交；仅文件不存在时创建，不覆盖已有文件；读取类工具不创建目录。
+- 旧数据不自动迁移：检测到 `~/.admin-assistant/memory`、`<projectRoot>/resources/文档汇总/memory`、`<projectRoot>/memory`、`<projectRoot>/<project>/memory` 时只给一次性提示，需手工移动（迁移单独进行）。
 - 行政助手 `config.json` 里的 `memory` / `memoryProjectRoot` 已废弃（仍可加载，不再使用）。
 - `im-archive` 同样不读本文件：它只读共用 `config.json`（`AA_CONFIG`）里的 IM 域。
 
@@ -58,7 +59,7 @@
 - **`command` 里的反斜杠要多转义一层**（`admin-assistant`、`im-archive` 与 `memory` 三个条目都一样）：IDE worker 在 `args` 为空时会把 `command` 当 shell 字符串解析，单反斜杠会被当转义符吃掉（实测 `D:\临时\...` 被解析成 `D:临时...`，报"不是内部或外部命令"）。Windows 路径在 JSON 里要写成 `"D:\\\\临时\\\\...\\\\admin-assistant.exe"`（解析后是两层 `\\`，再被 shell 解析一次还原为 `\`）；示例文件里三个条目都已按此写。`cwd` 与 `env` 的值不走这层解析，单反斜杠即可。
 - 日志里 `scope=user blocked by strict MCP config` **是正常现象**，不是被禁用：IDE 的用户级 server 由 worker 连接，再经 `codebuddy-ide-host-mcp-proxy` 代理给会话（历史：单 server 时期连上后能在代理工具数上看到 `+16`，后增至 17 个工具；现为 `admin-assistant`（8 工具）+ `im-archive`（13 工具）+ `memory`（5 工具），三个条目同时出现时同理应在代理工具数上看到合计增加）。
 - 在 IDE 的 MCP 界面里编辑保存，可能把 `command` 写回单反斜杠导致再次连不上；改完以日志里的 `connect to admin-assistant compelte!` / `fetched 8 tools`（IM 归档 server 对应 `im-archive` / 13 工具，记忆 server 对应 `memory` / 5 工具）为准；这种情况下报错里单引号内的路径不带反斜杠（见下方鉴别表）。
-- `cwd` 缺省为工作区根；本 server 不依赖 cwd，写不写都行。
+- `cwd` 缺省为工作区根；两个行政 server 不依赖 cwd，写不写都行；记忆 server 的项目身份优先 `MEMORY_PROJECT_ROOT` 与 MCP roots，cwd 仅作带安全检查的兜底（因此示例的 `memory` 条目不再写指向安装目录的 `cwd`）。
 - 配置是**用户级**、对所有项目生效，不随仓库提交。
 - 依据：CodeBuddy IDE 官方文档 `codebuddy.cn/docs/ide/User-guide/MCP`。
 
@@ -86,7 +87,7 @@
 
 ## 记忆加载（M1-D8）三家各自的落点
 
-记忆数据由独立的记忆 server `memory` 提供，加载入口是 `memory_index`（读全局与项目两处常驻索引；`memory_read` / `memory_search` 按需查看详情与检索）。三家做法：
+记忆数据由独立的记忆 server `memory` 提供，加载入口是 `memory_index`（读全局与当前项目两处常驻索引；`memory_read` / `memory_search` 按需查看详情与检索）。项目记忆位于当前项目的 `<项目根>/.memory/`，各项目独立、互不可见、不共用；项目身份按 `MEMORY_PROJECT_ROOT` → MCP roots → 进程 cwd（带安全检查）判定，失败即报错不回落。三家做法：
 
 | 宿主 | 做法 |
 |---|---|
