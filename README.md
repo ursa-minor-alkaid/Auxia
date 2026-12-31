@@ -3,7 +3,7 @@
 <p align="center">
   <img alt="MCP stdio" src="https://img.shields.io/badge/MCP-stdio-2f6feb">
   <img alt="storage local-first" src="https://img.shields.io/badge/storage-local--first-0ea5e9">
-  <img alt="version 0.3.1" src="https://img.shields.io/badge/version-0.3.1-3fb950">
+  <img alt="version 0.3.2" src="https://img.shields.io/badge/version-0.3.2-3fb950">
   <img alt="admin-assistant 8 tools" src="https://img.shields.io/badge/admin--assistant-8%20tools-8957e5">
   <img alt="im-archive 13 tools" src="https://img.shields.io/badge/im--archive-13%20tools-8957e5">
   <img alt="memory 5 tools" src="https://img.shields.io/badge/memory-5%20tools-8957e5">

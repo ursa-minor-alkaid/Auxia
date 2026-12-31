@@ -1,6 +1,6 @@
 {
   "name": "admin-assistant-core",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "private": true,
   "description": "行政助手邮箱 server（admin-assistant）、IM 归档 server（im-archive，微信 / QQ）与独立记忆 server（memory）",
   "license": "SEE LICENSE IN LICENSE",
