@@ -57,7 +57,7 @@
 项目身份与项目层：
 
 - 项目层记忆位于每个项目文件夹内 `<项目根>/.memory/`（内含 `INDEX.md` + `topics/` + `sources/`）；各项目独立索引与配额、**互不可见、不共用**，只有全局记忆跨项目共用。
-- 项目身份判定优先级：环境变量 `MEMORY_PROJECT_ROOT` → MCP roots（宿主声明的工作区）→ 进程 cwd（带安全检查：拒绝安装目录 / `globalDir` / 已废弃 `projectRoot` / 文件系统根，且必须是存在的目录）；每次工具调用重新解析，不缓存。
+- 项目身份判定优先级：环境变量 `MEMORY_PROJECT_ROOT` → MCP roots（宿主声明的工作区）→ 进程 cwd（带安全检查：拒绝安装目录 / `globalDir` 及其父子目录 / 文件系统根，且必须是存在的目录；已废弃 `projectRoot` 不再无条件拒绝，只有当新项目层目录会与旧版本遗留的项目层目录（含 `INDEX.md` 且无本版本标记文件 `.memory-mcp-layer.json`）重合时才拒绝）；每次工具调用重新解析，不缓存。
 - 判定失败即报错：项目层读写直接拒绝，不回落任何共用目录、不创建任何文件；`memory_index` 返回 `currentProject: null` 与原因。
 - 项目记忆目录内由 server 自动写 `.gitignore`（内容 `*`）防止记忆随 git 提交；仅当文件不存在时创建，不覆盖已有文件；读取类工具不创建目录。
 - 旧数据不自动迁移：`<projectRoot>/memory/`、`<projectRoot>/<project>/memory/` 原样保留，`memory_index` 只给一次性提示。
@@ -109,7 +109,8 @@
   pending/            旧版目录：仅忽略并一次性提示，不再写入
 ```
 
-- 项目层位于每个项目文件夹内 `<项目根>/.memory/`（`projectSubdir` 默认 `.memory`；内含 `INDEX.md` + `topics/` + `sources/` + server 自动写的 `.gitignore`，内容 `*`），各项目独立索引与配额、互不可见、不共用；`.trash/` 与 `.lock` 仍在全局 `<globalDir>`。
+- 项目层位于每个项目文件夹内 `<项目根>/.memory/`（`projectSubdir` 默认 `.memory`；内含 `INDEX.md` + `topics/` + `sources/` + server 自动写的 `.gitignore`（内容 `*`）与本版本标记文件 `.memory-mcp-layer.json`），各项目独立索引与配额、互不可见、不共用；`.trash/` 与 `.lock` 仍在全局 `<globalDir>`。
+- 标记文件 `.memory-mcp-layer.json`（内容 `{"kind":"project-layer","schema":1}`）在项目层首次写入时创建，用于区分本版本创建的项目层与旧版本遗留目录：只有「含 `INDEX.md` 且没有该标记」的目录才被当作旧项目层记忆保护（不写入、不迁移、只提示）。
 - 旧 `<projectRoot>/memory/` 与 `<projectRoot>/<project>/memory/` 原样保留、不自动迁移。
 - 信任标记：`source` 非「人工」的条目写入 topics 时带 `trust: untrusted`；`memory_read` / `memory_search` 返回 `trust` 字段（人工 `trusted`，外部 `untrusted`）。
 - 审计：`action` 为 `memory_write` / `memory_compact`，`result` 为 `ok` / `rejected` / `limit_exceeded` / `error`；无人值守拒绝额外记录 `action=memory_write:delete` 或 `memory_compact`、`result=denied`。

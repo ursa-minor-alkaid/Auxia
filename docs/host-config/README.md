@@ -36,7 +36,7 @@
 ```
 
 - `globalDir`（默认 `~/.memory-mcp/memory`，跨项目共用）、`projectSubdir`（默认 `.memory`；项目层为 `<项目根>/.memory`，各项目独立索引与配额、互不可见、不共用）、`auditFile`（默认 `~/.memory-mcp/audit.log`）、`memory { maxLines: 300, maxBytes: 25600 }`（常驻索引上限，无条目数上限）；`projectRoot` 字段已废弃（保留解析以兼容旧 `config.json`，仅用于旧目录检测提示，不再参与项目层路径计算）；`project` 子项目命名空间（`<projectRoot>/<project>/<projectSubdir>`）已删除。
-- **项目身份判定**：每次工具调用按 环境变量 `MEMORY_PROJECT_ROOT` → MCP roots（宿主声明的工作区）→ 进程 cwd（带安全检查：拒绝安装目录 / `globalDir` / 已废弃 `projectRoot` / 文件系统根，且必须是存在的目录）解析、不缓存；判定失败即报错，项目层读写直接拒绝、不回落任何共用目录、不创建文件，`memory_index` 返回 `currentProject: null` 与原因。`project` 参数可选，只接受当前项目根路径（绝对或 `~` 开头），指向别的项目直接报错、不允许跨项目读写。
+- **项目身份判定**：每次工具调用按 环境变量 `MEMORY_PROJECT_ROOT` → MCP roots（宿主声明的工作区）→ 进程 cwd（带安全检查：拒绝安装目录 / `globalDir` 及其父子目录 / 文件系统根，且必须是存在的目录；已废弃 `projectRoot` 不再无条件拒绝，只有当新项目层目录会与旧版本遗留的项目层目录（含 `INDEX.md` 且无本版本标记文件 `.memory-mcp-layer.json`）重合时才拒绝）解析、不缓存；判定失败即报错，项目层读写直接拒绝、不回落任何共用目录、不创建文件，`memory_index` 返回 `currentProject: null` 与原因。`project` 参数可选，只接受当前项目根路径（绝对或 `~` 开头），指向别的项目直接报错、不允许跨项目读写。
 - **`.gitignore`**：项目记忆目录内由 server 自动写 `.gitignore`（内容 `*`）防止记忆随 git 提交；仅文件不存在时创建，不覆盖已有文件；读取类工具不创建目录。
 - 旧数据不自动迁移：检测到 `~/.admin-assistant/memory`、`<projectRoot>/resources/文档汇总/memory`、`<projectRoot>/memory`、`<projectRoot>/<project>/memory` 时只给一次性提示，需手工移动（迁移单独进行）。
 - 行政助手 `config.json` 里的 `memory` / `memoryProjectRoot` 已废弃（仍可加载，不再使用）。
