@@ -15,6 +15,7 @@ import { pathToFileURL } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 import { loadConfig } from '../src/config.js';
 import { buildTopicFile, parseFrontmatter } from '../src/metrics.js';
+import { PROJECT_LAYER_MARKER, PROJECT_LAYER_MARKER_CONTENT } from '../src/project.js';
 import { createMemoryContext, runTool } from '../src/runtime.js';
 import { cleanupStaleLock, lockPathOf } from '../src/service.js';
 import { registerMemoryTools } from '../src/tools.js';
@@ -571,6 +572,8 @@ describe('memory-mcp', () => {
     mkdirSync(projectBase, { recursive: true });
     writeFileSync(join(env.globalDir, 'INDEX.md'), indexNoteLines(150), 'utf8');
     writeFileSync(join(projectBase, 'INDEX.md'), indexNoteLines(151), 'utf8');
+    // 预置的是本版本项目层：补上标记文件，避免被当作旧版本遗留目录保护。
+    writeFileSync(join(projectBase, PROJECT_LAYER_MARKER), PROJECT_LAYER_MARKER_CONTENT, 'utf8');
     const projectEnv: NodeJS.ProcessEnv = { ...env.env, MEMORY_PROJECT_ROOT: projectDir };
     const projectCtx = createMemoryContext(projectEnv);
     const projectTools = buildTools(projectCtx);
@@ -743,6 +746,8 @@ describe('memory-mcp', () => {
     mkdirSync(baseOf(projectB), { recursive: true });
     // 默认硬上限 300 行：projA 预置 299 行备注，写入 1 条恰好占满 300 行，再写一条将超出。
     writeFileSync(join(baseOf(projectA), 'INDEX.md'), indexNoteLines(299), 'utf8');
+    // 预置的是本版本项目层：补上标记文件，避免被当作旧版本遗留目录保护。
+    writeFileSync(join(baseOf(projectA), PROJECT_LAYER_MARKER), PROJECT_LAYER_MARKER_CONTENT, 'utf8');
 
     const A = projectContext(env, projectA);
     const B = projectContext(env, projectB);
@@ -1044,7 +1049,7 @@ describe('memory-mcp', () => {
     expect(badExplicit.isError).toBe(true);
   });
 
-  it('cwd 兜底安全检查：拒绝安装目录 / globalDir 及其父子 / 已废弃 projectRoot / 文件系统根 / 不存在的目录', async () => {
+  it('cwd 兜底安全检查：拒绝安装目录 / globalDir 及其父子 / 文件系统根 / 不存在的目录', async () => {
     const env = setup();
     const projectRoot = env.projectRoot;
     mkdirSync(projectRoot, { recursive: true });
@@ -1067,7 +1072,6 @@ describe('memory-mcp', () => {
     await checkRejected(env.globalDir, 'globalDir');
     await checkRejected(join(env.globalDir, 'child'), 'globalDir');
     await checkRejected(env.root, 'globalDir');
-    await checkRejected(projectRoot, 'projectRoot');
     await checkRejected(parse(projectRoot).root, '文件系统根目录');
     await checkRejected(join(env.root, 'missing-dir'), '目录不存在');
 
@@ -1089,6 +1093,44 @@ describe('memory-mcp', () => {
     okCtx.getCwd = () => validCwd;
     const okIndex = await call(buildTools(okCtx), okCtx, 'memory_index', {});
     expect(okIndex.json?.currentProject?.source).toBe('cwd');
+  });
+
+  it('已废弃 projectRoot：仅当新项目层目录会与旧项目层记忆目录重合时拒绝；带本版本标记的目录不算旧数据', async () => {
+    // 1) 没有旧数据：旧 projectRoot 本身可以作为当前项目根（默认 .memory 不与旧目录重合）。
+    const plain = setup();
+    mkdirSync(plain.projectRoot, { recursive: true });
+    const plainCtx = createMemoryContext(plain.env);
+    plainCtx.getCwd = () => plain.projectRoot;
+    const plainIndex = await call(buildTools(plainCtx), plainCtx, 'memory_index', {});
+    expect(plainIndex.isError).toBe(false);
+    expect(plainIndex.json?.currentProject?.source).toBe('cwd');
+    expect(String(plainIndex.json?.currentProject?.root)).toBe(resolve(plain.projectRoot));
+
+    // 2) 旧目录存在且会重合（projectSubdir 仍是旧名 memory）：拒绝且零落盘。
+    const overlap = setup({ projectSubdir: 'memory' });
+    const legacyDir = join(overlap.projectRoot, 'memory');
+    mkdirSync(legacyDir, { recursive: true });
+    writeFileSync(join(legacyDir, 'INDEX.md'), indexNoteLines(1), 'utf8');
+    const before = snapshotTree(overlap.projectRoot);
+    const overlapCtx = createMemoryContext(overlap.env);
+    overlapCtx.getCwd = () => overlap.projectRoot;
+    const overlapIndex = await call(buildTools(overlapCtx), overlapCtx, 'memory_index', {});
+    expect(overlapIndex.isError).toBe(false);
+    expect(overlapIndex.json?.currentProject).toBe(null);
+    expect(String(overlapIndex.json?.currentProjectReason)).toContain('旧项目层记忆目录');
+    expect(snapshotTree(overlap.projectRoot)).toEqual(before);
+
+    // 3) 同一目录带本版本标记：视为本版本项目层，不再当旧数据拒绝。
+    writeFileSync(
+      join(legacyDir, '.memory-mcp-layer.json'),
+      '{"kind":"project-layer","schema":1}\n',
+      'utf8',
+    );
+    const markedCtx = createMemoryContext(overlap.env);
+    markedCtx.getCwd = () => overlap.projectRoot;
+    const markedIndex = await call(buildTools(markedCtx), markedCtx, 'memory_index', {});
+    expect(markedIndex.isError).toBe(false);
+    expect(markedIndex.json?.currentProject?.source).toBe('cwd');
   });
 
   it('projectSubdir 默认 .memory；旧配置显式 projectSubdir 沿用其值', async () => {

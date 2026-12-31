@@ -65,6 +65,9 @@ import {
   type ProjectIdentity,
 } from './types.js';
 import {
+  collectLegacyProjectDirs,
+  PROJECT_LAYER_MARKER,
+  PROJECT_LAYER_MARKER_CONTENT,
   projectRootSlug,
   ProjectResolutionError,
   resolveProjectIdentity,
@@ -143,12 +146,21 @@ export async function resolveMemoryLayers(
   return { global: globalLayer, project: projectLayer, currentProject: project, projectReason };
 }
 
-/** 项目层首次写入时补 `.gitignore`（内容一行 `*`，仅当文件不存在时创建，不覆盖已有文件）。 */
+/** 项目层首次写入时补 `.gitignore`（内容一行 `*`）与本版本标记文件；均仅当不存在时创建，不覆盖已有文件。 */
 function ensureProjectLayerInit(base: string): void {
   const gitignorePath = join(base, '.gitignore');
-  if (existsSync(gitignorePath)) return;
   try {
-    writeFileSync(gitignorePath, '*\n', { encoding: 'utf8', flag: 'wx' });
+    if (!existsSync(gitignorePath)) {
+      writeFileSync(gitignorePath, '*\n', { encoding: 'utf8', flag: 'wx' });
+    }
+  } catch {
+    // 并发创建或写入失败不阻断主流程
+  }
+  const markerPath = join(base, PROJECT_LAYER_MARKER);
+  try {
+    if (!existsSync(markerPath)) {
+      writeFileSync(markerPath, PROJECT_LAYER_MARKER_CONTENT, { encoding: 'utf8', flag: 'wx' });
+    }
   } catch {
     // 并发创建或写入失败不阻断主流程
   }
@@ -1986,29 +1998,11 @@ function collectOneTimeNotices(ctx: MemoryToolCtx): string[] {
     changed = true;
   }
 
-  // 旧项目层目录（<projectRoot>/<projectSubdir> 或 <projectRoot>/*/<projectSubdir> 且含 INDEX.md，
-  // 同时兼容旧默认目录名 memory）：只提示，不迁移/不删除/不修改。
-  const oldProjectDirs: string[] = [];
-  if (projectRoot) {
-    const root = expandHome(projectRoot);
-    const candidateSubdirs = Array.from(new Set([ctx.config.projectSubdir, 'memory']));
-    for (const subdir of candidateSubdirs) {
-      const direct = join(root, subdir);
-      if (existsSync(join(direct, 'INDEX.md'))) oldProjectDirs.push(direct);
-      try {
-        const entries = readdirSync(root, { withFileTypes: true }).sort((a, b) =>
-          a.name.localeCompare(b.name),
-        );
-        for (const entry of entries) {
-          if (!entry.isDirectory()) continue;
-          const candidate = join(root, entry.name, subdir);
-          if (existsSync(join(candidate, 'INDEX.md'))) oldProjectDirs.push(candidate);
-        }
-      } catch {
-        // root 不存在或不可读
-      }
-    }
-  }
+  // 旧项目层目录（<projectRoot>/<projectSubdir> 或 <projectRoot>/*/<projectSubdir> 且含 INDEX.md、
+  // 同时兼容旧默认目录名 memory，且没有本版本标记文件）：只提示，不迁移/不删除/不修改。
+  const oldProjectDirs: string[] = projectRoot
+    ? collectLegacyProjectDirs(expandHome(projectRoot), ctx.config.projectSubdir)
+    : [];
   const projectLayerKey = `legacyProjectLayer|${projectRoot ?? ''}|${ctx.config.projectSubdir}`;
   if (
     !state.projectLayerHintShown &&

@@ -3,8 +3,8 @@
 // 判不出当前项目时返回 project=null + 原因，绝不回落到任何共用目录；
 // 显式 project 参数只接受路径，且必须等于自动判定的当前项目根（自动判定失败时才作为兜底来源）。
 import { createHash } from 'node:crypto';
-import { statSync } from 'node:fs';
-import { dirname, isAbsolute, parse, resolve, sep } from 'node:path';
+import { existsSync, readdirSync, statSync } from 'node:fs';
+import { dirname, isAbsolute, join, parse, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { expandHome } from './config.js';
 import type { MemoryMcpConfig } from './config.js';
@@ -12,6 +12,54 @@ import type { MemoryToolCtx, ProjectIdentity } from './types.js';
 
 export const PROJECT_ROOT_ENV = 'MEMORY_PROJECT_ROOT';
 export const ROOTS_TIMEOUT_MS = 2000;
+/** 本版本创建的项目层标记文件：用于把「新版本自己写的项目层」与「旧版本遗留的项目层」区分开。 */
+export const PROJECT_LAYER_MARKER = '.memory-mcp-layer.json';
+export const PROJECT_LAYER_MARKER_CONTENT = '{"kind":"project-layer","schema":1}\n';
+
+/** 目录是否由本版本创建（存在标记文件）。旧版本遗留目录没有该标记。 */
+export function isNewProjectLayerDir(dir: string): boolean {
+  try {
+    return existsSync(join(dir, PROJECT_LAYER_MARKER));
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 旧版本遗留的项目层记忆目录：`<旧 projectRoot>/<sub>` 与 `<旧 projectRoot>/<子目录>/<sub>`，
+ * 其中 sub 取当前 `projectSubdir` 与旧默认 `memory`；必须含 `INDEX.md` 且**没有**本版本标记。
+ */
+export function collectLegacyProjectDirs(oldRoot: string, projectSubdir: string): string[] {
+  const subdirs = Array.from(new Set([projectSubdir, 'memory']));
+  const isLegacy = (dir: string): boolean => {
+    try {
+      return existsSync(join(dir, 'INDEX.md')) && !isNewProjectLayerDir(dir);
+    } catch {
+      return false;
+    }
+  };
+  const dirs: string[] = [];
+  for (const sub of subdirs) {
+    const direct = join(oldRoot, sub);
+    if (isLegacy(direct)) dirs.push(direct);
+  }
+  let entries: string[] = [];
+  try {
+    entries = readdirSync(oldRoot, { withFileTypes: true })
+      .filter((entry) => entry.isDirectory())
+      .map((entry) => entry.name)
+      .sort((a, b) => a.localeCompare(b));
+  } catch {
+    entries = [];
+  }
+  for (const name of entries) {
+    for (const sub of subdirs) {
+      const nested = join(oldRoot, name, sub);
+      if (isLegacy(nested)) dirs.push(nested);
+    }
+  }
+  return dirs;
+}
 
 export class ProjectResolutionError extends Error {
   readonly code: string;
@@ -51,7 +99,8 @@ function samePath(a: string, b: string): boolean {
 
 /**
  * 校验候选项目根：必须存在的目录，且不能是文件系统根目录、记忆 server 自身安装目录、
- * globalDir 及其父子目录、已废弃 projectRoot 及其父目录。
+ * globalDir 及其父子目录；已废弃的 projectRoot 本身不再被无条件拒绝——只有当新项目层目录
+ * 会与旧版本遗留的项目层记忆目录重合（含 INDEX.md 且无本版本标记）时才拒绝。
  */
 export function validateProjectRoot(
   candidate: string,
@@ -87,8 +136,14 @@ export function validateProjectRoot(
   const deprecatedRoot = config.projectRoot?.trim();
   if (deprecatedRoot) {
     const oldRoot = resolve(expandHome(deprecatedRoot));
-    if (isInsideDir(oldRoot, root)) {
-      return { ok: false, reason: '不能是已废弃的 projectRoot 或其父目录' };
+    const newBase = join(root, config.projectSubdir);
+    for (const legacyDir of collectLegacyProjectDirs(oldRoot, config.projectSubdir)) {
+      if (isInsideDir(newBase, legacyDir) || isInsideDir(legacyDir, newBase)) {
+        return {
+          ok: false,
+          reason: `项目记忆目录会与旧项目层记忆目录重合（${legacyDir}）；若该目录其实是本版本创建的项目层，请移除配置中已废弃的 projectRoot；否则请改用其他 projectSubdir`,
+        };
+      }
     }
   }
   return { ok: true, root };
